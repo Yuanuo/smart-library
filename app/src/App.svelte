@@ -30,6 +30,7 @@
   import ClipDialog from "./lib/ClipDialog.svelte";
   import ExportDialog from "./lib/ExportDialog.svelte";
   import UnbindRemoteDialog from "./lib/UnbindRemoteDialog.svelte";
+  import LocalGitDialog from "./lib/LocalGitDialog.svelte";
   import AiPanel from "./lib/AiPanel.svelte";
   import { open as openFile } from "@tauri-apps/plugin-dialog";
   import { clipMarkdown, clipNode } from "./lib/clip.js";
@@ -99,6 +100,7 @@
   let progress = $state({}); // lib id -> { done, total }
   let indexDialog = $state(null);
   let relinkDialog = $state(null);
+  let localGitDlg = $state(null);
   const indexDialogLibrary = $derived(libraries.find((l) => l.id === indexDialog?.id));
 
   function openIndexDialog(id, mode) {
@@ -1277,6 +1279,7 @@
             onindex={startIndex}
             onindexdialog={openIndexDialog}
             onupdate={updateRemoteLibrary}
+            onlocalgit={(l) => (localGitDlg = l)}
             ongitstatus={(fetch) => checkGitStatus(fetch, false)}
             onsearchfrom={searchFrom}
             ontag={tagFromTree}
@@ -1433,6 +1436,18 @@
 
 {#if relinkDialog}
   <RelinkLibraryDialog library={relinkDialog} onapply={relinkSource} onclose={() => (relinkDialog = null)} />
+{/if}
+
+{#if localGitDlg}
+  <LocalGitDialog
+    library={localGitDlg}
+    onpulled={async (l) => {
+      await libPanel?.refreshLibrarySource(l);
+      await startIndex(l.id, true);
+      api.prepareTitles().catch(() => {});
+    }}
+    onnotice={(msg) => (notice = msg)}
+    onclose={() => (localGitDlg = null)} />
 {/if}
 
 {#if importing}

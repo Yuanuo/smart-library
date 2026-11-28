@@ -23,7 +23,7 @@
   import { matchesShortcut, formatShortcut, formatCombo } from "./shortcuts.js";
   import { IS_MAC, IS_WIN } from "./platform.js";
 
-  let { libraries, progress, titles = {}, gitStatus = {}, gitUpdating = {}, onopen, onbind, onrebind, onrelink, onunbind, onindex, onindexdialog, onupdate = null, ongitstatus = null, onsearchfrom, ontag, onprops, oncopy, onexport, onimport, onlibs = null, onnotice = null, onerror = null } = $props();
+  let { libraries, progress, titles = {}, gitStatus = {}, gitUpdating = {}, onopen, onbind, onrebind, onrelink, onunbind, onindex, onindexdialog, onupdate = null, onlocalgit = null, ongitstatus = null, onsearchfrom, ontag, onprops, oncopy, onexport, onimport, onlibs = null, onnotice = null, onerror = null } = $props();
 
   // what was ever opened, per library: shown in green (not "finished", only "opened")
   let seen = $state({}); // lib id -> { books: Set, paths: Set }
@@ -1485,6 +1485,7 @@
           ...(l.kind === "folder" || l.kind === "zim" ? [] : [{ label: "添加知识库…", action: () => onrebind(l) }]),
           ...(notes ? [{ label: "导入到此知识库…", action: () => onimport({ lib: l.id, parent: null, key: null }) }] : []),
           ...(l.remote ? [{ label: "更新（拉取远程最新）", action: () => onupdate?.(l), disabled: building || !!gitUpdating[l.id] || !!l.error }] : []),
+          ...(l.kind === "folder" && !l.remote && l.writable && l.is_git_repo ? [{ label: "Git 同步与提交…", action: () => onlocalgit?.(l), disabled: building || !!l.error }] : []),
           { label: "导出知识库…", action: () => onexport(l, { whole: true, keys: [], rels: [] }, l.title, l.title, l.title) },
           ...(l.kind === "folder" && !l.remote
             ? [l.writable ? { label: "锁定知识库（改为只读）", action: () => setWritable(l, false), disabled: building } : { label: "解锁知识库（可读写）…", action: () => setWritable(l, true), disabled: building }]

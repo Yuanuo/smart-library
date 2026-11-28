@@ -752,3 +752,264 @@ pub async fn git_pull_library(id: String, state: State<'_, AppState>) -> Result<
         },
     })
 }
+
+#[derive(Serialize)]
+pub struct LocalGitChange {
+    code: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+pub struct LocalGitStatus {
+    branch: String,
+    upstream: Option<String>,
+    remote_url: Option<String>,
+    ahead: usize,
+    behind: usize,
+    changes: Vec<LocalGitChange>,
+    has_conflicts: bool,
+}
+
+fn parse_porcelain_changes(stdout: &str) -> (Vec<LocalGitChange>, bool) {
+    let mut changes = Vec::new();
+    let mut has_conflicts = false;
+    for line in stdout.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code_raw = &line[..2];
+        let path = line[3..].trim().to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let conflict = matches!(code_raw, "UU" | "AA" | "DD" | "AU" | "UA" | "DU" | "UD");
+        if conflict {
+            has_conflicts = true;
+        }
+        let code = if conflict {
+            "UU".to_string()
+        } else if code_raw == "??" {
+            "??".to_string()
+        } else {
+            let trimmed = code_raw.trim();
+            if trimmed.is_empty() {
+                "M".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        changes.push(LocalGitChange { code, path });
+    }
+    (changes, has_conflicts)
+}
+
+fn require_local_git_lib(state: &AppState, id: &str, need_writable: bool) -> Result<Library, String> {
+    let lib = state.library(id)?;
+    if lib.kind != "folder" || !lib.remote.is_empty() {
+        return Err("仅支持本地文件夹类型的知识库".into());
+    }
+    if need_writable && !lib.writable {
+        return Err("请先将该知识库解锁为读写模式".into());
+    }
+    if !Path::new(&lib.source).join(".git").exists() {
+        return Err("该文件夹不是 Git 仓库".into());
+    }
+    Ok(lib)
+}
+
+/// Inspect Git status of a local folder library (branch, ahead/behind, changed files).
+#[tauri::command]
+pub async fn git_local_status(id: String, fetch: Option<bool>, state: State<'_, AppState>) -> Result<LocalGitStatus, String> {
+    let lib = require_local_git_lib(&state, &id, false)?;
+    let config_dir = state.config_dir.clone();
+    let source = lib.source.clone();
+    let do_fetch = fetch.unwrap_or(false);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令")?;
+        let repo_dir = git_path(&source);
+        if do_fetch {
+            let _ = new_cmd(&git_bin).args(["-C", &repo_dir, "fetch"]).output();
+        }
+        let branch = git_stdout(&git_bin, &source, &["branch", "--show-current"])
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "HEAD".into());
+        let upstream = git_stdout(&git_bin, &source, &["rev-parse", "--abbrev-ref", "@{u}"])
+            .filter(|s| !s.is_empty());
+        let remote_url = git_stdout(&git_bin, &source, &["remote", "get-url", "origin"])
+            .filter(|s| !s.is_empty());
+        let (ahead, behind) = if upstream.is_some() {
+            git_stdout(&git_bin, &source, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
+                .and_then(|s| {
+                    let mut it = s.split_whitespace();
+                    let a = it.next()?.parse::<usize>().ok()?;
+                    let b = it.next()?.parse::<usize>().ok()?;
+                    Some((a, b))
+                })
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let out = new_cmd(&git_bin)
+            .args(["-C", &repo_dir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"])
+            .output()
+            .map_err(|e| format!("执行 git status 失败：{}", e))?;
+        if !out.status.success() {
+            let detail = git_stderr_or_stdout(&out);
+            return Err(format!("读取 Git 状态失败：{}", detail));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (changes, has_conflicts) = parse_porcelain_changes(&stdout);
+        Ok(LocalGitStatus {
+            branch,
+            upstream,
+            remote_url,
+            ahead,
+            behind,
+            changes,
+            has_conflicts,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Pull latest changes for a writable local Git folder library via `git pull --rebase`.
+/// Aborts the rebase cleanly if conflicts occur so the working tree is never left half-merged.
+#[tauri::command]
+pub async fn git_local_pull(id: String, state: State<'_, AppState>) -> Result<GitPullResult, String> {
+    let lib = require_local_git_lib(&state, &id, true)?;
+    if state.building.lock().unwrap().contains(&id) {
+        return Err("正在建立这个知识库的索引，请稍后再拉取".into());
+    }
+    let config_dir = state.config_dir.clone();
+    let source = lib.source.clone();
+    let title = lib.title.clone();
+
+    let updated = tauri::async_runtime::spawn_blocking(move || {
+        let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令")?;
+        if is_dirty(&git_bin, &source)? {
+            return Err("当前有未提交的修改，请先提交后再拉取远程更新。".into());
+        }
+        let before = rev_parse(&git_bin, &source, "HEAD");
+        let repo_dir = git_path(&source);
+        let out = new_cmd(&git_bin)
+            .args(["-C", &repo_dir, "pull", "--rebase"])
+            .output()
+            .map_err(|e| format!("执行 git pull 失败：{}", e))?;
+        if !out.status.success() {
+            let detail = git_stderr_or_stdout(&out);
+            // If rebase stopped on conflict, abort it to leave the repo clean.
+            let _ = new_cmd(&git_bin).args(["-C", &repo_dir, "rebase", "--abort"]).output();
+            if detail.to_ascii_lowercase().contains("conflict") {
+                return Err("拉取时与远程存在冲突，已自动撤销本次合并以保护本地文件。请打开文件夹用 Git 工具处理冲突。".into());
+            }
+            return Err(if detail.is_empty() {
+                "拉取远程更新失败，请打开文件夹检查 Git 状态。".into()
+            } else {
+                format!("拉取远程更新失败：{}", detail)
+            });
+        }
+        let after = rev_parse(&git_bin, &source, "HEAD");
+        Ok::<bool, String>(before != after)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if updated {
+        state.folders.write().unwrap().remove(&id);
+        state.titles.write().unwrap().remove(&id);
+    }
+    Ok(GitPullResult {
+        updated,
+        title: title.clone(),
+        message: if updated {
+            format!("已拉取「{}」的最新更新", title)
+        } else {
+            format!("「{}」已是最新版本", title)
+        },
+    })
+}
+
+#[derive(Serialize)]
+pub struct LocalGitCommitResult {
+    committed: bool,
+    pushed: bool,
+    message: String,
+}
+
+/// Stage all changes, commit (if there are changes), and optionally push for a writable local Git folder library.
+#[tauri::command]
+pub async fn git_local_commit_push(
+    id: String,
+    message: String,
+    push: bool,
+    state: State<'_, AppState>,
+) -> Result<LocalGitCommitResult, String> {
+    let lib = require_local_git_lib(&state, &id, true)?;
+    let config_dir = state.config_dir.clone();
+    let source = lib.source.clone();
+    let msg = message.trim().to_string();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令")?;
+        let repo_dir = git_path(&source);
+
+        let status_out = new_cmd(&git_bin)
+            .args(["-C", &repo_dir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"])
+            .output()
+            .map_err(|e| format!("执行 git status 失败：{}", e))?;
+        let stdout = String::from_utf8_lossy(&status_out.stdout);
+        let (changes, has_conflicts) = parse_porcelain_changes(&stdout);
+        if has_conflicts {
+            return Err("仓库当前存在未解决的合并冲突，请先打开文件夹处理冲突后再提交。".into());
+        }
+
+        let mut committed = false;
+        if !changes.is_empty() {
+            if msg.is_empty() {
+                return Err("请填写提交说明".into());
+            }
+            let add_out = new_cmd(&git_bin)
+                .args(["-C", &repo_dir, "add", "-A"])
+                .output()
+                .map_err(|e| format!("执行 git add 失败：{}", e))?;
+            if !add_out.status.success() {
+                return Err(format!("暂存修改失败：{}", git_stderr_or_stdout(&add_out)));
+            }
+            let commit_out = new_cmd(&git_bin)
+                .args(["-C", &repo_dir, "commit", "-m", &msg])
+                .output()
+                .map_err(|e| format!("执行 git commit 失败：{}", e))?;
+            if !commit_out.status.success() {
+                return Err(format!("提交失败：{}", git_stderr_or_stdout(&commit_out)));
+            }
+            committed = true;
+        }
+
+        if push {
+            let push_out = new_cmd(&git_bin)
+                .args(["-C", &repo_dir, "push"])
+                .output()
+                .map_err(|e| format!("执行 git push 失败：{}", e))?;
+            if !push_out.status.success() {
+                let detail = git_stderr_or_stdout(&push_out);
+                let prefix = if committed { "已提交到本地，但推送失败：" } else { "推送失败：" };
+                return Err(format!("{}{}", prefix, if detail.is_empty() { "请检查远程仓库权限或网络" } else { &detail }));
+            }
+            return Ok(LocalGitCommitResult {
+                committed,
+                pushed: true,
+                message: if committed { "已提交并推送到远程仓库".into() } else { "已推送到远程仓库".into() },
+            });
+        }
+
+        Ok(LocalGitCommitResult {
+            committed,
+            pushed: false,
+            message: if committed { "已提交到本地仓库".into() } else { "没有需要提交的修改".into() },
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

@@ -878,6 +878,8 @@ pub struct LibraryDto {
     writable: bool,
     /// remote git URL (non-empty for read-only git remote libraries)
     remote: String,
+    /// true when a local folder library's root contains a `.git` repository
+    is_git_repo: bool,
     /// the source cannot be opened (moved, deleted …)
     error: Option<String>,
     data_version: Option<String>,
@@ -922,9 +924,11 @@ fn status_of(state: &AppState) -> StatusDto {
             let index_data_version = SearchIndex::data_version(&dir);
             let index_ready = state.index(&l.id).is_some() && (l.kind != "zim" || data_version.is_some() && data_version == index_data_version);
             let index_issues = index_cmds::index_issue_count(&dir);
+            let is_git_repo = l.kind == "folder" && l.remote.is_empty() && Path::new(&l.source).join(".git").exists();
             LibraryDto {
                 writable,
                 remote: l.remote,
+                is_git_repo,
                 error,
                 data_version,
                 index_ready,

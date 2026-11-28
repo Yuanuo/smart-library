@@ -95,6 +95,9 @@ export const addGitLibrary = (url, dest, title, branch, exts, maxMb, libraryId =
   invoke("add_git_library", { url, dest, title, branch, exts, maxMb, libraryId });
 export const gitStatusAll = (fetch = false) => invoke("git_status_all", { fetch });
 export const gitPullLibrary = (id) => invoke("git_pull_library", { id });
+export const gitLocalStatus = (id, fetch = false) => invoke("git_local_status", { id, fetch });
+export const gitLocalPull = (id) => invoke("git_local_pull", { id });
+export const gitLocalCommitPush = (id, message, push = true) => invoke("git_local_commit_push", { id, message, push });
 export const renameNote = (lib, id, title) => invoke("rename_note", { lib, id, title });
 /** Keep a picture (an ArrayBuffer) for the notes of a library; resolves to its name. */
 /** Keep a picture for a note; `path`: the note (a file of a local folder keeps its pictures beside it). */
