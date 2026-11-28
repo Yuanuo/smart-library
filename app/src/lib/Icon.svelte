@@ -69,6 +69,8 @@
     <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" fill-opacity="0.2" /><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11" />
   {:else if name === "info"}
     <circle cx="12" cy="12" r="8.5" /><path d="M12 11v5.5" /><circle cx="12" cy="7.8" r="0.9" fill="currentColor" />
+  {:else if name === "alert"}
+    <path d="M10.3 3.9 2.4 17.5A1.8 1.8 0 0 0 4 20.2h16a1.8 1.8 0 0 0 1.6-2.7L13.7 3.9a1.9 1.9 0 0 0-3.4 0z" fill="currentColor" fill-opacity="0.16" /><path d="M12 9.2v4.6" /><circle cx="12" cy="16.8" r="0.8" fill="currentColor" />
   {:else if name === "locate"}
     <circle cx="12" cy="12" r="6" /><circle cx="12" cy="12" r="1.5" fill="currentColor" /><path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
   {:else if name === "sparkles"}

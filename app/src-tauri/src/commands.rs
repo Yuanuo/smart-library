@@ -813,6 +813,8 @@ pub struct LibraryDto {
     index_ready: bool,
     /// data version the index was built for (may differ from the source)
     index_data_version: Option<String>,
+    /// number of skipped/metadata-only issues recorded in the latest index report
+    index_issues: usize,
     building: bool,
 }
 
@@ -848,6 +850,7 @@ fn status_of(state: &AppState) -> StatusDto {
             let writable = l.writable || l.kind == "notes";
             let index_data_version = SearchIndex::data_version(&dir);
             let index_ready = state.index(&l.id).is_some() && (l.kind != "zim" || data_version.is_some() && data_version == index_data_version);
+            let index_issues = index_cmds::index_issue_count(&dir);
             LibraryDto {
                 writable,
                 remote: l.remote,
@@ -855,6 +858,7 @@ fn status_of(state: &AppState) -> StatusDto {
                 data_version,
                 index_ready,
                 index_data_version,
+                index_issues,
                 building: building.contains(&l.id),
                 id: l.id,
                 kind: l.kind,

@@ -76,8 +76,6 @@
               </li>
             {/each}
           </ul>
-        {:else}
-          <p class="muted">报告未记录跳过的文件或无法提取的正文。</p>
         {/if}
       {/if}
       {#if error}<p class="error" role="alert">{error}</p>{/if}

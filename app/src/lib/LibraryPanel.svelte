@@ -38,6 +38,43 @@
     for (const id of Object.keys(nodes)) loadSeen(id);
   });
 
+  // per-library index issues keyed by relative path, for subtle warning markers on tree nodes
+  let indexIssues = $state({}); // lib id -> Map(path -> issue)
+  const loadedIssueKey = new Map(); // lib id -> `${issues}:${version}`
+  $effect(() => {
+    const alive = new Set();
+    for (const l of libraries) {
+      alive.add(l.id);
+      if (!l.index_issues) {
+        if (indexIssues[l.id]) delete indexIssues[l.id];
+        loadedIssueKey.delete(l.id);
+        continue;
+      }
+      if (!open[l.id]) continue;
+      const sig = `${l.index_issues}:${l.index_data_version ?? ""}`;
+      if (loadedIssueKey.get(l.id) === sig) continue;
+      loadedIssueKey.set(l.id, sig);
+      const id = l.id;
+      api.indexReport(id).then((list) => {
+        if (loadedIssueKey.get(id) !== sig) return;
+        const map = new Map();
+        for (const item of list ?? []) {
+          if (item.path) map.set(item.path, item);
+        }
+        if (map.size) indexIssues[id] = map;
+        else delete indexIssues[id];
+      }).catch(() => {
+        if (loadedIssueKey.get(id) === sig) loadedIssueKey.delete(id);
+      });
+    }
+    for (const id of untrack(() => Object.keys(indexIssues))) {
+      if (!alive.has(id)) {
+        delete indexIssues[id];
+        loadedIssueKey.delete(id);
+      }
+    }
+  });
+
   // several nodes picked with Ctrl / Shift + click (one library at a time)
   let multi = $state({ lib: null, keys: new Set(), anchor: null });
   const clearPicked = () => {
@@ -1441,7 +1478,7 @@
           { label: "加入搜索范围", action: () => onsearchfrom("scope-add", { scopes: [scopeOf(l, null)] }), disabled: !l.index_ready },
           { label: "加入每日一句来源", action: () => onsearchfrom("daily-add", { lib: l.id, label: l.title, within: null }), disabled: !l.index_ready },
           { label: l.index_ready ? "重建索引" : "建立索引", action: () => onindex(l.id), disabled: building || !!l.error },
-          { label: "索引报告…", action: () => onindexdialog(l.id, "report") },
+          ...(l.index_issues > 0 ? [{ label: "索引报告…", action: () => onindexdialog(l.id, "report") }] : []),
           ...(l.kind === "folder" ? [{ label: "收录规则…", action: () => onindexdialog(l.id, "rules"), disabled: building || !!l.error }] : []),
         ],
         [
@@ -1541,6 +1578,8 @@
             marked={menuMark?.lib === l.id ? menuMark.key : null}
             seen={seen[l.id] ?? null}
             picked={multi.lib === l.id ? multi.keys : null}
+            issues={indexIssues[l.id] ?? null}
+            onissue={() => onindexdialog?.(l.id, "report")}
             onselect={(node, key, e) => pickNode(l, node, key, e)}
             onclear={clearPicked}
             ontoggle={(key) => toggleNode(l.id, key)}

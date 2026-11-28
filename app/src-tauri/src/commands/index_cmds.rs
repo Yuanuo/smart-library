@@ -210,6 +210,10 @@ fn save_index_report(dir: &Path, issues: &[folder::FolderIndexIssue]) {
     }
 }
 
+pub(super) fn index_issue_count(dir: &Path) -> usize {
+    read_index_report(dir).ok().flatten().map_or(0, |r| r.len())
+}
+
 #[tauri::command]
 pub async fn index_report(lib: String, state: State<'_, AppState>) -> Result<Option<Vec<folder::FolderIndexIssue>>, String> {
     state.library(&lib)?;
@@ -257,6 +261,7 @@ struct IndexDoneDto {
     lib: String,
     ok: bool,
     message: String,
+    issues: usize,
 }
 
 const FOLDER_SNAPSHOT_FILE: &str = "folder-snapshot.json";
@@ -755,11 +760,13 @@ pub async fn build_index(
                 lib: lib.clone(),
                 ok: true,
                 message,
+                issues: index_issue_count(&state.index_dir(&lib)),
             },
             Err(message) => IndexDoneDto {
                 lib: lib.clone(),
                 ok: false,
                 message,
+                issues: 0,
             },
         };
         let _ = app.emit("index-done", done);
@@ -924,11 +931,13 @@ pub async fn props_set(
                 lib: lib.clone(),
                 ok: true,
                 message: format!("属性已更新到索引（{} 篇）", n),
+                issues: index_issue_count(&state.index_dir(&lib)),
             },
             Err(e) => IndexDoneDto {
                 lib: lib.clone(),
                 ok: false,
                 message: format!("更新索引失败：{}，可以重建索引", e),
+                issues: 0,
             },
         };
         let _ = app.emit("index-done", done);

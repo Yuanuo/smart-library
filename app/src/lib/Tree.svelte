@@ -6,7 +6,7 @@
   import Tree from "./Tree.svelte";
   import Icon from "./Icon.svelte";
 
-  let { nodes, onopen, ontoggle, oncontext = null, ondrag = null, expanded, depth = 0, prefix = "", current = null, active = null, marked = null, seen = null, picked = null, onselect = null, onclear = null } = $props();
+  let { nodes, onopen, ontoggle, oncontext = null, ondrag = null, expanded, depth = 0, prefix = "", current = null, active = null, marked = null, seen = null, picked = null, issues = null, onissue = null, onselect = null, onclear = null } = $props();
   const wasOpened = (n) => !!seen && ((n.book_id && seen.books.has(n.book_id)) || (n.path && seen.paths.has(n.path)));
 
   /** Ctrl / Shift + click picks nodes (several can be picked); a plain click opens. */
@@ -26,6 +26,7 @@
     {@const key = `${prefix}/${i}`}
     {@const hasChildren = node.children.length > 0 || !!node.lazy}
     {@const open = !!expanded[key]}
+    {@const issue = issues && node.rel ? issues.get(node.rel) : null}
     <li>
       <div class="row" class:current={current === key} class:active={active === key} class:row-current={active === key} class:marked={marked === key} class:picked={picked?.has(key)} data-key={key} data-rel={node.rel ?? undefined} data-isdir={node.rel != null && node.path == null ? "1" : undefined} style="padding-left: {depth * 14 + 4}px"
         role="presentation" oncontextmenu={(e) => oncontext?.(node, key, e)} onpointerdown={(e) => ondrag?.(node, key, e)}>
@@ -46,9 +47,20 @@
         {:else}
           <button class="folder" onclick={(e) => click(e, node, key, () => { onopen(node, key); if (hasChildren) ontoggle(key); })} title={node.title}>{node.title}</button>
         {/if}
+        {#if issue}
+          <button
+            type="button"
+            class="issue-mark"
+            tabindex="-1"
+            aria-label={issue.metadata_only ? "仅收录文件信息" : "未建立索引"}
+            title={`${issue.metadata_only ? "仅收录文件信息" : "未建立索引"}：${issue.reason}\n点击查看索引报告`}
+            onclick={(e) => { e.stopPropagation(); onissue?.(issue); }}>
+            <Icon name="alert" size={14} />
+          </button>
+        {/if}
       </div>
       {#if hasChildren && open}
-        <Tree nodes={node.children} {onopen} {ontoggle} {oncontext} {ondrag} {expanded} depth={depth + 1} prefix={key} {current} {active} {marked} {seen} {picked} {onselect} {onclear} />
+        <Tree nodes={node.children} {onopen} {ontoggle} {oncontext} {ondrag} {expanded} depth={depth + 1} prefix={key} {current} {active} {marked} {seen} {picked} {issues} {onissue} {onselect} {onclear} />
       {/if}
     </li>
   {/each}
@@ -86,4 +98,24 @@
   .twisty:hover { background: var(--accent-soft); color: var(--accent); }
   .row:hover:not(.picked):not(.marked) { background: var(--accent-soft); }
   .unsupported { color: var(--muted); cursor: default; }
+  .issue-mark {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    margin-right: 2px;
+    border: none;
+    border-radius: 4px;
+    background: none;
+    color: var(--hl);
+    opacity: 0.78;
+    cursor: pointer;
+  }
+  .issue-mark:hover {
+    opacity: 1;
+    background: color-mix(in srgb, var(--hl) 14%, transparent);
+  }
 </style>

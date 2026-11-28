@@ -819,9 +819,11 @@
     const un2 = api.onIndexDone((d) => {
       delete progress[d.lib];
       const l = libraries.find((x) => x.id === d.lib);
-      if (d.ok) push("notice", `${l?.title ?? d.lib}：${d.message}`, [
-        { label: "查看索引报告", onClick: () => openIndexDialog(d.lib, "report") },
-      ]);
+      if (d.ok) push(
+        "notice",
+        `${l?.title ?? d.lib}：${d.message}`,
+        d.issues > 0 ? [{ label: "查看索引报告", onClick: () => openIndexDialog(d.lib, "report") }] : [],
+      );
       else error = `${l?.title ?? d.lib}：${d.message}`;
       refresh();
     });
