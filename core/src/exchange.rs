@@ -870,13 +870,15 @@ fn strip_rel_prefix(rel: &str, prefix: &str) -> String {
     rel.strip_prefix(&format!("{}/", prefix)).unwrap_or(rel).to_string()
 }
 
-/// Filter a `.meta.json` so it keeps `"*"` and only `"list"` entries whose name
+/// Filter a `.meta.json` so it keeps `"."` (or legacy `"*"`) and only `"list"` entries whose name
 /// is in `keep_names`. Returns `None` if nothing remains.
 fn filter_dir_meta(raw: &str, keep_names: &std::collections::HashSet<String>) -> Option<String> {
     let val: Value = serde_json::from_str(raw).ok()?;
     let obj = val.as_object()?;
     let mut out = serde_json::Map::new();
-    if let Some(star) = obj.get("*") {
+    if let Some(dot) = obj.get(".") {
+        out.insert(".".into(), dot.clone());
+    } else if let Some(star) = obj.get("*") {
         out.insert("*".into(), star.clone());
     }
     if let Some(arr) = obj.get("list").and_then(|v| v.as_array()) {

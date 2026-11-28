@@ -5892,7 +5892,7 @@ mod library_id_tests {
         let meta: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(root.join("专题/.meta.json")).unwrap(),
         ).unwrap();
-        assert_eq!(meta["*"]["period"], "宋");
+        assert_eq!(meta["."]["period"], "宋");
         assert!(state.props.all(&lib.id).unwrap().is_empty());
 
         state.flush_dirty(std::slice::from_ref(&lib));

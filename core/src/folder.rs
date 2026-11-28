@@ -1379,13 +1379,13 @@ impl FolderLibrary {
         self.folder_dims(rel, |_| None).0
     }
 
-    /// Only the `.meta.json` dimensions defined directly on `rel` (a folder's `"*"`
-    /// or a file's own `"list"` entry), without inherited ancestor values.
+    /// Only the `.meta.json` dimensions defined directly on `rel` (a folder's `"."`
+    /// / legacy `"*"` or a file's own `"list"` entry), without inherited ancestor values.
     pub fn dir_meta_own_dims(&self, rel: &str) -> crate::props::Dims {
         let Ok(target) = self.abs(rel) else { return crate::props::Dims::new() };
         if target.is_dir() {
             read_dir_meta(&target.join(DIR_META_FILE))
-                .and_then(|dm| dm.get("*").cloned())
+                .and_then(|dm| dm.get(".").cloned())
                 .unwrap_or_default()
         } else {
             let Some(parent) = target.parent() else { return crate::props::Dims::new() };
@@ -1444,16 +1444,18 @@ impl FolderLibrary {
         };
 
         if is_dir {
-            let mut star = root
-                .get("*")
+            let mut dir_obj = root
+                .get(".")
+                .or_else(|| root.get("*"))
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
-            apply_dims_to_json_obj(&mut star, &cleaned);
-            if star.is_empty() {
-                root.remove("*");
+            apply_dims_to_json_obj(&mut dir_obj, &cleaned);
+            root.remove("*");
+            if dir_obj.is_empty() {
+                root.remove(".");
             } else {
-                root.insert("*".into(), serde_json::Value::Object(star));
+                root.insert(".".into(), serde_json::Value::Object(dir_obj));
             }
         } else {
             let file_name = rel.rsplit('/').next().unwrap_or(rel);
@@ -1564,7 +1566,7 @@ impl FolderLibrary {
             });
             if let Some(dm) = entry {
                 found_any = true;
-                if let Some(star) = dm.get("*") { merge_meta(star, &mut local); }
+                if let Some(dir_dims) = dm.get(".") { merge_meta(dir_dims, &mut local); }
             }
             if let Some(dims) = local_at(&rel_dir) {
                 local.extend(dims.clone());
@@ -1685,8 +1687,8 @@ fn read_dir_meta(path: &Path) -> Option<DirMeta> {
     let val: serde_json::Value = serde_json::from_str(&text).ok()?;
     let obj = val.as_object()?;
     let mut out = DirMeta::new();
-    if let Some(star) = obj.get("*").and_then(|v| v.as_object()) {
-        out.insert("*".to_string(), parse_dims_obj(star));
+    if let Some(dir_obj) = obj.get(".").or_else(|| obj.get("*")).and_then(|v| v.as_object()) {
+        out.insert(".".to_string(), parse_dims_obj(dir_obj));
     }
     if let Some(list) = obj.get("list").and_then(|v| v.as_array()) {
         for item in list {
@@ -2534,15 +2536,16 @@ mod tests {
         assert_eq!(raw["list"][0]["kind"], "论/经释");
         assert_eq!(raw["list"][1]["name"], "a.md");
 
-        // Update directory's "*" dims
+        // Update directory's "." dims (also migrates legacy "*" -> ".")
         let mut next_dir = crate::props::Dims::new();
         next_dir.insert("canon".into(), vec!["新文集".into()]);
         lib.set_dir_meta_dims("专题", &next_dir).unwrap();
         let raw2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(d.join("专题/.meta.json")).unwrap())
                 .unwrap();
-        assert_eq!(raw2["*"]["canon"], "新文集");
-        assert!(raw2["*"].get("period").is_none());
+        assert_eq!(raw2["."]["canon"], "新文集");
+        assert!(raw2["."].get("period").is_none());
+        assert!(raw2.get("*").is_none());
 
         // Clear b.md's dims: removes dim keys while keeping list entry & custom field
         lib.set_dir_meta_dims("专题/b.md", &crate::props::Dims::new()).unwrap();
