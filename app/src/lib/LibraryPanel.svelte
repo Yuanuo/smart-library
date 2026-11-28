@@ -1454,7 +1454,7 @@
             : []),
           ...(l.kind === "folder" && l.writable ? [{ label: "回收站…", action: () => (trashDlg = { lib: l.id, title: l.title }) }] : []),
           ...(notes ? [{ label: "回收站…", action: () => (notesTrashDlg = { lib: l.id, title: l.title }) }] : []),
-          { label: notes ? "删除知识库…" : "解除绑定…", action: () => onunbind(l), disabled: building || !!gitUpdating[l.id] },
+          { label: "删除知识库…", action: () => onunbind(l), disabled: building || !!gitUpdating[l.id] },
         ],
       ),
     };
