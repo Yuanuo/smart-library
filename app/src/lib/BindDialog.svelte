@@ -237,6 +237,7 @@
     try {
       folder = await api.inspectFolder(f);
       folderTitle = uniqueTitle(folder.name, "本地文件夹");
+      if (folder.id) libraryId = folder.id;
     } catch (e) {
       folder = null;
       error = String(e);
@@ -379,6 +380,7 @@
       gitDirInfo = info;
       if (info.is_git_repo && info.remote_url) {
         if (!gitTitleEdited && info.title) gitTitle = uniqueTitle(info.title, "远程知识库");
+        if (info.id && !libraryId.trim()) libraryId = info.id;
       } else if (fromSource) {
         gitDirError = info.is_git_repo
           ? "该 Git 仓库未配置远程地址（remote），请改用「本地文件夹」添加。"

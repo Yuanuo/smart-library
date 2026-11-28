@@ -1079,11 +1079,20 @@
     gitUpdating[l.id] = true;
     try {
       const r = await api.gitPullLibrary(l.id);
-      gitStatus[l.id] = { lib: l.id, dirty: false, has_update: false, error: null };
+      const targetId = r.new_id ?? l.id;
+      gitStatus[targetId] = { lib: targetId, dirty: false, has_update: false, error: null };
       gitNotified.delete(l.id);
-      if (r.updated) {
-        await libPanel?.reloadNode(l.id, null);
-        startIndex(l.id, true);
+      if (r.id_changed || r.title_changed) {
+        await refresh();
+      }
+      if (r.id_changed) {
+        await libPanel?.reloadNode(targetId, null);
+        startIndex(targetId, false);
+        notice = `已更新「${r.title}」并同步标准知识库 ID，正在后台重建索引…`;
+        api.prepareTitles().catch(() => {});
+      } else if (r.updated) {
+        await libPanel?.reloadNode(targetId, null);
+        startIndex(targetId, true);
         notice = opts.auto
           ? `已自动拉取并合并「${r.title}」，正在后台更新索引…`
           : `已更新「${r.title}」，正在后台更新索引…`;
@@ -1441,9 +1450,14 @@
 {#if localGitDlg}
   <LocalGitDialog
     library={localGitDlg}
-    onpulled={async (l) => {
-      await libPanel?.refreshLibrarySource(l);
-      await startIndex(l.id, true);
+    onpulled={async (l, res) => {
+      if (res?.id_changed || res?.title_changed) {
+        await refresh();
+      }
+      const targetId = res?.new_id ?? l.id;
+      const targetLib = libraries.find((x) => x.id === targetId) ?? l;
+      await libPanel?.refreshLibrarySource(targetLib);
+      await startIndex(targetId, !res?.id_changed);
       api.prepareTitles().catch(() => {});
     }}
     onnotice={(msg) => (notice = msg)}

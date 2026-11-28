@@ -44,7 +44,7 @@ pub const ASSET_PREFIX: &str = "sl://localhost/";
 
 // ------------------------------------------------------------ registry
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Library {
     /// `cbeta`, `lz`, `zb` … (also the index folder name)
     pub id: String,
@@ -68,6 +68,14 @@ pub struct Library {
     /// remote git URL when this folder library is a read-only git clone
     #[serde(default)]
     pub remote: String,
+    /// Previous library IDs kept internally so old personal data (marks,
+    /// history, workspace tabs, `smartlib://` links) keeps resolving after a
+    /// library adopts a new standard ID from `/.meta.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub id_fallbacks: Vec<String>,
+    /// True once the user explicitly renamed this library locally.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom_title: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,9 +202,16 @@ impl AppState {
             snapshots,
             dicts: RwLock::new(None),
         };
-        // Upgrade migration: existing writable folder libraries may still have
-        // node properties stored in `props.db`; merge them into `.meta.json` so
-        // `.meta.json` becomes the single source of truth without losing data.
+        // Sync folder libraries with root `/.meta.json` identity (standard id / title),
+        // then run upgrade migration for writable folder properties.
+        let startup_libs = state.libraries.read().unwrap().clone();
+        for l in startup_libs {
+            if l.kind == "folder" && Path::new(&l.source).is_dir() {
+                if let Err(e) = state.sync_folder_library_identity(&l.id) {
+                    eprintln!("failed to sync folder library identity for {}: {e}", l.id);
+                }
+            }
+        }
         if !state.db_degraded {
             let libs = state.libraries.read().unwrap().clone();
             for l in libs {
@@ -215,11 +230,8 @@ impl AppState {
     }
 
     pub(crate) fn library(&self, id: &str) -> Result<Library, String> {
-        self.libraries
-            .read()
-            .unwrap()
-            .iter()
-            .find(|l| l.id == id)
+        let libs = self.libraries.read().unwrap();
+        find_library(&libs, id)
             .cloned()
             .ok_or_else(|| format!("没有这个知识库：{}", id))
     }
@@ -715,6 +727,7 @@ fn load_registry(config_dir: &Path) -> Vec<Library> {
             max_mb: 0,
             writable: false,
             remote: String::new(),
+            ..Default::default()
         }],
         None => Vec::new(),
     }
@@ -788,25 +801,166 @@ fn zim_probe_error(path: &str) -> Option<String> {
     smart_library_core::zim::Zim::probe(Path::new(path)).err()
 }
 
+fn find_library<'a>(libs: &'a [Library], id: &str) -> Option<&'a Library> {
+    libs.iter()
+        .find(|l| l.id == id)
+        .or_else(|| libs.iter().find(|l| l.id_fallbacks.iter().any(|old| old == id)))
+}
+
+fn id_taken(libs: &[Library], id: &str, ignore_idx: Option<usize>) -> bool {
+    libs.iter().enumerate().any(|(i, l)| {
+        Some(i) != ignore_idx
+            && (l.id.eq_ignore_ascii_case(id)
+                || l.id_fallbacks.iter().any(|old| old.eq_ignore_ascii_case(id)))
+    })
+}
+
+fn is_valid_library_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+}
+
 /// `lz`, then `lz-2` … if taken.
 fn new_id(base: &str, libs: &[Library]) -> String {
     let base: String = base.to_ascii_lowercase().bytes().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_').map(char::from).take(50).collect();
     let base = base.trim_matches(['-', '_']);
     let base = if base.is_empty() { "lib" } else { base };
-    if !libs.iter().any(|l| l.id.eq_ignore_ascii_case(base)) {
+    if !id_taken(libs, base, None) {
         return base.to_string();
     }
-    (2..).map(|n| format!("{}-{}", base, n)).find(|id| !libs.iter().any(|l| l.id.eq_ignore_ascii_case(id))).unwrap()
+    (2..).map(|n| format!("{}-{}", base, n)).find(|id| !id_taken(libs, id, None)).unwrap()
 }
 
 fn library_id(requested: Option<&str>, fallback: &str, libs: &[Library]) -> Result<String, String> {
     let id = requested.unwrap_or("").trim();
     if id.is_empty() { return Ok(new_id(fallback, libs)); }
-    if id.len() > 64 || !id.bytes().next().is_some_and(|c| c.is_ascii_alphanumeric()) || !id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_') {
+    if !is_valid_library_id(id) {
         return Err("知识库 ID 须以小写字母或数字开头，只能包含小写字母、数字、连字符和下划线，最多 64 位".into());
     }
-    if libs.iter().any(|l| l.id.eq_ignore_ascii_case(id)) { return Err("知识库 ID 已被使用".into()); }
+    if id_taken(libs, id, None) { return Err("知识库 ID 已被使用".into()); }
     Ok(id.to_string())
+}
+
+#[derive(Debug, Default)]
+pub(super) struct LibraryIdentitySync {
+    pub id_changed: bool,
+    pub new_id: String,
+    pub title_changed: bool,
+    pub new_title: String,
+}
+
+impl AppState {
+    /// Sync a folder library's ID and default title against its root `/.meta.json`:
+    /// - If `/.meta.json` specifies a valid, unused `id` different from `l.id`,
+    ///   adopt it, record the previous ID in `id_fallbacks`, rename `repos/<old>`
+    ///   to `repos/<new>`, and mark the index as needing a full rebuild.
+    /// - If `/.meta.json` specifies a `title` and the user has not customized the
+    ///   library title locally (still matches the default folder/repo name), adopt it.
+    pub(super) fn sync_folder_library_identity(&self, id: &str) -> Result<LibraryIdentitySync, String> {
+        let current = self.library(id)?;
+        if current.kind != "folder" || !Path::new(&current.source).is_dir() {
+            return Ok(LibraryIdentitySync {
+                new_id: current.id,
+                new_title: current.title,
+                ..Default::default()
+            });
+        }
+        let meta = folder::read_library_meta(Path::new(&current.source));
+        if meta.id.is_none() && meta.title.is_none() {
+            return Ok(LibraryIdentitySync {
+                new_id: current.id,
+                new_title: current.title,
+                ..Default::default()
+            });
+        }
+
+        let mut old_id_migrated: Option<String> = None;
+        let mut sync = LibraryIdentitySync {
+            new_id: current.id.clone(),
+            new_title: current.title.clone(),
+            ..Default::default()
+        };
+        let mut dirty_registry = false;
+
+        {
+            let mut libs = self.libraries.write().unwrap();
+            let Some(idx) = libs.iter().position(|l| l.id == current.id) else {
+                return Ok(sync);
+            };
+            if let Some(target_id) = meta.id.as_deref() {
+                if is_valid_library_id(target_id)
+                    && !libs[idx].id.eq_ignore_ascii_case(target_id)
+                    && !id_taken(&libs, target_id, Some(idx))
+                {
+                    let prev_id = libs[idx].id.clone();
+                    if !libs[idx].id_fallbacks.iter().any(|x| x == &prev_id) {
+                        libs[idx].id_fallbacks.push(prev_id.clone());
+                    }
+                    libs[idx].id_fallbacks.retain(|x| !x.eq_ignore_ascii_case(target_id));
+                    libs[idx].id = target_id.to_string();
+                    old_id_migrated = Some(prev_id);
+                    sync.id_changed = true;
+                    sync.new_id = target_id.to_string();
+                    dirty_registry = true;
+                }
+            }
+            if let Some(target_title) = meta.title.as_deref() {
+                let default_name = if !libs[idx].remote.is_empty() {
+                    git_cmds::repo_name_from_url(&libs[idx].remote)
+                } else {
+                    Path::new(&libs[idx].source)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                };
+                let is_still_default = !libs[idx].custom_title && libs[idx].title == default_name;
+                let title_taken = libs
+                    .iter()
+                    .enumerate()
+                    .any(|(i, l)| i != idx && l.title == target_title);
+                if is_still_default && libs[idx].title != target_title && !title_taken {
+                    libs[idx].title = target_title.to_string();
+                    sync.title_changed = true;
+                    sync.new_title = target_title.to_string();
+                    dirty_registry = true;
+                }
+            }
+        }
+
+        if let Some(old_id) = old_id_migrated {
+            let old_repo = self.data_dir.join("repos").join(&old_id);
+            let new_repo = self.data_dir.join("repos").join(&sync.new_id);
+            if old_repo.exists() && !new_repo.exists() {
+                if let Some(parent) = new_repo.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::rename(&old_repo, &new_repo);
+            }
+            let new_index_dir = self.index_dir(&sync.new_id);
+            if new_index_dir.join("smart-library-index.json").exists() {
+                let _ = std::fs::write(new_index_dir.join("rebuild-required"), b"id-changed");
+            }
+            self.folders.write().unwrap().remove(&old_id);
+            self.titles.write().unwrap().remove(&old_id);
+            self.indexes.write().unwrap().remove(&old_id);
+            self.dirty.lock().unwrap().remove(&old_id);
+            self.stamps
+                .lock()
+                .unwrap()
+                .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
+        }
+        if sync.title_changed {
+            self.titles.write().unwrap().remove(&sync.new_id);
+        }
+        if dirty_registry {
+            self.save_registry()?;
+        }
+        Ok(sync)
+    }
 }
 
 /// Bytes of an image for the `sl` protocol: `<lib>/<path in the bookcase>`.
@@ -880,6 +1034,8 @@ pub struct LibraryDto {
     remote: String,
     /// true when a local folder library's root contains a `.git` repository
     is_git_repo: bool,
+    /// previous library IDs kept internally for compatibility
+    id_fallbacks: Vec<String>,
     /// the source cannot be opened (moved, deleted …)
     error: Option<String>,
     data_version: Option<String>,
@@ -929,6 +1085,7 @@ fn status_of(state: &AppState) -> StatusDto {
                 writable,
                 remote: l.remote,
                 is_git_repo,
+                id_fallbacks: l.id_fallbacks,
                 error,
                 data_version,
                 index_ready,
@@ -1022,7 +1179,7 @@ pub async fn add_zim(
         if libs.iter().any(|l| l.kind == "zim" && same_path(&l.source, &path)) { return Err("这个 ZIM 数据包已经绑定".into()); }
         let title = Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "ZIM".into());
         let id = self::library_id(library_id.as_deref(), "zim", &libs)?;
-        libs.push(Library { id: id.clone(), kind: "zim".into(), title, source: path, tree: String::new(), exts: vec![], max_mb: 0, writable: false, remote: String::new() });
+        libs.push(Library { id: id.clone(), kind: "zim".into(), title, source: path, tree: String::new(), exts: vec![], max_mb: 0, writable: false, remote: String::new(), ..Default::default() });
         id
     };
     // Keep what was just read: a big archive takes minutes to open, and
@@ -1150,6 +1307,7 @@ pub async fn bind_libraries(
                         max_mb: 0,
                         writable: false,
                         remote: String::new(),
+            ..Default::default()
                     });
                 }
             }
@@ -1177,6 +1335,7 @@ pub async fn bind_libraries(
                 max_mb: 0,
                 writable: false,
                 remote: String::new(),
+            ..Default::default()
             });
         }
         *guard = libs;
@@ -1249,6 +1408,7 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
 pub struct FolderDto {
     path: String,
     name: String,
+    id: Option<String>,
     /// why it cannot be linked, if so
     conflict: Option<String>,
 }
@@ -1258,8 +1418,11 @@ pub async fn inspect_folder(path: String, state: State<'_, AppState>) -> Result<
     let canon = folder::canonical(&path)?;
     let libs = state.libraries.read().unwrap().clone();
     let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
+    let meta = folder::read_library_meta(Path::new(&canon));
+    let fallback_name = Path::new(&canon).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| canon.clone());
     Ok(FolderDto {
-        name: Path::new(&canon).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| canon.clone()),
+        name: meta.title.unwrap_or(fallback_name),
+        id: meta.id.filter(|id| is_valid_library_id(id) && !id_taken(&libs, id, None)),
         conflict: folder::conflict(&existing, &canon),
         path: canon,
     })
@@ -1289,18 +1452,31 @@ pub async fn add_folder(
         if let Some(c) = folder::conflict(&existing, &canon) {
             return Err(c);
         }
-        let name = Path::new(&canon).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
-        let id = self::library_id(library_id.as_deref(), "folder", &libs)?;
+        let meta = folder::read_library_meta(Path::new(&canon));
+        let default_name = Path::new(&canon).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "folder".into());
+        let preferred_id = library_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| meta.id.as_deref().filter(|id| is_valid_library_id(id) && !id_taken(&libs, id, None)));
+        let id = self::library_id(preferred_id, "folder", &libs)?;
+        let requested_title = title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let chosen_title = requested_title
+            .map(String::from)
+            .or_else(|| meta.title.clone())
+            .unwrap_or_else(|| default_name.clone());
+        let custom_title = requested_title.is_some_and(|t| t != default_name && meta.title.as_deref() != Some(t));
         libs.push(Library {
             id,
             kind: "folder".into(),
-            title: title.filter(|t| !t.trim().is_empty()).unwrap_or(name),
+            title: chosen_title,
             source: canon,
             tree: String::new(),
             exts,
             max_mb,
             writable: writable.unwrap_or(false),
             remote: String::new(),
+            custom_title,
+            ..Default::default()
         });
     }
     state.save_registry()?;
@@ -1451,7 +1627,7 @@ fn add_notes_library(state: &AppState, title: &str, requested_id: Option<&str>) 
             return Err("已经有同名的知识库".into());
         }
         let id = library_id(requested_id, "notes", &libs)?;
-        let lib = Library { id, kind: "notes".into(), title, source: String::new(), tree: String::new(), exts: Vec::new(), max_mb: 0, writable: true, remote: String::new() };
+        let lib = Library { id, kind: "notes".into(), title, source: String::new(), tree: String::new(), exts: Vec::new(), max_mb: 0, writable: true, remote: String::new(), ..Default::default() };
         libs.push(lib.clone());
         lib
     };
@@ -1478,13 +1654,24 @@ pub async fn rename_library(id: String, title: String, state: State<'_, AppState
     if title.is_empty() {
         return Err("请填写知识库名称".into());
     }
-    {
+    let writable_folder_lib = {
         let mut libs = state.libraries.write().unwrap();
         if libs.iter().any(|l| l.id != id && l.title == title) {
             return Err("已经有同名的知识库".into());
         }
         let l = libs.iter_mut().find(|l| l.id == id).ok_or("找不到这个知识库")?;
-        l.title = title;
+        l.title = title.clone();
+        l.custom_title = true;
+        if l.kind == "folder" && l.writable && l.remote.is_empty() {
+            Some(l.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(l) = writable_folder_lib {
+        if let Ok(f) = state.folder(&l) {
+            let _ = f.set_library_title(&title);
+        }
     }
     state.titles.write().unwrap().remove(&id);
     state.save_registry()?;
@@ -5004,13 +5191,13 @@ pub async fn mark_list(
     Ok(rows
         .into_iter()
         .map(|m| {
-            let l = libs.iter().find(|l| l.id == m.lib);
+            let l = find_library(&libs, &m.lib);
             MarkDto {
                 available: l.is_some(),
                 lib_title: l.map(|l| l.title.clone()).unwrap_or(m.lib_title),
                 id: m.id,
                 kind: m.kind,
-                lib: m.lib,
+                lib: l.map(|l| l.id.clone()).unwrap_or(m.lib),
                 path: m.path,
                 book_id: m.book_id,
                 lb: m.lb,
@@ -5215,10 +5402,10 @@ pub async fn recent_list(filter: Option<String>, limit: Option<usize>, state: St
     Ok(rows
         .into_iter()
         .filter_map(|e| {
-            let l = libs.iter().find(|l| l.id == e.lib)?;
+            let l = find_library(&libs, &e.lib)?;
             Some(RecentDto {
                 lib_title: l.title.clone(),
-                lib: e.lib,
+                lib: l.id.clone(),
                 path: e.path,
                 book_id: e.book_id,
                 title: e.title,
@@ -5566,7 +5753,7 @@ mod library_id_tests {
 
     #[test]
     fn validates_unique_immutable_ids_and_safe_defaults() {
-        let libs = vec![Library { id: "wikiquote".into(), kind: "zim".into(), title: "test".into(), source: String::new(), tree: String::new(), exts: vec![], max_mb: 0, writable: false, remote: String::new() }];
+        let libs = vec![Library { id: "wikiquote".into(), kind: "zim".into(), title: "test".into(), source: String::new(), tree: String::new(), exts: vec![], max_mb: 0, writable: false, remote: String::new(), ..Default::default() }];
         assert_eq!(library_id(Some("wikipedia"), "zim", &libs).unwrap(), "wikipedia");
         assert!(library_id(Some("wikiquote"), "zim", &libs).is_err());
         assert!(library_id(Some("../private"), "zim", &libs).is_err());
@@ -5624,6 +5811,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: true,
             remote: String::new(),
+            ..Default::default()
         };
         let open = || AppState::new(tmp.join("cfg"), tmp.join("data"));
         {
@@ -5670,6 +5858,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: true,
             remote: String::new(),
+            ..Default::default()
         };
         let folder = state.folder(&lib).unwrap();
         let files = folder.files();
@@ -5715,6 +5904,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: true,
             remote: String::new(),
+            ..Default::default()
         };
         let open = || AppState::new(tmp.join("cfg"), tmp.join("data"));
         let version;
@@ -5771,6 +5961,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: false,
             remote: String::new(),
+            ..Default::default()
         };
         let open = || AppState::new(tmp.join("cfg"), tmp.join("data"));
         {
@@ -5828,6 +6019,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: false,
             remote: String::new(),
+            ..Default::default()
         };
         let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
         let folder = state.folder(&lib).unwrap();
@@ -5869,6 +6061,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: false,
             remote: String::new(),
+            ..Default::default()
         };
         let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
         let folder = state.folder(&lib).unwrap(); // cached while read-only
@@ -5930,6 +6123,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: true,
             remote: String::new(),
+            ..Default::default()
         };
         std::fs::write(
             cfg.join("libraries.json"),
@@ -5959,6 +6153,71 @@ mod library_id_tests {
     }
 
     #[test]
+    fn sync_folder_library_identity_updates_id_with_fallbacks_and_preserves_custom_title() {
+        let tmp = std::env::temp_dir().join(format!("sl_id_fallback_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root1 = tmp.join("repo-one");
+        let root2 = tmp.join("repo-two");
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+        std::fs::write(
+            root1.join(".meta.json"),
+            r#"{"." : {"id": "std-lib", "title": "标准公共库"}}"#,
+        ).unwrap();
+        std::fs::write(
+            root2.join(".meta.json"),
+            r#"{"." : {"id": "std-lib-2", "title": "标准库二"}}"#,
+        ).unwrap();
+
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(data.join("repos/remote/index")).unwrap();
+        std::fs::write(data.join("repos/remote/index/smart-library-index.json"), b"{}").unwrap();
+
+        let lib1 = Library {
+            id: "remote".into(),
+            kind: "folder".into(),
+            title: "repo-one".into(),
+            source: root1.to_string_lossy().into_owned(),
+            remote: "https://example.com/org/repo-one.git".into(),
+            ..Default::default()
+        };
+        let lib2 = Library {
+            id: "remote-2".into(),
+            kind: "folder".into(),
+            title: "我的自定义名".into(),
+            source: root2.to_string_lossy().into_owned(),
+            remote: "https://example.com/org/repo-two.git".into(),
+            custom_title: true,
+            ..Default::default()
+        };
+        std::fs::write(
+            cfg.join("libraries.json"),
+            serde_json::to_vec(&serde_json::json!({ "libraries": [&lib1, &lib2] })).unwrap(),
+        ).unwrap();
+
+        let state = AppState::new(cfg, data.clone());
+        // lib1 adopted standard ID + title, recorded old ID in id_fallbacks, renamed repos/remote -> repos/std-lib
+        let got1 = state.library("std-lib").unwrap();
+        assert_eq!(got1.id, "std-lib");
+        assert_eq!(got1.title, "标准公共库");
+        assert_eq!(got1.id_fallbacks, vec!["remote".to_string()]);
+        // Old ID still resolves via id_fallbacks!
+        assert_eq!(state.library("remote").unwrap().id, "std-lib");
+        assert!(!data.join("repos/remote").exists());
+        assert!(data.join("repos/std-lib/index/rebuild-required").exists());
+
+        // lib2 adopted standard ID, but kept user's custom title
+        let got2 = state.library("std-lib-2").unwrap();
+        assert_eq!(got2.title, "我的自定义名");
+        assert_eq!(state.library("remote-2").unwrap().id, "std-lib-2");
+
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
     fn note_index_recovers_saved_changes_after_restart() {
         let tmp = std::env::temp_dir().join(format!("sl_notes_index_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -5972,6 +6231,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: true,
             remote: String::new(),
+            ..Default::default()
         };
         let open = || AppState::new(tmp.join("cfg"), tmp.join("data"));
         {
@@ -6026,6 +6286,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: true,
             remote: String::new(),
+            ..Default::default()
         };
         // Simulate an existing index directory and an in-flight build
         let idx_dir = state.index_dir(&lib.id);
@@ -6070,6 +6331,7 @@ mod library_id_tests {
             max_mb: 0,
             writable: true,
             remote: String::new(),
+            ..Default::default()
         };
         state.libraries.write().unwrap().push(lib.clone());
         state.sidecar_sync(&lib.id);

@@ -53,7 +53,11 @@
     try {
       const res = await api.gitLocalPull(library.id);
       info = res.message;
-      if (res.updated) onpulled?.(library);
+      if (res.updated || res.id_changed || res.title_changed) onpulled?.(library, res);
+      if (res.id_changed) {
+        onclose();
+        return;
+      }
       await refresh(false);
     } catch (e) {
       error = String(e);

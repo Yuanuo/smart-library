@@ -100,7 +100,7 @@ fn resolve_git(config_dir: &Path) -> Option<(String, String)> {
     None
 }
 
-fn repo_name_from_url(url: &str) -> String {
+pub(super) fn repo_name_from_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/').trim_end_matches('\\');
     let last = trimmed
         .rsplit(['/', '\\', ':'])
@@ -292,6 +292,7 @@ pub struct GitInspectDirDto {
     remote_url: String,
     branch: String,
     title: String,
+    id: Option<String>,
     conflict: Option<String>,
 }
 
@@ -313,6 +314,7 @@ pub async fn git_inspect_dir(path: String, state: State<'_, AppState>) -> Result
             remote_url: String::new(),
             branch: String::new(),
             title: String::new(),
+            id: None,
             conflict: None,
         });
     }
@@ -320,10 +322,10 @@ pub async fn git_inspect_dir(path: String, state: State<'_, AppState>) -> Result
         return Err(format!("目标路径不是文件夹：{}", trimmed));
     }
     let canon = folder::canonical(&trimmed)?;
-    let conflict = {
-        let libs = state.libraries.read().unwrap();
+    let (conflict, libs_snapshot) = {
+        let libs = state.libraries.read().unwrap().clone();
         let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
-        folder::conflict(&existing, &canon)
+        (folder::conflict(&existing, &canon), libs)
     };
     let is_empty = std::fs::read_dir(&canon)
         .map_err(|e| format!("{}: {}", canon, e))?
@@ -338,6 +340,7 @@ pub async fn git_inspect_dir(path: String, state: State<'_, AppState>) -> Result
             remote_url: String::new(),
             branch: String::new(),
             title: String::new(),
+            id: None,
             conflict,
         });
     }
@@ -350,19 +353,25 @@ pub async fn git_inspect_dir(path: String, state: State<'_, AppState>) -> Result
     .await
     .map_err(|e| e.to_string())?;
 
-    let (is_git_repo, remote_url, branch, title) = match detected {
+    let (is_git_repo, remote_url, branch, title, id) = match detected {
         Some((remote_url, branch)) => {
-            let title = if !remote_url.is_empty() {
-                repo_name_from_url(&remote_url)
-            } else {
-                Path::new(&canon)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            };
-            (true, remote_url, branch, title)
+            let meta = folder::read_library_meta(Path::new(&canon));
+            let title = meta.title.unwrap_or_else(|| {
+                if !remote_url.is_empty() {
+                    repo_name_from_url(&remote_url)
+                } else {
+                    Path::new(&canon)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }
+            });
+            let id = meta
+                .id
+                .filter(|id| super::is_valid_library_id(id) && !super::id_taken(&libs_snapshot, id, None));
+            (true, remote_url, branch, title, id)
         }
-        None => (false, String::new(), String::new(), String::new()),
+        None => (false, String::new(), String::new(), String::new(), None),
     };
     Ok(GitInspectDirDto {
         path: canon,
@@ -372,6 +381,7 @@ pub async fn git_inspect_dir(path: String, state: State<'_, AppState>) -> Result
         remote_url,
         branch,
         title,
+        id,
         conflict,
     })
 }
@@ -582,8 +592,19 @@ pub async fn add_git_library(
         url
     };
 
+    let meta = folder::read_library_meta(Path::new(&canon));
     let fallback_title = repo_name_from_url(&effective_url);
-    let lib_title = title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_string()).unwrap_or(fallback_title);
+    let requested_title = title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let lib_title = if let Some(t) = requested_title {
+        if t == fallback_title {
+            meta.title.clone().unwrap_or_else(|| t.to_string())
+        } else {
+            t.to_string()
+        }
+    } else {
+        meta.title.clone().unwrap_or_else(|| fallback_title.clone())
+    };
+    let custom_title = requested_title.is_some_and(|t| t != fallback_title && meta.title.as_deref() != Some(t));
     {
         let mut libs = state.libraries.write().unwrap();
         let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
@@ -593,7 +614,11 @@ pub async fn add_git_library(
             }
             return Err(c);
         }
-        let id = super::library_id(library_id.as_deref(), "remote", &libs)?;
+        let preferred_id = library_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| meta.id.as_deref().filter(|id| super::is_valid_library_id(id) && !super::id_taken(&libs, id, None)));
+        let id = super::library_id(preferred_id, "remote", &libs)?;
         libs.push(Library {
             id,
             kind: "folder".into(),
@@ -604,6 +629,8 @@ pub async fn add_git_library(
             max_mb,
             writable: false,
             remote: effective_url,
+            custom_title,
+            ..Default::default()
         });
     }
     state.save_registry()?;
@@ -693,6 +720,9 @@ pub struct GitPullResult {
     updated: bool,
     title: String,
     message: String,
+    id_changed: bool,
+    new_id: Option<String>,
+    title_changed: bool,
 }
 
 /// Update a remote git library via `git pull --ff-only`.
@@ -708,7 +738,6 @@ pub async fn git_pull_library(id: String, state: State<'_, AppState>) -> Result<
     }
     let config_dir = state.config_dir.clone();
     let source = lib.source.clone();
-    let title = lib.title.clone();
 
     let updated = tauri::async_runtime::spawn_blocking(move || {
         let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令，请在添加远程知识库中重新指定 git 位置")?;
@@ -742,14 +771,19 @@ pub async fn git_pull_library(id: String, state: State<'_, AppState>) -> Result<
         state.folders.write().unwrap().remove(&id);
         state.titles.write().unwrap().remove(&id);
     }
+    let sync = state.sync_folder_library_identity(&id)?;
+    let display_title = sync.new_title;
     Ok(GitPullResult {
         updated,
-        title: title.clone(),
+        title: display_title.clone(),
         message: if updated {
-            format!("已更新「{}」", title)
+            format!("已更新「{}」", display_title)
         } else {
-            format!("「{}」已是最新版本", title)
+            format!("「{}」已是最新版本", display_title)
         },
+        id_changed: sync.id_changed,
+        new_id: sync.id_changed.then_some(sync.new_id),
+        title_changed: sync.title_changed,
     })
 }
 
@@ -884,7 +918,6 @@ pub async fn git_local_pull(id: String, state: State<'_, AppState>) -> Result<Gi
     }
     let config_dir = state.config_dir.clone();
     let source = lib.source.clone();
-    let title = lib.title.clone();
 
     let updated = tauri::async_runtime::spawn_blocking(move || {
         let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令")?;
@@ -920,14 +953,19 @@ pub async fn git_local_pull(id: String, state: State<'_, AppState>) -> Result<Gi
         state.folders.write().unwrap().remove(&id);
         state.titles.write().unwrap().remove(&id);
     }
+    let sync = state.sync_folder_library_identity(&id)?;
+    let display_title = sync.new_title;
     Ok(GitPullResult {
         updated,
-        title: title.clone(),
+        title: display_title.clone(),
         message: if updated {
-            format!("已拉取「{}」的最新更新", title)
+            format!("已拉取「{}」的最新更新", display_title)
         } else {
-            format!("「{}」已是最新版本", title)
+            format!("「{}」已是最新版本", display_title)
         },
+        id_changed: sync.id_changed,
+        new_id: sync.id_changed.then_some(sync.new_id),
+        title_changed: sync.title_changed,
     })
 }
 

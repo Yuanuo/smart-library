@@ -1513,6 +1513,42 @@ impl FolderLibrary {
             .map_err(|e| format!("{}: {}", meta_path.display(), e))
     }
 
+    /// Persist the library display title under `"."` in the root `.meta.json`,
+    /// preserving all other fields and migrating legacy `"*"` to `"."`.
+    pub fn set_library_title(&self, title: &str) -> Result<(), String> {
+        self.need_writable()?;
+        let title = title.trim();
+        if title.is_empty() {
+            return Ok(());
+        }
+        let meta_path = self.root.join(DIR_META_FILE);
+        let mut root = if meta_path.exists() {
+            let text = std::fs::read_to_string(&meta_path)
+                .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
+            let val: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("解析 {} 失败：{}", meta_path.display(), e))?;
+            val.as_object()
+                .cloned()
+                .ok_or_else(|| format!("{} 顶层必须是 JSON 对象", meta_path.display()))?
+        } else {
+            serde_json::Map::new()
+        };
+        let mut dir_obj = root
+            .get(".")
+            .or_else(|| root.get("*"))
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        dir_obj.insert("title".into(), serde_json::Value::String(title.to_string()));
+        root.remove("*");
+        root.insert(".".into(), serde_json::Value::Object(dir_obj));
+        let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+            .map_err(|e| e.to_string())?
+            + "\n";
+        std::fs::write(&meta_path, text.as_bytes())
+            .map_err(|e| format!("{}: {}", meta_path.display(), e))
+    }
+
     /// The local properties that still apply after reading the source metadata,
     /// excluding the selected node's editable values.
     pub fn inherited_properties(&self, rel: &str, overlay: &crate::props::Overlay) -> crate::props::Dims {
@@ -1588,6 +1624,43 @@ impl FolderLibrary {
 
 pub const DIR_META_FILE: &str = ".meta.json";
 type DirMeta = std::collections::BTreeMap<String, crate::props::Dims>;
+
+/// Optional library-level identity stored under `"."` (or legacy `"*"`) in the
+/// root `<library>/.meta.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryMeta {
+    pub id: Option<String>,
+    pub title: Option<String>,
+}
+
+/// Read optional library-level `id` and `title` from `<root>/.meta.json`.
+pub fn read_library_meta(root: &Path) -> LibraryMeta {
+    let Ok(text) = std::fs::read_to_string(root.join(DIR_META_FILE)) else {
+        return LibraryMeta::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return LibraryMeta::default();
+    };
+    let Some(dir_obj) = val
+        .as_object()
+        .and_then(|o| o.get(".").or_else(|| o.get("*")))
+        .and_then(|v| v.as_object())
+    else {
+        return LibraryMeta::default();
+    };
+    let str_field = |k: &str| {
+        dir_obj
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    LibraryMeta {
+        id: str_field("id"),
+        title: str_field("title"),
+    }
+}
 
 /// Natural string comparison: digit runs compare numerically so `第2课` < `第10课`.
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
