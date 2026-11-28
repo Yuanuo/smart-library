@@ -1379,6 +1379,138 @@ impl FolderLibrary {
         self.folder_dims(rel, |_| None).0
     }
 
+    /// Only the `.meta.json` dimensions defined directly on `rel` (a folder's `"*"`
+    /// or a file's own `"list"` entry), without inherited ancestor values.
+    pub fn dir_meta_own_dims(&self, rel: &str) -> crate::props::Dims {
+        let Ok(target) = self.abs(rel) else { return crate::props::Dims::new() };
+        if target.is_dir() {
+            read_dir_meta(&target.join(DIR_META_FILE))
+                .and_then(|dm| dm.get("*").cloned())
+                .unwrap_or_default()
+        } else {
+            let Some(parent) = target.parent() else { return crate::props::Dims::new() };
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            read_dir_meta(&parent.join(DIR_META_FILE))
+                .and_then(|dm| dm.get(name).or_else(|| dm.get(stem_of(name))).cloned())
+                .unwrap_or_default()
+        }
+    }
+
+    /// Resolved `.meta.json` dimensions inherited from ancestors of `rel`,
+    /// excluding the entry defined directly on `rel` itself.
+    pub fn dir_meta_inherited_dims(&self, rel: &str) -> Option<crate::props::Dims> {
+        let is_dir = self.abs(rel).ok().is_some_and(|p| p.is_dir());
+        let mut folders: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if is_dir {
+            if folders.is_empty() {
+                return None;
+            }
+            folders.pop();
+        } else {
+            folders.pop();
+        }
+        let mut cache = std::collections::HashMap::new();
+        self.resolve_dir_meta(&folders, None, &mut cache, |_| None).0
+    }
+
+    /// Persist a file or folder's own dimensions into its `.meta.json`, preserving
+    /// `"*"`, `"list"` order, and any unrelated fields.
+    pub fn set_dir_meta_dims(&self, rel: &str, dims: &crate::props::Dims) -> Result<(), String> {
+        self.need_writable()?;
+        let target = self.abs(rel)?;
+        let is_dir = target.is_dir();
+        let meta_path = if is_dir {
+            target.join(DIR_META_FILE)
+        } else {
+            target
+                .parent()
+                .ok_or_else(|| format!("无效路径：{}", rel))?
+                .join(DIR_META_FILE)
+        };
+        let cleaned = crate::props::clean(dims);
+        if !meta_path.exists() && cleaned.is_empty() {
+            return Ok(());
+        }
+        let mut root = if meta_path.exists() {
+            let text = std::fs::read_to_string(&meta_path)
+                .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
+            let val: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| format!("解析 {} 失败：{}", meta_path.display(), e))?;
+            val.as_object()
+                .cloned()
+                .ok_or_else(|| format!("{} 顶层必须是 JSON 对象", meta_path.display()))?
+        } else {
+            serde_json::Map::new()
+        };
+
+        if is_dir {
+            let mut star = root
+                .get("*")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            apply_dims_to_json_obj(&mut star, &cleaned);
+            if star.is_empty() {
+                root.remove("*");
+            } else {
+                root.insert("*".into(), serde_json::Value::Object(star));
+            }
+        } else {
+            let file_name = rel.rsplit('/').next().unwrap_or(rel);
+            let stem = stem_of(file_name);
+            let mut list = root
+                .get("list")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut found_idx = None;
+            for (idx, item) in list.iter().enumerate() {
+                let item_name = item
+                    .as_object()
+                    .and_then(|o| o.get("name"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.as_str());
+                if item_name == Some(file_name) {
+                    found_idx = Some(idx);
+                    break;
+                }
+                if found_idx.is_none() && item_name == Some(stem) {
+                    found_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = found_idx {
+                let mut obj = if let Some(o) = list[idx].as_object() {
+                    o.clone()
+                } else {
+                    let mut o = serde_json::Map::new();
+                    o.insert(
+                        "name".into(),
+                        serde_json::Value::String(
+                            list[idx].as_str().unwrap_or(file_name).to_string(),
+                        ),
+                    );
+                    o
+                };
+                apply_dims_to_json_obj(&mut obj, &cleaned);
+                list[idx] = serde_json::Value::Object(obj);
+            } else if !cleaned.is_empty() {
+                let mut obj = serde_json::Map::new();
+                obj.insert("name".into(), serde_json::Value::String(file_name.to_string()));
+                apply_dims_to_json_obj(&mut obj, &cleaned);
+                list.push(serde_json::Value::Object(obj));
+            }
+            if !list.is_empty() {
+                root.insert("list".into(), serde_json::Value::Array(list));
+            }
+        }
+
+        let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+            .map_err(|e| e.to_string())?
+            + "\n";
+        std::fs::write(&meta_path, text.as_bytes())
+            .map_err(|e| format!("{}: {}", meta_path.display(), e))
+    }
+
     /// The local properties that still apply after reading the source metadata,
     /// excluding the selected node's editable values.
     pub fn inherited_properties(&self, rel: &str, overlay: &crate::props::Overlay) -> crate::props::Dims {
@@ -1506,6 +1638,28 @@ fn read_dir_order(path: &Path) -> std::collections::HashMap<String, usize> {
         }
     }
     map
+}
+
+fn apply_dims_to_json_obj(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    dims: &crate::props::Dims,
+) {
+    for (dim, _) in crate::props::DIMS {
+        obj.remove(dim);
+    }
+    obj.remove("index_content");
+    for (dim, vals) in dims {
+        let value = match vals.as_slice() {
+            [] => serde_json::Value::Array(Vec::new()),
+            [one] => serde_json::Value::String(one.clone()),
+            many => serde_json::Value::Array(
+                many.iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        };
+        obj.insert(dim.clone(), value);
+    }
 }
 
 fn parse_dims_obj(fields: &serde_json::Map<String, serde_json::Value>) -> crate::props::Dims {
@@ -2329,6 +2483,75 @@ mod tests {
         lib.set_dir_order("", &["第2课.md".into(), "序.md".into()]).unwrap();
         let names2: Vec<String> = lib.children("").unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names2, vec!["第2课.md", "序.md", "第1课.md", "第10课.md"]);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dir_meta_set_dims_updates_existing_meta_json() {
+        let d = tmp("set-dims");
+        std::fs::create_dir_all(d.join("专题")).unwrap();
+        std::fs::write(d.join("专题/a.md"), "正文 A").unwrap();
+        std::fs::write(d.join("专题/b.md"), "正文 B").unwrap();
+        std::fs::write(
+            d.join("专题/.meta.json"),
+            r#"{
+  "*": { "canon": "公共文集", "period": "现代" },
+  "list": [
+    { "name": "b.md", "person": "旧作者", "custom": "keep-me" },
+    { "name": "a.md" }
+  ]
+}
+"#,
+        )
+        .unwrap();
+
+        let lib = FolderLibrary::open(&d, FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+
+        // Own vs inherited separation for file and directory
+        let own_b = lib.dir_meta_own_dims("专题/b.md");
+        assert_eq!(own_b.get("person"), Some(&vec!["旧作者".to_string()]));
+        assert!(!own_b.contains_key("canon"));
+        let inh_b = lib.dir_meta_inherited_dims("专题/b.md").unwrap();
+        assert_eq!(inh_b.get("canon"), Some(&vec!["公共文集".to_string()]));
+        assert!(!inh_b.contains_key("person"));
+
+        // Update b.md's dims: preserves "*", list order, and custom fields
+        let mut next_b = crate::props::Dims::new();
+        next_b.insert("person".into(), vec!["新作者1".into(), "新作者2".into()]);
+        next_b.insert("kind".into(), vec!["论/经释".into()]);
+        lib.set_dir_meta_dims("专题/b.md", &next_b).unwrap();
+
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("专题/.meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw["*"]["canon"], "公共文集");
+        assert_eq!(raw["list"][0]["name"], "b.md");
+        assert_eq!(raw["list"][0]["custom"], "keep-me");
+        assert_eq!(raw["list"][0]["person"], serde_json::json!(["新作者1", "新作者2"]));
+        assert_eq!(raw["list"][0]["kind"], "论/经释");
+        assert_eq!(raw["list"][1]["name"], "a.md");
+
+        // Update directory's "*" dims
+        let mut next_dir = crate::props::Dims::new();
+        next_dir.insert("canon".into(), vec!["新文集".into()]);
+        lib.set_dir_meta_dims("专题", &next_dir).unwrap();
+        let raw2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("专题/.meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw2["*"]["canon"], "新文集");
+        assert!(raw2["*"].get("period").is_none());
+
+        // Clear b.md's dims: removes dim keys while keeping list entry & custom field
+        lib.set_dir_meta_dims("专题/b.md", &crate::props::Dims::new()).unwrap();
+        let raw3: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join("专题/.meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(raw3["list"][0]["name"], "b.md");
+        assert_eq!(raw3["list"][0]["custom"], "keep-me");
+        assert!(raw3["list"][0].get("person").is_none());
 
         let _ = std::fs::remove_dir_all(&d);
     }

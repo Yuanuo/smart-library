@@ -348,7 +348,7 @@ fn changed_property_paths<'a>(
         .collect()
 }
 
-fn file_at_path(file: &str, path: &str) -> bool {
+pub(super) fn file_at_path(file: &str, path: &str) -> bool {
     file == path || file_in_dir(file, path)
 }
 
@@ -794,9 +794,16 @@ pub async fn props_set(
 ) -> Result<PropsSaved, String> {
     let l = state.library(&lib)?;
     if l.kind == "folder" {
-        state.folder(&l)?;
+        let f = state.folder(&l)?;
+        if l.writable {
+            f.set_dir_meta_dims(&path, &dims)?;
+            state.props.set(&lib, book_id.as_deref(), &path, &Dims::new())?;
+        } else {
+            state.props.set(&lib, book_id.as_deref(), &path, &dims)?;
+        }
+    } else {
+        state.props.set(&lib, book_id.as_deref(), &path, &dims)?;
     }
-    state.props.set(&lib, book_id.as_deref(), &path, &dims)?;
     if let Some(names) = aliases {
         state
             .props
@@ -893,15 +900,35 @@ pub async fn props_set(
                         let cur_props = overlay.folder_properties();
                         if prop_path.is_empty() {
                             snap.properties = Some(cur_props);
-                            save_folder_snapshot(&dir, &snap);
                         } else if let Some(props) = snap.properties.as_mut() {
                             if let Some(d) = cur_props.get(prop_path) {
                                 props.insert(prop_path.clone(), d.clone());
                             } else {
                                 props.remove(prop_path);
                             }
-                            save_folder_snapshot(&dir, &snap);
                         }
+                        let meta_dir = if f.abs(prop_path).ok().is_some_and(|p| p.is_dir()) {
+                            prop_path.as_str()
+                        } else {
+                            prop_path.rsplit_once('/').map_or("", |(d, _)| d)
+                        };
+                        let meta_path = if meta_dir.is_empty() {
+                            f.root.join(folder::DIR_META_FILE)
+                        } else {
+                            f.root.join(meta_dir).join(folder::DIR_META_FILE)
+                        };
+                        if let Ok(m) = std::fs::metadata(&meta_path) {
+                            let mtime = m
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            snap.metas.insert(meta_dir.to_string(), (m.len(), mtime));
+                        } else {
+                            snap.metas.remove(meta_dir);
+                        }
+                        save_folder_snapshot(&dir, &snap);
                     }
                     Ok(n)
                 }

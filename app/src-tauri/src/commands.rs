@@ -163,7 +163,7 @@ impl AppState {
             eprintln!("failed to open snapshots.db: {e}");
             SnapshotStore::memory().unwrap()
         });
-        AppState {
+        let state = AppState {
             workspace_file: data_dir.join("workspace.json"),
             window_file,
             window_state: Mutex::new(window_state),
@@ -193,7 +193,21 @@ impl AppState {
             ai_chat,
             snapshots,
             dicts: RwLock::new(None),
+        };
+        // Upgrade migration: existing writable folder libraries may still have
+        // node properties stored in `props.db`; merge them into `.meta.json` so
+        // `.meta.json` becomes the single source of truth without losing data.
+        if !state.db_degraded {
+            let libs = state.libraries.read().unwrap().clone();
+            for l in libs {
+                if l.kind == "folder" && l.writable && l.remote.is_empty() {
+                    if let Err(e) = state.migrate_folder_props_to_meta_json(&l) {
+                        eprintln!("failed to migrate folder props to .meta.json for {}: {e}", l.id);
+                    }
+                }
+            }
         }
+        state
     }
 
     pub(crate) fn config_dir(&self) -> &Path {
@@ -529,8 +543,64 @@ impl AppState {
         Ok(())
     }
 
+    /// Merge any `props.db` entries of a writable folder library into the
+    /// corresponding `.meta.json` files and clear each migrated entry from
+    /// `props.db` only after its `.meta.json` write succeeds.
+    fn migrate_folder_props_to_meta_json(&self, l: &Library) -> Result<usize, String> {
+        if self.db_degraded || l.kind != "folder" || !l.writable {
+            return Ok(0);
+        }
+        let entries: Vec<(String, Dims)> = self
+            .props
+            .all(&l.id)?
+            .into_iter()
+            .filter(|(b, _, d)| b.is_empty() && !d.is_empty())
+            .map(|(_, p, d)| (p, d))
+            .collect();
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let filter = folder::FolderFilter {
+            exts: l.exts.clone(),
+            max_mb: l.max_mb,
+        };
+        let f = FolderLibrary::open(Path::new(&l.source), filter)?.with_writable(true);
+        let mut migrated_paths = Vec::new();
+        for (path, dims) in entries {
+            let Ok(target) = f.abs(&path) else {
+                continue;
+            };
+            if !target.exists() {
+                let _ = self.props.set(&l.id, None, &path, &Dims::new());
+                continue;
+            }
+            let mut merged = f.dir_meta_own_dims(&path);
+            for (k, v) in dims {
+                merged.insert(k, v);
+            }
+            f.set_dir_meta_dims(&path, &merged)?;
+            self.props.set(&l.id, None, &path, &Dims::new())?;
+            migrated_paths.push(path);
+        }
+        if !migrated_paths.is_empty() {
+            let _ = self.sidecar_write(l);
+            let dir = self.index_dir(&l.id);
+            if dir.join("smart-library-index.json").exists() {
+                self.mark_dirty(
+                    &l.id,
+                    f.files()
+                        .into_iter()
+                        .filter(|file| migrated_paths.iter().any(|p| index_cmds::file_at_path(&file.rel, p)))
+                        .map(|file| file.rel),
+                );
+            }
+        }
+        Ok(migrated_paths.len())
+    }
+
     /// A folder library has just become read-write: what its file has and what
-    /// we kept so far are put together, and the file is written.
+    /// we kept so far are put together, migrated into `.meta.json`, and the
+    /// sidecar file is written.
     fn sidecar_enable(&self, l: &Library) -> Result<(), String> {
         let mut imported_props = false;
         if let Some(sc) = smart_library_core::sidecar::read(Path::new(&l.source), &l.id)? {
@@ -543,8 +613,9 @@ impl AppState {
             let marks: Vec<_> = sc.marks.into_iter().map(|mut m| { m.lib_title = l.title.clone(); m }).collect();
             self.marks.merge_lib(&l.id, &marks)?;
         }
+        let migrated = self.migrate_folder_props_to_meta_json(l)?;
         self.sidecar_write(l)?;
-        if imported_props {
+        if imported_props && migrated == 0 {
             if let Ok(f) = self.folder(l) {
                 let _ = self.queue_folder_property_changes(l, &f);
             }
@@ -1307,25 +1378,53 @@ pub async fn relink_library(id: String, path: String, state: State<'_, AppState>
     Ok(status_of(&state))
 }
 
+/// Verify that the folder exists and the current process can create files in it.
+fn check_dir_writable(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("找不到文件夹：{}", dir.display()));
+    }
+    let probe = dir.join(format!(
+        ".smart-library-write-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| format!("该文件夹没有写入权限，无法切换为读写模式：{}（{}）", dir.display(), e))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 /// Switch a folder library between read-only and read-write mode (the window
 /// has asked the user to accept the rules before going to read-write).
 #[tauri::command]
 pub async fn set_folder_writable(id: String, writable: bool, state: State<'_, AppState>) -> Result<StatusDto, String> {
-    {
-        let mut libs = state.libraries.write().unwrap();
-        let l = libs.iter_mut().find(|l| l.id == id).ok_or("找不到这个知识库")?;
+    let mut candidate = {
+        let libs = state.libraries.read().unwrap();
+        let l = libs.iter().find(|l| l.id == id).ok_or("找不到这个知识库")?;
         if l.kind != "folder" {
             return Err("只有外部文件夹可以切换读写模式".into());
         }
         if !l.remote.is_empty() {
             return Err("远程知识库（Git）目前仅支持只读模式".into());
         }
-        l.writable = writable;
-    }
+        l.clone()
+    };
     if writable {
-        // what the folder's own file has and what we kept are put together
-        let l = state.library(&id)?;
-        state.sidecar_enable(&l)?;
+        check_dir_writable(Path::new(&candidate.source))?;
+        candidate.writable = true;
+        // Merge sidecar + props.db into `.meta.json` BEFORE flipping `writable`.
+        state.sidecar_enable(&candidate)?;
+    }
+    {
+        let mut libs = state.libraries.write().unwrap();
+        let l = libs.iter_mut().find(|l| l.id == id).ok_or("找不到这个知识库")?;
+        l.writable = writable;
     }
     state.folders.write().unwrap().remove(&id);
     state.titles.write().unwrap().remove(&id);
@@ -4977,13 +5076,26 @@ fn derived_dims(state: &AppState, l: &Library, book_id: Option<&str>, path: &str
         }
         "folder" => {
             let f = state.folder(l)?;
-            let files = f.files();
-            let facets = match files.iter().find(|x| x.rel == path) {
-                Some(file) => f.docs(std::slice::from_ref(file)).next().and_then(|d| d.ok()).map(|d| d.facets).unwrap_or_default(),
-                None => Vec::new(),
+            let mut dims = Dims::new();
+            let is_dir = f.abs(path).ok().is_some_and(|p| p.is_dir());
+            if !is_dir && !path.is_empty() {
+                let mut folders: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+                let name = folders.pop().unwrap_or("");
+                let bulei: Vec<&str> = folders.into_iter().take(2).collect();
+                if !bulei.is_empty() {
+                    dims.insert("bulei".into(), vec![bulei.join("/")]);
+                }
+                let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+                if !ext.is_empty() {
+                    dims.insert("kind".into(), vec![ext]);
+                }
+            }
+            let meta_dims = if l.writable {
+                f.dir_meta_inherited_dims(path)
+            } else {
+                f.dir_meta_dims(path)
             };
-            let mut dims = props::dims_of(&facets);
-            if let Some(meta_dims) = f.dir_meta_dims(path) {
+            if let Some(meta_dims) = meta_dims {
                 for (k, v) in meta_dims {
                     if !v.is_empty() {
                         dims.insert(k, v);
@@ -5033,8 +5145,16 @@ pub async fn props_get(lib: String, book_id: Option<String>, path: String, state
             if props::is_dim(&dim) || dim == "index_content" { derived.insert(dim, values); }
         }
     }
+    let mut own = if l.kind == "folder" && l.writable {
+        state.folder(&l)?.dir_meta_own_dims(&path)
+    } else {
+        Dims::new()
+    };
+    for (k, v) in state.props.get(&lib, book_id.as_deref(), &path)? {
+        own.insert(k, v);
+    }
     Ok(PropsDto {
-        own: state.props.get(&lib, book_id.as_deref(), &path)?,
+        own,
         derived,
         tags: state.marks.node_tags(&lib, book_id.as_deref(), &path).unwrap_or_default(),
         aliases: state.props.aliases(&lib, book_id.as_deref(), &path).unwrap_or_default(),
@@ -5764,12 +5884,72 @@ mod library_id_tests {
 
         lib.writable = true;
         state.sidecar_enable(&lib).unwrap();
+        // Migrated into `.meta.json` and cleared from `props.db`
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("专题/.meta.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(meta["*"]["period"], "宋");
+        assert!(state.props.all(&lib.id).unwrap().is_empty());
+
         state.flush_dirty(std::slice::from_ref(&lib));
         let mut req = SearchRequest::new("");
         req.filters = vec![Filter { root: "period".into(), values: vec!["宋".into()] }];
         let result = SearchIndex::open(&dir).unwrap().search(&req).unwrap();
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.hits[0].path, "专题/文章.md");
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn startup_migrates_existing_writable_folder_props_to_meta_json() {
+        let tmp = std::env::temp_dir().join(format!("sl_upgrade_meta_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(root.join("专题")).unwrap();
+        std::fs::write(root.join("专题/文章.md"), "内容").unwrap();
+        std::fs::write(
+            root.join("专题/.meta.json"),
+            r#"{"*": {"canon": "原文集"}, "list": [{"name": "文章.md", "kind": "论"}]}"#,
+        ).unwrap();
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let lib = Library {
+            id: "folder-upgrade".into(),
+            kind: "folder".into(),
+            title: "升级测试库".into(),
+            source: root.to_string_lossy().into_owned(),
+            tree: String::new(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: true,
+            remote: String::new(),
+        };
+        std::fs::write(
+            cfg.join("libraries.json"),
+            serde_json::to_vec(&serde_json::json!({ "libraries": [&lib] })).unwrap(),
+        ).unwrap();
+        {
+            let props = Props::open(&data.join("props.db")).unwrap();
+            props.set(
+                &lib.id,
+                None,
+                "专题/文章.md",
+                &Dims::from([("person".into(), vec!["旧版维护作者".into()])]),
+            ).unwrap();
+        }
+        // Opening AppState simulates upgrading to the new version
+        let state = AppState::new(cfg, data);
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("专题/.meta.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(meta["*"]["canon"], "原文集");
+        assert_eq!(meta["list"][0]["name"], "文章.md");
+        assert_eq!(meta["list"][0]["kind"], "论");
+        assert_eq!(meta["list"][0]["person"], "旧版维护作者");
+        assert!(state.props.all(&lib.id).unwrap().is_empty());
         drop(state);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
