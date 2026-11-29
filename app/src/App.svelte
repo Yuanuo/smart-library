@@ -45,17 +45,68 @@
   let notice = $state("");
 
   // Messages appear as a toast over the window (the layout never moves) and
-  // are kept in a list for the rest of the run. A toast goes away after a few
-  // seconds, but stays while the mouse rests on it or nothing was touched
-  // since it appeared (the user may be away).
+  // are kept in a list for the rest of the run. A toast stays visible until
+  // user activity is detected, then renders a countdown ring around its close
+  // icon and auto-dismisses when the ring reaches 0 (hovering pauses the ring;
+  // clicking the close icon dismisses immediately).
   let log = $state([]); // { id, time, kind, text, unread }, newest first
   let toast = $state(null);
   let showLog = $state(false);
   const unreadLog = $derived(log.filter((m) => m.unread && m.id !== toast?.id).length);
-  let lastActive = Date.now();
-  let toastTimer = null;
+  const TOAST_RING_R = 10.5;
+  const TOAST_RING_C = 2 * Math.PI * TOAST_RING_R;
   let toastSeq = 0;
   let toastHover = false;
+  let toastCounting = $state(false);
+  let toastProgress = $state(1); // 1 -> 0
+  let toastDuration = 5000;
+  let toastRemaining = 5000;
+  let toastLastTick = 0;
+  let toastRaf = 0;
+
+  function stopToastRaf() {
+    if (toastRaf) {
+      cancelAnimationFrame(toastRaf);
+      toastRaf = 0;
+    }
+  }
+
+  function tickToast(now) {
+    toastRaf = 0;
+    if (!toast || !toastCounting || toastHover) return;
+    const elapsed = Math.max(0, now - toastLastTick);
+    toastLastTick = now;
+    toastRemaining = Math.max(0, toastRemaining - elapsed);
+    toastProgress = toastDuration > 0 ? toastRemaining / toastDuration : 0;
+    if (toastRemaining <= 0) {
+      dismissToast();
+      return;
+    }
+    toastRaf = requestAnimationFrame(tickToast);
+  }
+
+  function startToastCountdown() {
+    if (!toast || toastCounting) return;
+    toastCounting = true;
+    toastProgress = toastDuration > 0 ? toastRemaining / toastDuration : 0;
+    if (!toastHover && !toastRaf) {
+      toastLastTick = performance.now();
+      toastRaf = requestAnimationFrame(tickToast);
+    }
+  }
+
+  function onToastEnter() {
+    toastHover = true;
+    stopToastRaf();
+  }
+
+  function onToastLeave() {
+    toastHover = false;
+    if (toast && toastCounting && toastRemaining > 0 && !toastRaf) {
+      toastLastTick = performance.now();
+      toastRaf = requestAnimationFrame(tickToast);
+    }
+  }
 
   function markAllRead() {
     for (const m of log) m.unread = false;
@@ -67,7 +118,9 @@
       toast = null;
     }
     toastHover = false;
-    clearTimeout(toastTimer);
+    toastCounting = false;
+    toastProgress = 1;
+    stopToastRaf();
   }
 
   function toggleLog() {
@@ -76,19 +129,15 @@
   }
 
   function push(kind, text, actions = null) {
+    stopToastRaf();
     const m = { id: ++toastSeq, time: new Date().toLocaleTimeString("zh-CN", { hour12: false }), kind, text, actions, unread: !showLog };
     log = [m, ...log].slice(0, 200);
     toast = log[0];
-    scheduleHide(m.id, Date.now(), actions?.length ? 15000 : kind === "error" ? 10000 : 5000);
-  }
-
-  function scheduleHide(id, shownAt, ms) {
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      if (toast?.id !== id) return;
-      if (toastHover || lastActive < shownAt) scheduleHide(id, shownAt, 2000);
-      else dismissToast();
-    }, ms);
+    toastHover = false;
+    toastCounting = false;
+    toastDuration = actions?.length ? 12000 : kind === "error" ? 8000 : 5000;
+    toastRemaining = toastDuration;
+    toastProgress = 1;
   }
 
   $effect(() => {
@@ -104,10 +153,15 @@
     }
   });
   $effect(() => {
-    const touch = () => (lastActive = Date.now());
+    const onActivity = () => {
+      if (toast && !toastCounting) startToastCountdown();
+    };
     const evs = ["mousemove", "pointerdown", "keydown", "wheel"];
-    evs.forEach((e) => window.addEventListener(e, touch, { passive: true }));
-    return () => evs.forEach((e) => window.removeEventListener(e, touch));
+    evs.forEach((e) => window.addEventListener(e, onActivity, { passive: true }));
+    return () => {
+      evs.forEach((e) => window.removeEventListener(e, onActivity));
+      stopToastRaf();
+    };
   });
 
   let progress = $state({}); // lib id -> { done, total }
@@ -1405,7 +1459,7 @@
 {#if toast}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="toast" class:error={toast.kind === "error"} role={toast.kind === "error" ? "alert" : "status"}
-    onmouseenter={() => (toastHover = true)} onmouseleave={() => (toastHover = false)}>
+    onmouseenter={onToastEnter} onmouseleave={onToastLeave}>
     <div class="toast-body">
       <span>{toast.text}</span>
       {#if toast.actions?.length}
@@ -1424,7 +1478,23 @@
         </div>
       {/if}
     </div>
-    <button class="link" onclick={dismissToast} aria-label="关闭">×</button>
+    <button type="button" class="toast-close" onclick={dismissToast} aria-label="关闭" title="关闭">
+      <svg viewBox="0 0 26 26" width="26" height="26" aria-hidden="true">
+        {#if toastCounting}
+          <circle class="ring-track" cx="13" cy="13" r={TOAST_RING_R} />
+          <circle
+            class="ring-progress"
+            cx="13"
+            cy="13"
+            r={TOAST_RING_R}
+            transform="rotate(-90 13 13)"
+            stroke-dasharray={TOAST_RING_C}
+            stroke-dashoffset={TOAST_RING_C * (1 - toastProgress)}
+          />
+        {/if}
+        <path class="close-x" d="M9.5 9.5l7 7M16.5 9.5l-7 7" />
+      </svg>
+    </button>
   </div>
 {/if}
 
@@ -1571,6 +1641,21 @@
   .toast-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .toast-actions button { padding: 3px 10px; font-size: 12.5px; }
   .toast.error { background: var(--hl-bg); color: var(--hl); border-color: var(--hl); }
+  .toast-close {
+    flex: none; display: inline-flex; align-items: center; justify-content: center;
+    width: 26px; height: 26px; padding: 0; margin: -2px -4px -2px 0;
+    border: none; border-radius: 50%; background: transparent; color: var(--muted); cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+  .toast-close:hover { background: var(--accent-soft); color: var(--ink); }
+  .toast.error .toast-close { color: var(--hl); }
+  .toast.error .toast-close:hover { background: color-mix(in srgb, var(--hl) 14%, transparent); }
+  .toast-close svg { display: block; }
+  .toast-close .ring-track { fill: none; stroke: var(--line); stroke-width: 1.8; }
+  .toast-close .ring-progress { fill: none; stroke: var(--accent); stroke-width: 1.8; stroke-linecap: round; }
+  .toast.error .toast-close .ring-track { stroke: color-mix(in srgb, var(--hl) 25%, transparent); }
+  .toast.error .toast-close .ring-progress { stroke: var(--hl); }
+  .toast-close .close-x { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; }
   .log {
     width: min(460px, calc(100vw - 80px)); max-height: 45vh;
     overflow: auto; padding: 10px 14px; border-radius: 8px; background: var(--paper);
