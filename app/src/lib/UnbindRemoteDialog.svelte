@@ -34,17 +34,21 @@
       {#if lib.remote}
         <p class="muted small">远程仓库：<code>{lib.remote}</code></p>
       {/if}
-      <label class="opt">
-        <input type="checkbox" bind:checked={deleteLocal} disabled={busy} />
-        <span>同时删除本地数据文件夹</span>
-      </label>
-      {#if deleteLocal}
-        <div class="danger-box" role="alert">
-          <strong>高危警示：删除本地数据不可恢复！</strong>
-          <p>
-            将永久删除磁盘上的整个目录 <code>{lib.source}</code> 及其中的全部文件（包含你曾在该目录中手动做过的任何修改或未推送内容），删除后无法从回收站或本程序恢复。
-          </p>
-        </div>
+      {#if lib.cloned_by_app}
+        <label class="opt">
+          <input type="checkbox" bind:checked={deleteLocal} disabled={busy} />
+          <span>同时删除本地数据文件夹</span>
+        </label>
+        {#if deleteLocal}
+          <div class="danger-box" role="alert">
+            <strong>高危警示：删除本地数据不可恢复！</strong>
+            <p>
+              将永久删除磁盘上的整个目录 <code>{lib.source}</code> 及其中的全部文件（包含你曾在该目录中手动做过的任何修改或未推送内容），删除后无法从回收站或本程序恢复。
+            </p>
+          </div>
+        {/if}
+      {:else}
+        <p class="muted small">该目录为你本机已有的 Git 仓库，解除绑定只会从知识库列表移除，不会删除磁盘上的任何文件。</p>
       {/if}
       {#if error}<p class="error">{error}</p>{/if}
     </div>

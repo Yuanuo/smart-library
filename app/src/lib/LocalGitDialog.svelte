@@ -10,16 +10,24 @@
   let loading = $state(true);
   let busy = $state(""); // "", "pull", "commit", "push", "ai"
   let message = $state("");
-  let error = $state("");
+  let statusError = $state("");
+  let actionError = $state("");
   let info = $state("");
 
   const aiAvailable = $derived(isAiReady());
   const changes = $derived(status?.changes ?? []);
   const ahead = $derived(status?.ahead ?? 0);
   const behind = $derived(status?.behind ?? 0);
+  const fetchError = $derived(status?.fetch_error ?? "");
   const hasConflicts = $derived(!!status?.has_conflicts);
+  const trashCount = $derived(changes.filter((c) => isTrashPath(c.path)).length);
   const canCommit = $derived(!loading && !busy && !hasConflicts && changes.length > 0 && !!message.trim());
   const canPushOnly = $derived(!loading && !busy && !hasConflicts && changes.length === 0 && ahead > 0 && !!status?.upstream);
+
+  function isTrashPath(p) {
+    const norm = String(p || "").replace(/\\/g, "/").replace(/^"+|"+$/g, "");
+    return norm === ".smart-library/trash.json" || norm.startsWith(".smart-library/trash/");
+  }
 
   function codeLabel(code) {
     if (code === "UU") return { text: "冲突", cls: "conflict" };
@@ -29,13 +37,17 @@
     return { text: "修改", cls: "mod" };
   }
 
-  async function refresh(fetchRemote = false) {
+  async function refresh(fetchRemote = false, { keepActionFeedback = false } = {}) {
     loading = true;
-    error = "";
+    statusError = "";
+    if (!keepActionFeedback) {
+      actionError = "";
+      info = "";
+    }
     try {
       status = await api.gitLocalStatus(library.id, fetchRemote);
     } catch (e) {
-      error = String(e);
+      statusError = String(e);
     } finally {
       loading = false;
     }
@@ -48,7 +60,7 @@
   async function pull() {
     if (busy) return;
     busy = "pull";
-    error = "";
+    actionError = "";
     info = "";
     try {
       const res = await api.gitLocalPull(library.id);
@@ -58,10 +70,10 @@
         onclose();
         return;
       }
-      await refresh(false);
+      await refresh(false, { keepActionFeedback: true });
     } catch (e) {
-      error = String(e);
-      await refresh(false);
+      actionError = String(e);
+      await refresh(false, { keepActionFeedback: true });
     } finally {
       busy = "";
     }
@@ -70,17 +82,17 @@
   async function commitOrPush(push) {
     if (busy) return;
     busy = push ? "push" : "commit";
-    error = "";
+    actionError = "";
     info = "";
     try {
       const res = await api.gitLocalCommitPush(library.id, message, push);
       if (res.committed) message = "";
       info = res.message;
       onnotice?.(`${library.title}：${res.message}`);
-      await refresh(false);
+      await refresh(false, { keepActionFeedback: true });
     } catch (e) {
-      error = String(e);
-      await refresh(false);
+      actionError = String(e);
+      await refresh(false, { keepActionFeedback: true });
     } finally {
       busy = "";
     }
@@ -90,14 +102,14 @@
     try {
       await api.openInFileManager(library.id, null);
     } catch (e) {
-      error = String(e);
+      actionError = String(e);
     }
   }
 
   async function generateMessage() {
     if (busy || !changes.length || !aiAvailable) return;
     busy = "ai";
-    error = "";
+    actionError = "";
     try {
       const summary = changes
         .slice(0, 60)
@@ -116,7 +128,7 @@
       const cleaned = out.trim().replace(/^["'`]+|["'`]+$/g, "").split(/\r?\n/)[0]?.trim() ?? "";
       if (cleaned) message = cleaned;
     } catch (e) {
-      error = `AI 生成提交说明失败：${e}`;
+      actionError = `AI 生成提交说明失败：${e}`;
     } finally {
       busy = "";
     }
@@ -151,6 +163,10 @@
         </div>
       </div>
 
+      {#if fetchError}
+        <p class="warn-box" role="status">检查远程更新失败（以下领先/落后数可能不是最新）：{fetchError}</p>
+      {/if}
+
       {#if hasConflicts}
         <p class="error">检测到未解决的合并冲突，请点击上方「打开文件夹」使用 Git 工具处理冲突后再提交。</p>
       {/if}
@@ -158,13 +174,23 @@
       {#if status}
         <div class="section-head">
           <span>本地变更（{changes.length}）</span>
+          {#if changes.length > 0}
+            <span class="scope-hint">提交将纳入以下整个仓库的全部变更</span>
+          {/if}
         </div>
+        {#if trashCount > 0}
+          <p class="warn-box">
+            变更中包含 {trashCount} 项回收站文件（<code>.smart-library/trash</code>），提交将一并纳入仓库；如不想提交回收站，可在 <code>.gitignore</code> 中忽略 <code>.smart-library/trash*</code>。
+          </p>
+        {/if}
         {#if changes.length}
           <ul class="change-list">
             {#each changes as item}
               {@const badge = codeLabel(item.code)}
-              <li>
+              {@const trash = isTrashPath(item.path)}
+              <li class:is-trash={trash}>
                 <span class="code {badge.cls}">{badge.text}</span>
+                {#if trash}<span class="trash-tag">回收站</span>{/if}
                 <span class="path" title={item.path}>{item.path}</span>
               </li>
             {/each}
@@ -192,7 +218,8 @@
       {/if}
 
       {#if info}<p class="info">{info}</p>{/if}
-      {#if error}<p class="error" role="alert">{error}</p>{/if}
+      {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
+      {#if statusError}<p class="error" role="alert">{statusError}</p>{/if}
     </div>
 
     <div class="actions">
@@ -204,12 +231,12 @@
       {/if}
       {#if changes.length > 0}
         <button type="button" onclick={() => commitOrPush(false)} disabled={!canCommit}>
-          {busy === "commit" ? "提交中…" : "仅提交"}
+          {busy === "commit" ? "提交中…" : `仅提交全部 ${changes.length} 项`}
         </button>
       {/if}
       {#if changes.length > 0 && status?.upstream}
         <button type="button" class="primary" onclick={() => commitOrPush(true)} disabled={!canCommit}>
-          {busy === "push" ? "推送中…" : "提交并推送"}
+          {busy === "push" ? "推送中…" : `提交并推送全部 ${changes.length} 项`}
         </button>
       {:else if canPushOnly}
         <button type="button" class="primary" onclick={() => commitOrPush(true)} disabled={!!busy}>
@@ -230,7 +257,13 @@
   .pill.accent { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: var(--accent-soft); }
   .pill.warn { color: var(--hl); border-color: color-mix(in srgb, var(--hl) 45%, transparent); }
   .pill.muted-pill { color: var(--muted); }
-  .section-head { font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+  .scope-hint { font-size: 12px; font-weight: 400; color: var(--muted); }
+  .warn-box {
+    margin: 0 0 10px; padding: 7px 10px; border-radius: 6px; font-size: 12px; line-height: 1.5;
+    color: var(--hl); border: 1px solid color-mix(in srgb, var(--hl) 35%, transparent);
+    background: color-mix(in srgb, var(--hl) 8%, transparent); white-space: pre-wrap;
+  }
   .change-list {
     margin: 0 0 12px; padding: 4px 0; list-style: none;
     max-height: 200px; overflow: auto;
@@ -238,10 +271,15 @@
   }
   .change-list li { display: flex; align-items: center; gap: 8px; padding: 4px 10px; font-size: 13px; }
   .change-list li + li { border-top: 1px dashed var(--line); }
+  .change-list li.is-trash { background: color-mix(in srgb, var(--hl) 5%, transparent); }
   .code { flex: none; font-size: 11px; padding: 1px 6px; border-radius: 4px; font-weight: 600; }
   .code.add { color: var(--note); background: color-mix(in srgb, var(--note) 14%, transparent); }
   .code.mod { color: var(--accent); background: var(--accent-soft); }
   .code.del, .code.conflict { color: var(--hl); background: color-mix(in srgb, var(--hl) 14%, transparent); }
+  .trash-tag {
+    flex: none; font-size: 11px; padding: 1px 5px; border-radius: 4px;
+    color: var(--hl); border: 1px solid color-mix(in srgb, var(--hl) 40%, transparent);
+  }
   .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .msg-box { display: grid; gap: 6px; margin-bottom: 10px; }
   .msg-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }

@@ -243,6 +243,17 @@ fn rev_parse(git: &str, dir: &str, rev: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
+fn ahead_behind(git: &str, dir: &str) -> (usize, usize) {
+    git_stdout(git, dir, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
+        .and_then(|s| {
+            let mut it = s.split_whitespace();
+            let a = it.next()?.parse::<usize>().ok()?;
+            let b = it.next()?.parse::<usize>().ok()?;
+            Some((a, b))
+        })
+        .unwrap_or((0, 0))
+}
+
 #[derive(Serialize)]
 pub struct GitCheckDto {
     available: bool,
@@ -629,6 +640,7 @@ pub async fn add_git_library(
             max_mb,
             writable: false,
             remote: effective_url,
+            cloned_by_app: !is_non_empty,
             custom_title,
             ..Default::default()
         });
@@ -642,7 +654,52 @@ pub struct GitRepoStatus {
     lib: String,
     dirty: bool,
     has_update: bool,
+    ahead: usize,
+    behind: usize,
     error: Option<String>,
+}
+
+fn check_remote_status(git_bin: &str, lib: String, source: &str, do_fetch: bool) -> GitRepoStatus {
+    let dirty = match is_dirty(git_bin, source) {
+        Ok(d) => d,
+        Err(e) => {
+            return GitRepoStatus {
+                lib,
+                dirty: false,
+                has_update: false,
+                ahead: 0,
+                behind: 0,
+                error: Some(e),
+            };
+        }
+    };
+    let mut err = None;
+    if do_fetch {
+        let repo_dir = git_path(source);
+        // Never pass `--depth 1` on subsequent fetches: truncating the shallow boundary
+        // severs the ancestor link from local HEAD to the new upstream tip and makes
+        // `git pull --ff-only` fail with "Not possible to fast-forward".
+        let f = new_cmd(git_bin).args(["-C", &repo_dir, "fetch"]).output();
+        match f {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                err = Some(git_stderr_or_stdout(&o));
+            }
+            Err(e) => {
+                err = Some(e.to_string());
+            }
+        }
+    }
+    let (ahead, behind) = ahead_behind(git_bin, source);
+    let has_update = behind > 0;
+    GitRepoStatus {
+        lib,
+        dirty,
+        has_update,
+        ahead,
+        behind,
+        error: err,
+    }
 }
 
 /// Check local dirty state (and optionally fetch remote) for all remote git libraries.
@@ -667,47 +724,7 @@ pub async fn git_status_all(fetch: Option<bool>, state: State<'_, AppState>) -> 
         };
         let mut out = Vec::with_capacity(remotes.len());
         for (lib, source) in remotes {
-            let dirty = match is_dirty(&git_bin, &source) {
-                Ok(d) => d,
-                Err(e) => {
-                    out.push(GitRepoStatus { lib, dirty: false, has_update: false, error: Some(e) });
-                    continue;
-                }
-            };
-            let mut has_update = false;
-            let mut err = None;
-            if do_fetch {
-                let repo_dir = git_path(&source);
-                let mut cmd = new_cmd(&git_bin);
-                cmd.args(["-C", &repo_dir, "fetch"]);
-                if is_shallow_repo(&git_bin, &source) {
-                    cmd.args(["--depth", "1"]);
-                }
-                let f = cmd.output();
-                match f {
-                    Ok(o) if o.status.success() => {
-                        let head = rev_parse(&git_bin, &source, "HEAD");
-                        let upstream = rev_parse(&git_bin, &source, "@{u}");
-                        if let (Some(h), Some(u)) = (head, upstream) {
-                            has_update = h != u;
-                        }
-                    }
-                    Ok(o) => {
-                        err = Some(git_stderr_or_stdout(&o));
-                    }
-                    Err(e) => {
-                        err = Some(e.to_string());
-                    }
-                }
-            } else {
-                // Cheap local comparison against last fetched upstream ref.
-                let head = rev_parse(&git_bin, &source, "HEAD");
-                let upstream = rev_parse(&git_bin, &source, "@{u}");
-                if let (Some(h), Some(u)) = (head, upstream) {
-                    has_update = h != u;
-                }
-            }
-            out.push(GitRepoStatus { lib, dirty, has_update, error: err });
+            out.push(check_remote_status(&git_bin, lib, &source, do_fetch));
         }
         Ok(out)
     })
@@ -723,6 +740,47 @@ pub struct GitPullResult {
     id_changed: bool,
     new_id: Option<String>,
     title_changed: bool,
+}
+
+fn pull_remote_repo(git_bin: &str, source: &str) -> Result<bool, String> {
+    if !Path::new(source).is_dir() {
+        return Err(format!("本地文件夹不存在：{}", source));
+    }
+    if is_dirty(git_bin, source)? {
+        return Err("本地文件夹存在未提交的修改，为避免冲突已中止更新。请打开本地文件夹手动处理后再更新。".into());
+    }
+    let before = rev_parse(git_bin, source, "HEAD");
+    let repo_dir = git_path(source);
+    let mut out = new_cmd(git_bin)
+        .args(["-C", &repo_dir, "pull", "--ff-only"])
+        .output()
+        .map_err(|e| format!("执行 git pull 失败：{}", e))?;
+    if !out.status.success() && is_shallow_repo(git_bin, source) {
+        // Recover shallow clones whose history was previously truncated by `fetch --depth 1`
+        // (causing HEAD and upstream to look unrelated). Unshallowing restores the ancestor
+        // chain while still enforcing `--ff-only` so true divergence is never overwritten.
+        let unshallow = new_cmd(git_bin)
+            .args(["-C", &repo_dir, "fetch", "--unshallow"])
+            .output();
+        if let Ok(u) = unshallow {
+            if u.status.success() {
+                out = new_cmd(git_bin)
+                    .args(["-C", &repo_dir, "pull", "--ff-only"])
+                    .output()
+                    .map_err(|e| format!("执行 git pull 失败：{}", e))?;
+            }
+        }
+    }
+    if !out.status.success() {
+        let detail = git_stderr_or_stdout(&out);
+        return Err(if detail.is_empty() {
+            "更新失败，请打开本地文件夹手动处理后再试。".into()
+        } else {
+            format!("更新失败：{}", detail)
+        });
+    }
+    let after = rev_parse(git_bin, source, "HEAD");
+    Ok(before != after)
 }
 
 /// Update a remote git library via `git pull --ff-only`.
@@ -741,28 +799,7 @@ pub async fn git_pull_library(id: String, state: State<'_, AppState>) -> Result<
 
     let updated = tauri::async_runtime::spawn_blocking(move || {
         let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令，请在添加远程知识库中重新指定 git 位置")?;
-        if !Path::new(&source).is_dir() {
-            return Err(format!("本地文件夹不存在：{}", source));
-        }
-        if is_dirty(&git_bin, &source)? {
-            return Err("本地文件夹存在未提交的修改，为避免冲突已中止更新。请打开本地文件夹手动处理后再更新。".into());
-        }
-        let before = rev_parse(&git_bin, &source, "HEAD");
-        let repo_dir = git_path(&source);
-        let out = new_cmd(&git_bin)
-            .args(["-C", &repo_dir, "pull", "--ff-only"])
-            .output()
-            .map_err(|e| format!("执行 git pull 失败：{}", e))?;
-        if !out.status.success() {
-            let detail = git_stderr_or_stdout(&out);
-            return Err(if detail.is_empty() {
-                "更新失败，请打开本地文件夹手动处理后再试。".into()
-            } else {
-                format!("更新失败：{}", detail)
-            });
-        }
-        let after = rev_parse(&git_bin, &source, "HEAD");
-        Ok::<bool, String>(before != after)
+        pull_remote_repo(&git_bin, &source)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -802,6 +839,7 @@ pub struct LocalGitStatus {
     behind: usize,
     changes: Vec<LocalGitChange>,
     has_conflicts: bool,
+    fetch_error: Option<String>,
 }
 
 fn parse_porcelain_changes(stdout: &str) -> (Vec<LocalGitChange>, bool) {
@@ -862,8 +900,22 @@ pub async fn git_local_status(id: String, fetch: Option<bool>, state: State<'_, 
     tauri::async_runtime::spawn_blocking(move || {
         let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令")?;
         let repo_dir = git_path(&source);
+        let mut fetch_error = None;
         if do_fetch {
-            let _ = new_cmd(&git_bin).args(["-C", &repo_dir, "fetch"]).output();
+            match new_cmd(&git_bin).args(["-C", &repo_dir, "fetch"]).output() {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    let detail = git_stderr_or_stdout(&o);
+                    fetch_error = Some(if detail.is_empty() {
+                        "检查远程更新失败".into()
+                    } else {
+                        detail
+                    });
+                }
+                Err(e) => {
+                    fetch_error = Some(e.to_string());
+                }
+            }
         }
         let branch = git_stdout(&git_bin, &source, &["branch", "--show-current"])
             .filter(|s| !s.is_empty())
@@ -873,14 +925,7 @@ pub async fn git_local_status(id: String, fetch: Option<bool>, state: State<'_, 
         let remote_url = git_stdout(&git_bin, &source, &["remote", "get-url", "origin"])
             .filter(|s| !s.is_empty());
         let (ahead, behind) = if upstream.is_some() {
-            git_stdout(&git_bin, &source, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
-                .and_then(|s| {
-                    let mut it = s.split_whitespace();
-                    let a = it.next()?.parse::<usize>().ok()?;
-                    let b = it.next()?.parse::<usize>().ok()?;
-                    Some((a, b))
-                })
-                .unwrap_or((0, 0))
+            ahead_behind(&git_bin, &source)
         } else {
             (0, 0)
         };
@@ -902,6 +947,7 @@ pub async fn git_local_status(id: String, fetch: Option<bool>, state: State<'_, 
             behind,
             changes,
             has_conflicts,
+            fetch_error,
         })
     })
     .await
@@ -997,6 +1043,10 @@ pub async fn git_local_commit_push(
             .args(["-C", &repo_dir, "-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall"])
             .output()
             .map_err(|e| format!("执行 git status 失败：{}", e))?;
+        if !status_out.status.success() {
+            let detail = git_stderr_or_stdout(&status_out);
+            return Err(format!("读取 Git 状态失败：{}", detail));
+        }
         let stdout = String::from_utf8_lossy(&status_out.stdout);
         let (changes, has_conflicts) = parse_porcelain_changes(&stdout);
         if has_conflicts {
@@ -1050,4 +1100,170 @@ pub async fn git_local_commit_push(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "sl-git-test-{}-{}-{}",
+            std::process::id(),
+            n,
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_git(git: &str, dir: &Path, args: &[&str]) {
+        let out = new_cmd(git)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            git_stderr_or_stdout(&out)
+        );
+    }
+
+    fn init_upstream(git: &str, dir: &Path) {
+        run_git(git, dir, &["init", "-b", "main"]);
+        run_git(git, dir, &["config", "user.email", "test@example.com"]);
+        run_git(git, dir, &["config", "user.name", "Test"]);
+        std::fs::write(dir.join("note.md"), "v1\n").unwrap();
+        run_git(git, dir, &["add", "-A"]);
+        run_git(git, dir, &["commit", "-m", "v1"]);
+    }
+
+    fn file_url(dir: &Path) -> String {
+        let s = dir.to_string_lossy().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{}", s)
+        } else {
+            format!("file:///{}", s)
+        }
+    }
+
+    fn find_git() -> Option<String> {
+        resolve_git(Path::new(".")).map(|(p, _)| p)
+    }
+
+    #[test]
+    fn shallow_clone_fetch_and_ff_pull_succeeds() {
+        let Some(git) = find_git() else { return };
+        let base = temp_dir("shallow-ff");
+        let upstream = base.join("upstream");
+        let clone_dir = base.join("clone");
+        std::fs::create_dir_all(&upstream).unwrap();
+        init_upstream(&git, &upstream);
+
+        let url = file_url(&upstream);
+        let out = new_cmd(&git)
+            .args(["clone", "--depth", "1", &url, &clone_dir.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", git_stderr_or_stdout(&out));
+        let clone_str = clone_dir.to_string_lossy().to_string();
+        assert!(is_shallow_repo(&git, &clone_str));
+
+        // Upstream publishes v2 without rewriting history.
+        std::fs::write(upstream.join("note.md"), "v2\n").unwrap();
+        run_git(&git, &upstream, &["add", "-A"]);
+        run_git(&git, &upstream, &["commit", "-m", "v2"]);
+
+        let status = check_remote_status(&git, "r1".into(), &clone_str, true);
+        assert!(status.error.is_none(), "{:?}", status.error);
+        assert_eq!(status.ahead, 0);
+        assert_eq!(status.behind, 1);
+        assert!(status.has_update);
+
+        let updated = pull_remote_repo(&git, &clone_str).expect("pull should fast-forward");
+        assert!(updated);
+        assert_eq!(std::fs::read_to_string(clone_dir.join("note.md")).unwrap().trim(), "v2");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shallow_clone_corrupted_by_depth_1_fetch_recovers_on_pull() {
+        let Some(git) = find_git() else { return };
+        let base = temp_dir("shallow-recover");
+        let upstream = base.join("upstream");
+        let clone_dir = base.join("clone");
+        std::fs::create_dir_all(&upstream).unwrap();
+        init_upstream(&git, &upstream);
+
+        let url = file_url(&upstream);
+        let out = new_cmd(&git)
+            .args(["clone", "--depth", "1", &url, &clone_dir.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", git_stderr_or_stdout(&out));
+        let clone_str = clone_dir.to_string_lossy().to_string();
+
+        // Upstream publishes v2, then simulate the old bug (`fetch --depth 1`).
+        std::fs::write(upstream.join("note.md"), "v2\n").unwrap();
+        run_git(&git, &upstream, &["add", "-A"]);
+        run_git(&git, &upstream, &["commit", "-m", "v2"]);
+        run_git(&git, &clone_dir, &["fetch", "--depth", "1"]);
+
+        // Now HEAD and upstream appear diverged (1 ahead, 1 behind).
+        let (a, b) = ahead_behind(&git, &clone_str);
+        assert_eq!((a, b), (1, 1));
+
+        // Our pull_remote_repo should unshallow and fast-forward cleanly.
+        let updated = pull_remote_repo(&git, &clone_str).expect("pull should recover old shallow clone");
+        assert!(updated);
+        assert_eq!(std::fs::read_to_string(clone_dir.join("note.md")).unwrap().trim(), "v2");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn remote_status_distinguishes_ahead_and_refuses_diverged_pull() {
+        let Some(git) = find_git() else { return };
+        let base = temp_dir("ahead-diverge");
+        let upstream = base.join("upstream");
+        let clone_dir = base.join("clone");
+        std::fs::create_dir_all(&upstream).unwrap();
+        init_upstream(&git, &upstream);
+
+        let url = file_url(&upstream);
+        let out = new_cmd(&git)
+            .args(["clone", "--depth", "1", &url, &clone_dir.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", git_stderr_or_stdout(&out));
+        let clone_str = clone_dir.to_string_lossy().to_string();
+
+        // Make a local commit (ahead 1, behind 0): should NOT report has_update.
+        run_git(&git, &clone_dir, &["config", "user.email", "test@example.com"]);
+        run_git(&git, &clone_dir, &["config", "user.name", "Test"]);
+        std::fs::write(clone_dir.join("local.md"), "local\n").unwrap();
+        run_git(&git, &clone_dir, &["add", "-A"]);
+        run_git(&git, &clone_dir, &["commit", "-m", "local"]);
+
+        let status = check_remote_status(&git, "r1".into(), &clone_str, true);
+        assert!(status.error.is_none());
+        assert_eq!(status.ahead, 1);
+        assert_eq!(status.behind, 0);
+        assert!(!status.has_update);
+
+        // Upstream also advances (true divergence): pull_remote_repo must refuse.
+        std::fs::write(upstream.join("note.md"), "v2\n").unwrap();
+        run_git(&git, &upstream, &["add", "-A"]);
+        run_git(&git, &upstream, &["commit", "-m", "v2"]);
+        let err = pull_remote_repo(&git, &clone_str).expect_err("true divergence must fail ff-only");
+        assert!(err.contains("更新失败"), "unexpected error: {}", err);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -1431,8 +1431,49 @@
       return { text: "索引过期", warn: true, index: true };
     if (l.remote) {
       const gs = gitStatus[l.id];
-      if (gs?.dirty) return { text: gs.has_update ? "有更新(本地有修改)" : "有本地修改", warn: true, gitDirty: true, hasUpdate: !!gs.has_update };
-      if (gs?.has_update) return { text: "有更新", warn: true, gitUpdate: true };
+      const ahead = gs?.ahead ?? 0;
+      const behind = gs?.behind ?? 0;
+      const hasUpdate = behind > 0 || (behind === 0 && ahead === 0 && !!gs?.has_update);
+      if (gs?.dirty) {
+        return {
+          text: hasUpdate ? "有更新(本地有修改)" : "有本地修改",
+          warn: true,
+          gitDirty: true,
+          hasUpdate,
+        };
+      }
+      if (behind > 0 && ahead > 0) {
+        return {
+          text: `有分叉(${behind}/${ahead})`,
+          warn: true,
+          gitUpdate: true,
+          title: `本地领先 ${ahead} 条提交且远程有 ${behind} 条新提交，点击尝试更新（若为真实分叉需打开本地文件夹手动处理）`,
+        };
+      }
+      if (hasUpdate) {
+        return {
+          text: behind > 1 ? `有更新 ${behind}` : "有更新",
+          warn: true,
+          gitUpdate: true,
+          title: behind > 0 ? `远程有 ${behind} 条新提交，点击拉取最新内容` : "远程有可用更新，点击拉取最新内容",
+        };
+      }
+      if (ahead > 0) {
+        return {
+          text: `本地领先 ${ahead}`,
+          warn: true,
+          gitAhead: true,
+          title: `本地仓库比远程领先 ${ahead} 条提交，点击打开本地文件夹处理`,
+        };
+      }
+      if (gs?.error) {
+        return {
+          text: "检查失败",
+          warn: true,
+          gitError: true,
+          title: `检查远程更新失败：${gs.error}\n点击重试检查`,
+        };
+      }
     }
     return null;
   }
@@ -1478,7 +1519,13 @@
           ...(l.kind === "folder" || l.kind === "zim" ? [] : [{ label: "添加知识库…", action: () => onrebind(l) }]),
           ...(notes ? [{ label: "导入到此知识库…", action: () => onimport({ lib: l.id, parent: null, key: null }) }] : []),
           ...(l.remote ? [{ label: "更新（拉取远程最新）", action: () => onupdate?.(l), disabled: building || !!gitUpdating[l.id] || !!l.error }] : []),
-          ...(l.kind === "folder" && !l.remote && l.writable && l.is_git_repo ? [{ label: "Git 同步与提交…", action: () => onlocalgit?.(l), disabled: building || !!l.error }] : []),
+          ...(l.kind === "folder" && !l.remote && l.is_git_repo
+            ? [
+                l.writable
+                  ? { label: "Git 同步与提交…", action: () => onlocalgit?.(l), disabled: building || !!l.error }
+                  : { label: "Git 同步与提交（需先解锁读写）", action: () => {}, disabled: true },
+              ]
+            : []),
           { label: "导出知识库…", action: () => onexport(l, { whole: true, keys: [], rels: [] }, l.title, l.title, l.title) },
           ...(l.kind === "folder" && !l.remote
             ? [l.writable ? { label: "锁定知识库（改为只读）", action: () => setWritable(l, false), disabled: building } : { label: "解锁知识库（可读写）…", action: () => setWritable(l, true), disabled: building }]
@@ -1553,10 +1600,14 @@
         {:else if b?.index}
           <button class="badge warn link" tabindex="-1" title="点击建立索引" onclick={(e) => (e.stopPropagation(), onindex(l.id))}>{b.text}</button>
         {:else if b?.gitUpdate}
-          <button class="badge warn link" tabindex="-1" title="远程有可用更新，点击拉取最新内容" onclick={(e) => (e.stopPropagation(), onupdate?.(l))}>{b.text}</button>
+          <button class="badge warn link" tabindex="-1" title={b.title || "远程有可用更新，点击拉取最新内容"} onclick={(e) => (e.stopPropagation(), onupdate?.(l))}>{b.text}</button>
         {:else if b?.gitDirty}
           <button class="badge warn link" tabindex="-1" title={b.hasUpdate ? "远程有可用更新，但本地存在未提交修改，为避免冲突未自动合并；点击打开本地文件夹手动处理后再更新" : "本地文件夹存在未提交的修改，点击打开本地文件夹手动处理后再更新"} onclick={(e) => (e.stopPropagation(), openInFileManager(l.id, null))}>{b.text}</button>
-        {:else if b}<span class="badge" class:warn={b.warn}>{b.text}</span>{/if}
+        {:else if b?.gitAhead}
+          <button class="badge warn link" tabindex="-1" title={b.title} onclick={(e) => (e.stopPropagation(), openInFileManager(l.id, null))}>{b.text}</button>
+        {:else if b?.gitError}
+          <button class="badge warn link" tabindex="-1" title={b.title} onclick={(e) => (e.stopPropagation(), ongitstatus?.(true))}>{b.text}</button>
+        {:else if b}<span class="badge" class:warn={b.warn} title={b.title}>{b.text}</span>{/if}
       </div>
       {#if open[l.id]}
         {#if loading[l.id]}
