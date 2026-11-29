@@ -744,7 +744,14 @@ impl<'a> Extractor<'a> {
                 }
             }
             "space" => {
-                let n: usize = el.attr("quantity").and_then(|q| q.trim().parse().ok()).unwrap_or(0);
+                // Real quantities are under 30; cap a crafted value instead of
+                // allocating gigabytes of spaces.
+                const MAX_SPACES: usize = 256;
+                let n: usize = el
+                    .attr("quantity")
+                    .and_then(|q| q.trim().parse().ok())
+                    .unwrap_or(0)
+                    .min(MAX_SPACES);
                 self.emit(&" ".repeat(n));
             }
             "tt" if el.ns == Ns::Cb => {
@@ -979,6 +986,16 @@ mod tests {
         .unwrap();
         assert!(html.buf.contains("整段文字"));
         assert!(!html.buf.contains("class=\"app\""));
+    }
+
+    #[test]
+    fn absurd_space_quantities_are_capped() {
+        let v = extract_volume(&wrap(
+            r#"<p>甲<space quantity="1000000000"/>乙</p>"#,
+        ))
+        .unwrap();
+        assert!(v.text.contains('甲') && v.text.contains('乙'));
+        assert!(v.text.chars().count() < 300, "space quantity was not capped");
     }
 
     #[test]

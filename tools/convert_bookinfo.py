@@ -12,8 +12,16 @@ import re
 import sys
 from collections import Counter
 
+def java_unescape(s):
+    """Decode Java `\\uXXXX` escapes, combining surrogate pairs."""
+    out = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), s)
+    try:
+        return out.encode("utf-16", "surrogatepass").decode("utf-16")
+    except UnicodeError:
+        return out
+
 def strings(s):
-    return re.findall(r'"((?:[^"\\]|\\.)*)"', s)
+    return [java_unescape(v) for v in re.findall(r'"((?:[^"\\]|\\.)*)"', s)]
 
 def convert(java_path):
     src = open(java_path, encoding="utf-8").read()

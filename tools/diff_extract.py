@@ -34,7 +34,8 @@ def main():
     z = zipfile.ZipFile(zpath, metadata_encoding="gbk")
     by_stem = {}
     for n in z.namelist():
-        if "/XML/" in n and n.endswith(".xml"):
+        # `Bookcase/CBETA/XML/...` and the root layout `XML/...` are both valid.
+        if ("/XML/" in n or n.startswith("XML/")) and n.endswith(".xml"):
             by_stem[n.rsplit("/", 1)[1][:-4]] = n
     stems = sorted(f[: -len(".plain.txt")] for f in os.listdir(out) if f.endswith(".plain.txt"))
     same = 0

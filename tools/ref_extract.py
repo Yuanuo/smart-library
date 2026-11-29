@@ -11,7 +11,7 @@ rules in docs/design-spec.md appendix A (derived from the old Java implementatio
     charName only when none exists. ("Character in the Siddham font" is a font code.)
   * <cb:tt> (with or without type="app"): the zh-Hant <cb:t>, else the first
   * <cb:mulu> is an editorial outline label, not printed text: skipped
-  * <space quantity="n"/> -> n spaces; milestone/pb/lb are skipped as text and
+  * <space quantity="n"/> -> n spaces (capped at 256); milestone/pb/lb are skipped as text and
     an empty <unclear/> contributes nothing (a non-empty one keeps its text)
   * source-file line breaks are layout only and are dropped
   * <lb ed="T"/> carries the original page/column/line; only lb whose ed equals the
@@ -28,6 +28,7 @@ Usage:
   python tools/ref_extract.py samples/cbeta/T01n0004_001.xml --golden DIR  # write golden files
 """
 import json
+import os
 import re
 import sys
 from lxml import etree
@@ -118,7 +119,8 @@ class Extractor:
                 n = int(el.get("quantity") or 0)
             except ValueError:
                 n = 0
-            self.emit(" " * n)
+            # Real values are under 30; cap a crafted value like the Rust side.
+            self.emit(" " * max(0, min(n, 256)))
             return
         if tag == "mulu" and el.tag == q(CB, "mulu"):
             return
@@ -179,8 +181,13 @@ def main():
     print("first lines      :", line_map[:5])
     print("text head        :", text[:60])
     if "--golden" in sys.argv:
-        out = sys.argv[sys.argv.index("--golden") + 1]
-        stem = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        at = sys.argv.index("--golden")
+        if at + 1 >= len(sys.argv):
+            print("--golden needs an output directory")
+            return 2
+        out = sys.argv[at + 1]
+        os.makedirs(out, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(path))[0]
         open("%s/%s.text.txt" % (out, stem), "w", encoding="utf-8", newline=chr(10)).write(text + "\n")
         open("%s/%s.plain.txt" % (out, stem), "w", encoding="utf-8", newline=chr(10)).write(plain + "\n")
         json.dump([{"offset": o, "lb": n} for o, n in line_map],
