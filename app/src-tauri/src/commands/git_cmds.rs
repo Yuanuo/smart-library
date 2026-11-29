@@ -954,6 +954,68 @@ pub async fn git_local_status(id: String, fetch: Option<bool>, state: State<'_, 
     .map_err(|e| e.to_string())?
 }
 
+fn git_dir_path(git: &str, source: &str) -> Option<PathBuf> {
+    let raw = git_stdout(git, source, &["rev-parse", "--git-dir"])?;
+    let p = PathBuf::from(&raw);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(Path::new(&git_path(source)).join(p))
+    }
+}
+
+fn in_progress_git_op(git: &str, source: &str) -> Option<&'static str> {
+    let gdir = git_dir_path(git, source)?;
+    if gdir.join("rebase-merge").exists() || gdir.join("rebase-apply").exists() {
+        return Some("rebase");
+    }
+    if gdir.join("MERGE_HEAD").exists() {
+        return Some("merge");
+    }
+    if gdir.join("CHERRY_PICK_HEAD").exists() {
+        return Some("cherry-pick");
+    }
+    if gdir.join("REVERT_HEAD").exists() {
+        return Some("revert");
+    }
+    None
+}
+
+fn pull_local_repo(git_bin: &str, source: &str) -> Result<bool, String> {
+    if let Some(op) = in_progress_git_op(git_bin, source) {
+        return Err(format!(
+            "仓库当前正处于未完成的 Git {} 状态，已中止拉取以保护你的进度。请打开文件夹用 Git 工具完成或取消后再试。",
+            op
+        ));
+    }
+    if is_dirty(git_bin, source)? {
+        return Err("当前有未提交的修改，请先提交后再拉取远程更新。".into());
+    }
+    let before = rev_parse(git_bin, source, "HEAD");
+    let repo_dir = git_path(source);
+    let out = new_cmd(git_bin)
+        .args(["-C", &repo_dir, "pull", "--rebase"])
+        .output()
+        .map_err(|e| format!("执行 git pull 失败：{}", e))?;
+    if !out.status.success() {
+        let detail = git_stderr_or_stdout(&out);
+        // Only abort a rebase that was started by this pull attempt.
+        if in_progress_git_op(git_bin, source) == Some("rebase") {
+            let _ = new_cmd(git_bin).args(["-C", &repo_dir, "rebase", "--abort"]).output();
+        }
+        if detail.to_ascii_lowercase().contains("conflict") {
+            return Err("拉取时与远程存在冲突，已自动撤销本次合并以保护本地文件。请打开文件夹用 Git 工具处理冲突。".into());
+        }
+        return Err(if detail.is_empty() {
+            "拉取远程更新失败，请打开文件夹检查 Git 状态。".into()
+        } else {
+            format!("拉取远程更新失败：{}", detail)
+        });
+    }
+    let after = rev_parse(git_bin, source, "HEAD");
+    Ok(before != after)
+}
+
 /// Pull latest changes for a writable local Git folder library via `git pull --rebase`.
 /// Aborts the rebase cleanly if conflicts occur so the working tree is never left half-merged.
 #[tauri::command]
@@ -967,30 +1029,7 @@ pub async fn git_local_pull(id: String, state: State<'_, AppState>) -> Result<Gi
 
     let updated = tauri::async_runtime::spawn_blocking(move || {
         let (git_bin, _) = resolve_git(&config_dir).ok_or("未检测到可用的 git 命令")?;
-        if is_dirty(&git_bin, &source)? {
-            return Err("当前有未提交的修改，请先提交后再拉取远程更新。".into());
-        }
-        let before = rev_parse(&git_bin, &source, "HEAD");
-        let repo_dir = git_path(&source);
-        let out = new_cmd(&git_bin)
-            .args(["-C", &repo_dir, "pull", "--rebase"])
-            .output()
-            .map_err(|e| format!("执行 git pull 失败：{}", e))?;
-        if !out.status.success() {
-            let detail = git_stderr_or_stdout(&out);
-            // If rebase stopped on conflict, abort it to leave the repo clean.
-            let _ = new_cmd(&git_bin).args(["-C", &repo_dir, "rebase", "--abort"]).output();
-            if detail.to_ascii_lowercase().contains("conflict") {
-                return Err("拉取时与远程存在冲突，已自动撤销本次合并以保护本地文件。请打开文件夹用 Git 工具处理冲突。".into());
-            }
-            return Err(if detail.is_empty() {
-                "拉取远程更新失败，请打开文件夹检查 Git 状态。".into()
-            } else {
-                format!("拉取远程更新失败：{}", detail)
-            });
-        }
-        let after = rev_parse(&git_bin, &source, "HEAD");
-        Ok::<bool, String>(before != after)
+        pull_local_repo(&git_bin, &source)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1264,6 +1303,26 @@ mod tests {
         run_git(&git, &upstream, &["commit", "-m", "v2"]);
         let err = pull_remote_repo(&git, &clone_str).expect_err("true divergence must fail ff-only");
         assert!(err.contains("更新失败"), "unexpected error: {}", err);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_pull_does_not_abort_existing_in_progress_rebase() {
+        let Some(git) = find_git() else { return };
+        let base = temp_dir("existing-rebase");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_upstream(&git, &repo);
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Simulate an in-progress interactive rebase paused cleanly at `edit`.
+        std::fs::create_dir_all(repo.join(".git/rebase-merge")).unwrap();
+        assert_eq!(in_progress_git_op(&git, &repo_str), Some("rebase"));
+
+        let err = pull_local_repo(&git, &repo_str).expect_err("must refuse pull during existing rebase");
+        assert!(err.contains("rebase"), "unexpected err: {}", err);
+        // Existing rebase state must remain untouched.
+        assert!(repo.join(".git/rebase-merge").is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 }
