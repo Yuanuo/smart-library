@@ -155,6 +155,7 @@ impl AppState {
         let mut db_degraded = false;
         let history = History::open(&data_dir_for_history).unwrap_or_else(|e| {
             eprintln!("failed to open history.db: {e}");
+            db_degraded = true;
             History::memory().unwrap()
         });
         let marks = Marks::open(&data_dir_for_history.with_file_name("marks.db")).unwrap_or_else(|e| {
@@ -169,10 +170,12 @@ impl AppState {
         });
         let ai_chat = AiChatStore::open(&data_dir_for_history.with_file_name("ai_chat.db")).unwrap_or_else(|e| {
             eprintln!("failed to open ai_chat.db: {e}");
+            db_degraded = true;
             AiChatStore::memory().unwrap()
         });
         let snapshots = SnapshotStore::open(&data_dir_for_history.with_file_name("snapshots.db")).unwrap_or_else(|e| {
             eprintln!("failed to open snapshots.db: {e}");
+            db_degraded = true;
             SnapshotStore::memory().unwrap()
         });
         let state = AppState {
@@ -217,7 +220,17 @@ impl AppState {
             }
         }
         if !state.db_degraded {
+            // Idempotently finish any personal-DB rekeying for libraries with fallback IDs.
             let libs = state.libraries.read().unwrap().clone();
+            for l in &libs {
+                for fb in &l.id_fallbacks {
+                    let _ = state.props.rekey_lib(fb, &l.id);
+                    let _ = state.marks.rekey_lib(fb, &l.id);
+                    let _ = state.snapshots.rekey_lib(fb, &l.id);
+                    let _ = state.history.rekey_lib(fb, &l.id);
+                    let _ = state.ai_chat.rekey_lib(fb, &l.id);
+                }
+            }
             for l in libs {
                 if l.kind == "folder" && l.writable && l.remote.is_empty() {
                     if let Err(e) = state.migrate_folder_props_to_meta_json(&l) {
@@ -958,7 +971,7 @@ impl AppState {
             });
         }
 
-        let mut old_id_migrated: Option<String> = None;
+        let mut pending_id_migration: Option<(String, String)> = None;
         let mut sync = LibraryIdentitySync {
             new_id: current.id.clone(),
             new_title: current.title.clone(),
@@ -967,51 +980,31 @@ impl AppState {
         let mut dirty_registry = false;
 
         {
-            let mut libs = self.libraries.write().unwrap();
+            let libs = self.libraries.read().unwrap();
             let Some(idx) = libs.iter().position(|l| l.id == current.id) else {
                 return Ok(sync);
             };
-            if let Some(target_id) = meta.id.as_deref() {
-                if is_valid_library_id(target_id)
-                    && !libs[idx].id.eq_ignore_ascii_case(target_id)
-                    && !id_taken(&libs, target_id, Some(idx))
-                {
-                    let prev_id = libs[idx].id.clone();
-                    if !libs[idx].id_fallbacks.iter().any(|x| x == &prev_id) {
-                        libs[idx].id_fallbacks.push(prev_id.clone());
+            if !self.db_degraded {
+                if let Some(target_id) = meta.id.as_deref() {
+                    if is_valid_library_id(target_id)
+                        && !libs[idx].id.eq_ignore_ascii_case(target_id)
+                        && !id_taken(&libs, target_id, Some(idx))
+                    {
+                        pending_id_migration = Some((libs[idx].id.clone(), target_id.to_string()));
                     }
-                    libs[idx].id_fallbacks.retain(|x| !x.eq_ignore_ascii_case(target_id));
-                    libs[idx].id = target_id.to_string();
-                    old_id_migrated = Some(prev_id);
-                    sync.id_changed = true;
-                    sync.new_id = target_id.to_string();
-                    dirty_registry = true;
-                }
-            }
-            if let Some(target_title) = meta.title.as_deref() {
-                let default_name = if !libs[idx].remote.is_empty() {
-                    git_cmds::repo_name_from_url(&libs[idx].remote)
-                } else {
-                    Path::new(&libs[idx].source)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                };
-                let is_still_default = !libs[idx].custom_title && libs[idx].title == default_name;
-                let title_taken = libs
-                    .iter()
-                    .enumerate()
-                    .any(|(i, l)| i != idx && l.title == target_title);
-                if is_still_default && libs[idx].title != target_title && !title_taken {
-                    libs[idx].title = target_title.to_string();
-                    sync.title_changed = true;
-                    sync.new_title = target_title.to_string();
-                    dirty_registry = true;
                 }
             }
         }
 
-        if let Some(old_id) = old_id_migrated {
+        if let Some((old_id, target_id)) = pending_id_migration {
+            // Migrate user-owned personal data records first and fail before committing the
+            // new ID to the registry if any database fails.
+            self.props.rekey_lib(&old_id, &target_id)?;
+            self.marks.rekey_lib(&old_id, &target_id)?;
+            self.snapshots.rekey_lib(&old_id, &target_id)?;
+            self.history.rekey_lib(&old_id, &target_id)?;
+            self.ai_chat.rekey_lib(&old_id, &target_id)?;
+
             // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
             // so Windows does not reject the directory rename due to open Tantivy handles.
             self.folders.write().unwrap().remove(&old_id);
@@ -1024,24 +1017,47 @@ impl AppState {
                 .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
 
             let old_repo = self.data_dir.join("repos").join(&old_id);
-            let new_repo = self.data_dir.join("repos").join(&sync.new_id);
+            let new_repo = self.data_dir.join("repos").join(&target_id);
             if old_repo.exists() && !new_repo.exists() {
                 if let Some(parent) = new_repo.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
                 let _ = std::fs::rename(&old_repo, &new_repo);
             }
-            let new_index_dir = self.index_dir(&sync.new_id);
+            let new_index_dir = self.index_dir(&target_id);
             if new_index_dir.join("smart-library-index.json").exists() {
                 let _ = std::fs::write(new_index_dir.join("rebuild-required"), b"id-changed");
             }
 
-            // Migrate user-owned personal data records to the adopted standard ID.
-            let _ = self.props.rekey_lib(&old_id, &sync.new_id);
-            let _ = self.marks.rekey_lib(&old_id, &sync.new_id);
-            let _ = self.snapshots.rekey_lib(&old_id, &sync.new_id);
-            let _ = self.history.rekey_lib(&old_id, &sync.new_id);
-            let _ = self.ai_chat.rekey_lib(&old_id, &sync.new_id);
+            {
+                let mut libs = self.libraries.write().unwrap();
+                if let Some(idx) = libs.iter().position(|l| l.id == old_id) {
+                    if !libs[idx].id_fallbacks.iter().any(|x| x == &old_id) {
+                        libs[idx].id_fallbacks.push(old_id);
+                    }
+                    libs[idx].id_fallbacks.retain(|x| !x.eq_ignore_ascii_case(&target_id));
+                    libs[idx].id = target_id.clone();
+                    sync.id_changed = true;
+                    sync.new_id = target_id;
+                    dirty_registry = true;
+                }
+            }
+        }
+
+        if let Some(target_title) = meta.title.as_deref() {
+            let mut libs = self.libraries.write().unwrap();
+            if let Some(idx) = libs.iter().position(|l| l.id == sync.new_id) {
+                let title_taken = libs
+                    .iter()
+                    .enumerate()
+                    .any(|(i, l)| i != idx && l.title == target_title);
+                if !libs[idx].custom_title && libs[idx].title != target_title && !title_taken {
+                    libs[idx].title = target_title.to_string();
+                    sync.title_changed = true;
+                    sync.new_title = target_title.to_string();
+                    dirty_registry = true;
+                }
+            }
         }
         if sync.title_changed {
             self.titles.write().unwrap().remove(&sync.new_id);
@@ -6319,6 +6335,14 @@ mod library_id_tests {
         assert_eq!(got1.id, "std-lib");
         assert_eq!(got1.title, "标准公共库");
         assert_eq!(got1.id_fallbacks, vec!["remote".to_string()]);
+        // Subsequent upstream `.meta.json` title updates keep syncing when custom_title is false.
+        std::fs::write(
+            root1.join(".meta.json"),
+            r#"{"." : {"id": "std-lib", "title": "标准公共库 V2"}}"#,
+        ).unwrap();
+        let sync2 = state.sync_folder_library_identity("std-lib").unwrap();
+        assert!(sync2.title_changed);
+        assert_eq!(state.library("std-lib").unwrap().title, "标准公共库 V2");
         // Old ID still resolves via id_fallbacks!
         assert_eq!(state.library("remote").unwrap().id, "std-lib");
         assert!(!data.join("repos/remote").exists());
