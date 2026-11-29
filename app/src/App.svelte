@@ -922,6 +922,10 @@
     const un1 = api.onIndexProgress((p) => (progress[p.lib] = p));
     const un2 = api.onIndexDone((d) => {
       delete progress[d.lib];
+      if (d.lib === autoRunning) {
+        autoRunning = null;
+        pumpAutoIndex();
+      }
       const l = libraries.find((x) => x.id === d.lib);
       // Success is silent: the left rail and progress popup already show the run.
       // Only failures and skipped files are worth interrupting the reader.
@@ -1010,6 +1014,37 @@
     }
   });
 
+  // Indexes built by an older version or stale against their source are rebuilt
+  // automatically, one at a time. A library that never had an index still waits
+  // for the user (a new library is the exception: it builds on creation).
+  const autoIndexed = new Set();
+  const autoQueue = [];
+  let autoRunning = null;
+  function queueAutoIndex(libs) {
+    for (const l of libs ?? []) {
+      if (l.error || l.building || progress[l.id] || autoIndexed.has(l.id)) continue;
+      const outdated = !l.index_ready && l.index_outdated;
+      const stale = l.index_ready && l.index_data_version && l.data_version && l.index_data_version !== l.data_version;
+      if (!outdated && !stale) continue;
+      autoIndexed.add(l.id);
+      autoQueue.push(l.id);
+    }
+    pumpAutoIndex();
+  }
+  function pumpAutoIndex() {
+    if (autoRunning || !autoQueue.length) return;
+    const id = (autoRunning = autoQueue.shift());
+    // `build_index` returns as soon as its background thread starts; a setup
+    // failure instead removes the progress entry. Success is signalled by the
+    // index-done event, which starts the next queued library.
+    startIndex(id).then(() => {
+      if (!progress[id] && autoRunning === id) {
+        autoRunning = null;
+        pumpAutoIndex();
+      }
+    });
+  }
+
   /** Update library status and auto-start indexing for any newly created library (e.g. default diary/notes). */
   function applyLibrariesStatus(nextStatus) {
     const before = new Set(libraries.map((l) => l.id));
@@ -1018,11 +1053,13 @@
     for (const l of added) {
       if (!l.index_ready && !l.building && !l.error) startIndex(l.id);
     }
+    queueAutoIndex(nextStatus?.libraries);
   }
 
   async function refresh() {
     try {
       st = await api.status();
+      queueAutoIndex(st?.libraries);
     } catch (e) {
       error = String(e);
     }
