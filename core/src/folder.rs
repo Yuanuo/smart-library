@@ -657,15 +657,27 @@ impl FolderLibrary {
             (stem, Some(raw_title.clone()))
         };
         let file = format!("{}{}", disk_stem, kind.suffix());
+        if custom_title.is_some() {
+            read_meta_object_strict(&dir.join(DIR_META_FILE))?;
+        }
+        let target_path = dir.join(&file);
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(dir.join(&file))
+            .open(&target_path)
             .map_err(|e| format!("{}: {}", file, e))?;
-        std::io::Write::write_all(&mut f, kind.initial(&raw_title).as_bytes()).map_err(|e| format!("{}: {}", file, e))?;
+        if let Err(e) = std::io::Write::write_all(&mut f, kind.initial(&raw_title).as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&target_path);
+            return Err(format!("{}: {}", file, e));
+        }
+        drop(f);
         let rel = if parent.is_empty() { file } else { format!("{}/{}", parent, file) };
         if let Some(t) = custom_title {
-            self.set_dir_meta_title(&rel, Some(&t))?;
+            if let Err(e) = self.set_dir_meta_title(&rel, Some(&t)) {
+                let _ = std::fs::remove_file(&target_path);
+                return Err(e);
+            }
         }
         Ok(rel)
     }
@@ -747,8 +759,12 @@ impl FolderLibrary {
             return Err(format!("这里已经有叫「{}」的文件或文件夹", name));
         }
         let new_rel = if parent.is_empty() { name.to_string() } else { format!("{}/{}", parent, name) };
-        std::fs::rename(&path, self.abs(&new_rel)?).map_err(|e| format!("{}: {}", rel, e))?;
-        let _ = rename_list_meta_entry(&parent_dir.join(DIR_META_FILE), old_name, name, false);
+        let new_path = self.abs(&new_rel)?;
+        std::fs::rename(&path, &new_path).map_err(|e| format!("{}: {}", rel, e))?;
+        if let Err(e) = rename_list_meta_entry(&parent_dir.join(DIR_META_FILE), old_name, name, false) {
+            let _ = std::fs::rename(&new_path, &path);
+            return Err(e);
+        }
         let _ = self.set_dir_meta_title(&new_rel, None);
         Ok(new_rel)
     }
@@ -873,8 +889,12 @@ impl FolderLibrary {
         if old_name.to_lowercase() != file.to_lowercase() && Self::taken(parent_dir, &file) {
             return Err(format!("这里已经有叫「{}」的文件", file));
         }
-        std::fs::rename(&path, self.abs(&new_rel)?).map_err(|e| format!("{}: {}", rel, e))?;
-        let _ = rename_list_meta_entry(&parent_dir.join(DIR_META_FILE), old_name, &file, true);
+        let new_path = self.abs(&new_rel)?;
+        std::fs::rename(&path, &new_path).map_err(|e| format!("{}: {}", rel, e))?;
+        if let Err(e) = rename_list_meta_entry(&parent_dir.join(DIR_META_FILE), old_name, &file, true) {
+            let _ = std::fs::rename(&new_path, &path);
+            return Err(e);
+        }
         Ok(new_rel)
     }
 
@@ -1405,21 +1425,63 @@ impl FolderLibrary {
 
     /// Move the contents of `src` into the folder `dst` that is there already,
     /// folder by folder; a name taken in `dst` gets a number (no file is replaced).
+    /// Entries from `src/.meta.json` are merged into `dst/.meta.json` under their
+    /// final restored filenames instead of creating `.meta 2.json`.
     fn merge_dir(&self, src: &Path, dst: &Path) -> Result<(), String> {
         let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {}", src.display(), e))?;
+        let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut has_src_meta = false;
         for e in rd {
             let e = e.map_err(|err| format!("{}: {}", src.display(), err))?;
             let from = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
+            if name == DIR_META_FILE {
+                has_src_meta = true;
+                continue;
+            }
             let to = dst.join(&name);
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir && to.is_dir() {
                 self.merge_dir(&from, &to)?;
                 let _ = std::fs::remove_dir(&from); // empty now
+                renamed.insert(name.clone(), name);
             } else {
                 let target = self.free_path(to, is_dir)?;
+                let final_name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| name.clone());
                 std::fs::rename(&from, &target).map_err(|e| format!("{}: {}", from.display(), e))?;
+                renamed.insert(name, final_name);
             }
+        }
+        if has_src_meta {
+            let src_meta = src.join(DIR_META_FILE);
+            let dst_meta = dst.join(DIR_META_FILE);
+            if !dst_meta.exists() {
+                // Fast path: destination had no `.meta.json`, rename directly if no file names changed.
+                let any_renamed = renamed.iter().any(|(a, b)| a != b);
+                if !any_renamed {
+                    std::fs::rename(&src_meta, &dst_meta)
+                        .map_err(|e| format!("{}: {}", src_meta.display(), e))?;
+                    return Ok(());
+                }
+            }
+            if let Ok(src_root) = read_meta_object_strict(&src_meta) {
+                if let Some(src_list) = src_root.get("list").and_then(|v| v.as_array()) {
+                    for item in src_list {
+                        let old_name = match item {
+                            serde_json::Value::Object(o) => o.get("name").and_then(|v| v.as_str()),
+                            serde_json::Value::String(s) => Some(s.as_str()),
+                            _ => None,
+                        };
+                        let Some(old_name) = old_name else { continue };
+                        let final_name = renamed.get(old_name).map(String::as_str).unwrap_or(old_name);
+                        let _ = insert_list_meta_entry_at(&dst_meta, final_name, item.clone(), None);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&src_meta);
         }
         Ok(())
     }
@@ -2255,24 +2317,47 @@ fn rename_list_meta_entry(
     new_name: &str,
     clear_title: bool,
 ) -> Result<(), String> {
-    let Ok(text) = std::fs::read_to_string(meta_path) else { return Ok(()) };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(()) };
-    let Some(mut root) = val.as_object().cloned() else { return Ok(()) };
+    if !meta_path.exists() {
+        return Ok(());
+    }
+    let mut root = read_meta_object_strict(meta_path)?;
     let Some(mut list) = root.get("list").and_then(|v| v.as_array()).cloned() else { return Ok(()) };
     let Some(idx) = find_list_item_idx(&list, old_name) else { return Ok(()) };
-    match &list[idx] {
+    let matched_name = match &list[idx] {
+        serde_json::Value::Object(o) => o.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+        serde_json::Value::String(s) => s.as_str(),
+        _ => "",
+    };
+    // If the matched entry is a suffix-less stem shared with another sibling file in the
+    // same directory (e.g. `topic` matching both `topic.md` and `topic.txt`), clone the
+    // entry for `new_name` and keep the shared stem entry for the untouched sibling.
+    let shared_stem_with_sibling = matched_name != old_name
+        && stem_of(old_name) == matched_name
+        && meta_path
+            .parent()
+            .and_then(|dir| std::fs::read_dir(dir).ok())
+            .is_some_and(|rd| {
+                rd.flatten().any(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n != new_name && n != old_name && stem_of(&n) == matched_name
+                })
+            });
+    let updated = match &list[idx] {
         serde_json::Value::Object(o) => {
             let mut obj = o.clone();
             obj.insert("name".into(), serde_json::Value::String(new_name.to_string()));
             if clear_title {
                 obj.remove("title");
             }
-            list[idx] = serde_json::Value::Object(obj);
+            serde_json::Value::Object(obj)
         }
-        serde_json::Value::String(_) => {
-            list[idx] = serde_json::Value::String(new_name.to_string());
-        }
+        serde_json::Value::String(_) => serde_json::Value::String(new_name.to_string()),
         _ => return Ok(()),
+    };
+    if shared_stem_with_sibling {
+        list.insert(idx + 1, updated);
+    } else {
+        list[idx] = updated;
     }
     root.insert("list".into(), serde_json::Value::Array(list));
     write_or_remove_meta_json(meta_path, root)
