@@ -5664,13 +5664,17 @@ pub async fn save_workspace(workspace: serde_json::Value, state: State<'_, AppSt
 
 // ------------------------------------------------------------ user settings
 
-/// Load user settings from `<config_dir>/settings.json`, or `null` if not yet created.
+/// Load user settings from `<config_dir>/settings.json`, or `null` if the file does not exist yet.
+/// Read failures and corrupt JSON return an error so the frontend never overwrites disk settings
+/// with a stale WebView cache.
 #[tauri::command]
 pub async fn load_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let file = state.config_dir.join("settings.json");
     match std::fs::read_to_string(&file) {
-        Ok(s) => Ok(serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)),
-        Err(_) => Ok(serde_json::Value::Null),
+        Ok(s) => serde_json::from_str(&s)
+            .map_err(|e| format!("解析 settings.json 失败：{}", e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Err(e) => Err(format!("读取 settings.json 失败：{}", e)),
     }
 }
 

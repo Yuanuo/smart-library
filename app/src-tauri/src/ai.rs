@@ -613,15 +613,19 @@ async fn stream_inner(
     }
 
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     let mut tool_calls: BTreeMap<usize, AiToolCall> = BTreeMap::new();
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("读取响应流出错：{}", e))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+        buf.extend_from_slice(&bytes);
 
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim_end_matches('\r').to_string();
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let mut raw_line = &buf[..nl];
+            if raw_line.ends_with(b"\r") {
+                raw_line = &raw_line[..raw_line.len() - 1];
+            }
+            let line = String::from_utf8_lossy(raw_line).into_owned();
             buf.drain(..=nl);
             let data = if let Some(d) = line.strip_prefix("data: ") {
                 d.trim()

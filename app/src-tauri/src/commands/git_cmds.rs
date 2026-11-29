@@ -193,10 +193,38 @@ fn detect_local_git_repo(git: &str, canon_dir: &str) -> Option<(String, String)>
     Some((remote_url, branch))
 }
 
+fn strip_git_suffix(s: &str) -> &str {
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    if trimmed.len() >= 4 {
+        let split = trimmed.len() - 4;
+        if trimmed.is_char_boundary(split) && trimmed[split..].eq_ignore_ascii_case(".git") {
+            return trimmed[..split].trim_end_matches(['/', '\\']);
+        }
+    }
+    trimmed
+}
+
 fn normalize_git_url(u: &str) -> String {
-    let lower = u.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
-    let stripped = lower.strip_suffix(".git").unwrap_or(&lower);
-    stripped.trim_end_matches(['/', '\\']).to_string()
+    let s = strip_git_suffix(u.trim());
+    // Lowercase only scheme + host; preserve case in the repository path.
+    if let Some(scheme_pos) = s.find("://") {
+        let after = &s[scheme_pos + 3..];
+        let scheme = s[..scheme_pos].to_ascii_lowercase();
+        if let Some(slash) = after.find('/') {
+            let host = after[..slash].to_ascii_lowercase();
+            let path = &after[slash..];
+            return format!("{}://{}{}", scheme, host, path);
+        }
+        return format!("{}://{}", scheme, after.to_ascii_lowercase());
+    }
+    // SCP-like SSH syntax: `git@Host.com:Org/Repo`
+    if let Some(colon) = s.find(':') {
+        let prefix = &s[..colon];
+        if !prefix.contains('/') && !prefix.contains('\\') && prefix.contains('@') {
+            return format!("{}:{}", prefix.to_ascii_lowercase(), &s[colon + 1..]);
+        }
+    }
+    s.to_string()
 }
 
 fn same_git_url(a: &str, b: &str) -> bool {

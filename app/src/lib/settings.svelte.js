@@ -335,13 +335,17 @@ function queueDiskSave(snapshot) {
       while (pendingSave) {
         const next = pendingSave;
         pendingSave = null;
-        lastSavedJson = JSON.stringify(next);
-        await saveSettings(next).catch(() => {});
-        // Only clear pendingUi keys whose value matches what was actually persisted,
-        // so concurrent broadcasts arriving while saveSettings is in flight still merge them.
-        for (const [k, v] of pendingUi) {
-          const savedVal = next?.ui && Object.prototype.hasOwnProperty.call(next.ui, k) ? next.ui[k] : undefined;
-          if (sameUiValue(savedVal, v)) pendingUi.delete(k);
+        try {
+          await saveSettings(next);
+          lastSavedJson = JSON.stringify(next);
+          // Only clear pendingUi keys whose value matches what was actually persisted,
+          // so failed writes or concurrent changes are never dropped.
+          for (const [k, v] of pendingUi) {
+            const savedVal = next?.ui && Object.prototype.hasOwnProperty.call(next.ui, k) ? next.ui[k] : undefined;
+            if (sameUiValue(savedVal, v)) pendingUi.delete(k);
+          }
+        } catch (e) {
+          console.warn("saveSettings failed:", e);
         }
       }
     } finally {
