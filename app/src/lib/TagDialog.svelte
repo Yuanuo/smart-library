@@ -5,13 +5,26 @@
   import * as api from "./api.js";
   import DialogHeader from "./DialogHeader.svelte";
 
-  let { heading, nodePath = "", subtitle = "", quote = "", withNote = false, tags = "", note = "", okLabel = "保存", onok, onclose } = $props();
+  let {
+    heading, nodePath = "", subtitle = "", quote = "", withNote = false,
+    tags = "", note = "", okLabel = "保存", loading = false,
+    // Personal bookmarks are called 标签; the search facet is called Tags.
+    label = "标签（用逗号分隔）", knownLabel = "已有的标签", knownTags = null,
+    onok, onclose,
+  } = $props();
 
   // svelte-ignore state_referenced_locally
   let text = $state(tags);
+  // The caller may open the dialog immediately and fill `tags` once read.
+  $effect(() => {
+    if (!loading) text = tags;
+  });
   // svelte-ignore state_referenced_locally
   let noteText = $state(note);
-  let known = $state([]);
+  // knownTags: suggestions supplied by the caller (the search Tags facet);
+  // null loads the personal bookmark tags already in use.
+  // svelte-ignore state_referenced_locally
+  let known = $state(knownTags ?? []);
   let input = $state();
   let busy = $state(false);
   let error = $state("");
@@ -25,6 +38,7 @@
 
   onMount(async () => {
     input?.focus();
+    if (knownTags !== null) return;
     try {
       known = (await api.markTags()).slice(0, 40);
     } catch {}
@@ -38,7 +52,7 @@
 
   async function submit(e) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || loading) return;
     busy = true;
     error = "";
     try {
@@ -58,11 +72,12 @@
     <div class="dialog-content">
     {#if subtitle}<p class="muted sub">{subtitle}</p>{/if}
     {#if quote}<blockquote>{quote}</blockquote>{/if}
-    <label>Tags（用逗号分隔）
-      <input type="text" bind:value={text} bind:this={input} placeholder="例如：反馈, 待读" />
+    <label>{label}
+      <input type="text" bind:value={text} bind:this={input} disabled={loading} />
     </label>
+    {#if loading}<p class="muted sub">载入中…</p>{/if}
     {#if known.length}
-      <div class="chips" aria-label="已有的 Tags">
+      <div class="chips" aria-label={knownLabel}>
         {#each known as k}
           <button type="button" class="chip" class:on={current.includes(k.tag)} onclick={() => toggle(k.tag)}>{k.tag}</button>
         {/each}
@@ -75,7 +90,7 @@
     </div>
     <div class="actions">
       <button type="button" onclick={onclose}>取消</button>
-      <button class="primary" disabled={busy}>{okLabel}</button>
+      <button class="primary" disabled={busy || loading}>{okLabel}</button>
     </div>
   </form></div>
 </div>

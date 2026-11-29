@@ -399,6 +399,7 @@
   /** Tell the windows of their own (recent, marks) that data changed. */
   const ping = () => emit("data-changed").catch(() => {});
   let tagDlg = $state(null); // props of the TagDialog
+  let tagDlgSeq = 0; // only the latest opener may fill / replace its dialog
   let marksBox = $state(false);
 
   const docTitle = (v) => (v.label ? `${v.title} ${v.label}` : v.title);
@@ -438,17 +439,19 @@
     }
   }
 
-  /** Tags of a whole book / article. */
+  /** Personal bookmark 标签 of a whole book / article. */
   async function tagNode(lib, bookId, path, title, nodePath = "") {
+    const seq = ++tagDlgSeq;
     const current = await api.nodeTagsGet(lib, bookId, path);
+    if (seq !== tagDlgSeq) return;
     tagDlg = {
-      heading: `Tags：${title}`,
+      heading: `标签：${title}`,
       nodePath,
-      subtitle: "个人收藏 Tags（用于 Ctrl+B 收藏与标签管理）；如需用于全文搜索筛选，请在「属性…」中设置文档 Tags。",
+      subtitle: "个人收藏标签。",
       tags: current.join(", "),
       onok: async (tags) => {
         await api.nodeTagsSet(lib, bookId, path, title, tags);
-        notice = tags.trim() ? "Tags 已保存。" : "已清除 Tags。";
+        notice = tags.trim() ? "标签已保存。" : "已清除标签。";
         ping();
       },
     };
@@ -464,16 +467,59 @@
     propsDlg = { lib: l.id, libTitle: l.title, bookId, path, title: c.title, nodePath };
   }
   /** The properties dialog of a node: CBETA the whole book; the others the article / file / folder / note. */
-  function propsFromTree(l, node, treeKey = "", nodePath = "") {
-    if (!node) {
-      propsDlg = { lib: l.id, libTitle: l.title, bookId: null, path: "", title: l.title, nodePath: l.title };
-      return;
-    }
+  /** Where a tree node's properties live: CBETA books by book id, everything else by path. */
+  function propsTarget(l, node, treeKey = "", nodePath = "") {
+    if (!node) return { lib: l.id, libTitle: l.title, bookId: null, path: "", title: l.title, nodePath: l.title };
     const bookId = l.kind === "cbeta" ? node.book_id : null;
     const isNavFolder = (l.kind === "cbeta" || l.kind === "html") && !node.book_id && !node.path;
     const path = isNavFolder ? `@nav${treeKey}` : l.kind === "cbeta" ? "" : (node.path ?? node.rel);
-    if (path == null) return;
-    propsDlg = { lib: l.id, libTitle: l.title, bookId, path, title: node.title, nodePath: nodePath || l.title };
+    if (path == null) return null;
+    return { lib: l.id, libTitle: l.title, bookId, path, title: node.title, nodePath: nodePath || l.title };
+  }
+
+  function propsFromTree(l, node, treeKey = "", nodePath = "") {
+    const t = propsTarget(l, node, treeKey, nodePath);
+    if (t) propsDlg = t;
+  }
+
+  /** Quick edit of the document-level search Tags. */
+  function tagPropsFromTree(l, node, treeKey = "", nodePath = "") {
+    const t = propsTarget(l, node, treeKey, nodePath);
+    if (!t) return;
+    const seq = ++tagDlgSeq;
+    // Open at once; the current values come from props_get, which is fast.
+    tagDlg = {
+      heading: `Tags：${t.title}`,
+      nodePath: t.nodePath,
+      subtitle: "文档级 Tags，用于全文搜索筛选（可多个）。",
+      label: "Tags（用逗号分隔）",
+      knownLabel: "已有的 Tags",
+      knownTags: [],
+      tags: "",
+      loading: true,
+      onok: async () => {},
+    };
+    api.propsGet(t.lib, t.bookId, t.path).then((r) => {
+      if (seq !== tagDlgSeq || !tagDlg) return;
+      const current = r.own.tags ?? r.derived.tags ?? [];
+      tagDlg = {
+        ...tagDlg,
+        tags: current.join(", "),
+        loading: false,
+        onok: async (text) => {
+          const tags = text.split(/[,，、;；]/).map((v) => v.trim()).filter(Boolean);
+          // keep every other own dimension (and index_content); aliases stay as they are
+          const dims = { ...r.own, tags };
+          await api.propsSet(t.lib, t.bookId, t.path, dims, null);
+          notice = tags.length ? "Tags 已保存。" : "已清除 Tags。";
+          ping();
+        },
+      };
+    }).catch((e) => {
+      if (seq !== tagDlgSeq) return;
+      tagDlg = null;
+      error = String(e);
+    });
   }
 
   function tagFromTree(l, node, nodePath = "") {
@@ -1348,6 +1394,7 @@
             ongitstatus={(fetch) => checkGitStatus(fetch, false)}
             onsearchfrom={searchFrom}
             ontag={tagFromTree}
+            ontagprops={tagPropsFromTree}
             onprops={propsFromTree}
             oncopy={copyPath}
             onexport={(lib, sel, label, name, nodePath = "") => (exportDlg = { lib, sel, label, name, nodePath })}
