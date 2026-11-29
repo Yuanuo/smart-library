@@ -847,6 +847,36 @@ pub struct PropsSaved {
 }
 
 /// Keep the properties of a node, and bring the index up to date for the
+fn meta_file_stamp(root: &Path, meta_dir: &str) -> Option<(u64, u64)> {
+    let meta_path = if meta_dir.is_empty() {
+        root.join(folder::DIR_META_FILE)
+    } else {
+        root.join(meta_dir).join(folder::DIR_META_FILE)
+    };
+    let m = std::fs::metadata(&meta_path).ok()?;
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((m.len(), mtime))
+}
+
+fn touched_meta_dirs_for_path(f: &FolderLibrary, prop_path: &str) -> Vec<String> {
+    let is_dir = f.abs(prop_path).ok().is_some_and(|p| p.is_dir());
+    let mut dirs = Vec::with_capacity(2);
+    if is_dir {
+        dirs.push(prop_path.to_string());
+        if !prop_path.is_empty() {
+            dirs.push(prop_path.rsplit_once('/').map_or("", |(d, _)| d).to_string());
+        }
+    } else {
+        dirs.push(prop_path.rsplit_once('/').map_or("", |(d, _)| d).to_string());
+    }
+    dirs
+}
+
 /// documents they apply to (in the background; `index-done` tells when).
 #[tauri::command]
 pub async fn props_set(
@@ -859,6 +889,23 @@ pub async fn props_set(
     state: State<'_, AppState>,
 ) -> Result<PropsSaved, String> {
     let l = state.library(&lib)?;
+    // Capture `.meta.json` stamps BEFORE writing so we only advance a directory's
+    // snapshot stamp when no earlier unindexed external edit existed on that file.
+    let pre_meta_stamps: HashMap<String, Option<(u64, u64)>> = if l.kind == "folder" && l.writable {
+        if let Ok(f) = state.folder(&l) {
+            touched_meta_dirs_for_path(&f, &path)
+                .into_iter()
+                .map(|d| {
+                    let st = meta_file_stamp(&f.root, &d);
+                    (d, st)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        }
+    } else {
+        HashMap::new()
+    };
     if l.kind == "folder" {
         let f = state.folder(&l)?;
         if l.writable {
@@ -908,7 +955,7 @@ pub async fn props_set(
     enum Job {
         Cbeta(Arc<Bookcase>, Option<HashSet<String>>),
         Html(Arc<Bookcase>, Arc<HtmlTree>, Option<HashSet<String>>),
-        Folder(Arc<FolderLibrary>, Vec<folder::FolderFile>, String),
+        Folder(Arc<FolderLibrary>, Vec<folder::FolderFile>, String, HashMap<String, Option<(u64, u64)>>),
         Notes(Arc<NotesStore>, Option<HashSet<i64>>),
         Zim(Arc<Mutex<smart_library_core::zim::Zim>>, Vec<usize>),
     }
@@ -940,7 +987,7 @@ pub async fn props_set(
                 .into_iter()
                 .filter(|file| file_at_path(&file.rel, &path))
                 .collect();
-            Job::Folder(f, files, path.clone())
+            Job::Folder(f, files, path.clone(), pre_meta_stamps)
         }
         IndexSource::Notes(store) => {
             let ids = if path.is_empty() {
@@ -978,7 +1025,7 @@ pub async fn props_set(
                 Job::Html(bc, t, paths) => {
                     update_docs(&dir, t.docs(bc, paths.as_ref()).1, &overlay)
                 }
-                Job::Folder(f, files, prop_path) => {
+                Job::Folder(f, files, prop_path, pre_meta_stamps) => {
                     let docs = f.docs_with_properties(files, Some(&overlay), |_| {});
                     let all_files = f.files();
                     let cur_snap = folder_snapshot_map(f, &all_files, &overlay);
@@ -995,21 +1042,17 @@ pub async fn props_set(
                                 props.remove(prop_path);
                             }
                         }
-                        let is_dir = f.abs(prop_path).ok().is_some_and(|p| p.is_dir());
-                        let mut touched_dirs = Vec::with_capacity(2);
-                        if is_dir {
-                            touched_dirs.push(prop_path.as_str());
-                            if !prop_path.is_empty() {
-                                touched_dirs.push(prop_path.rsplit_once('/').map_or("", |(d, _)| d));
-                            }
-                        } else {
-                            touched_dirs.push(prop_path.rsplit_once('/').map_or("", |(d, _)| d));
-                        }
-                        for meta_dir in touched_dirs {
-                            if let Some(&stamp) = cur_snap.metas.get(meta_dir) {
-                                snap.metas.insert(meta_dir.to_string(), stamp);
-                            } else {
-                                snap.metas.remove(meta_dir);
+                        for meta_dir in touched_meta_dirs_for_path(f, prop_path) {
+                            let prev_disk = pre_meta_stamps.get(&meta_dir).copied().flatten();
+                            let prev_snap = snap.metas.get(&meta_dir).copied();
+                            // Only advance this directory's `.meta.json` stamp when it matched
+                            // the snapshot before our write (i.e. no prior unindexed external edit).
+                            if prev_disk == prev_snap {
+                                if let Some(&stamp) = cur_snap.metas.get(&meta_dir) {
+                                    snap.metas.insert(meta_dir, stamp);
+                                } else {
+                                    snap.metas.remove(&meta_dir);
+                                }
                             }
                         }
                         if FolderDelta::between(&snap, &cur_snap).is_empty()

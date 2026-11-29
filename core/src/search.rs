@@ -33,7 +33,7 @@ use tantivy::{DocAddress, Index, IndexReader, ReloadPolicy, Searcher, TantivyDoc
 
 /// Bumped whenever the schema or the analyzer changes: an index with another
 /// version must be rebuilt.
-pub const INDEX_VERSION: u32 = 5;
+pub const INDEX_VERSION: u32 = 6;
 const META_FILE: &str = "smart-library-index.json";
 
 // ------------------------------------------------------------ tokenizers
