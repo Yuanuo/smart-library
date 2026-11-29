@@ -32,6 +32,7 @@
     ["/person", "人物"],
     ["/canon", "文集"],
     ["/kind", "典类"],
+    ["/tags", "Tags"],
   ];
 
   let result = $state(null);

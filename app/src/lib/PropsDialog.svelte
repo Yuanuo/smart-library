@@ -17,6 +17,7 @@
     ["person", "人物", "作者、译者，可多个"],
     ["canon", "文集", "如 丛书或文集名称"],
     ["kind", "典类", "用 / 分层，如 论文/综述"],
+    ["tags", "Tags", "主题或分类，可多个"],
   ];
 
   // common values to pick with a click (names only: what is chosen is what the index gets)
@@ -28,8 +29,6 @@
   let rows = $state(Object.fromEntries(DIMS.map(([d]) => [d, { values: [], own: false }])));
   let derived = $state({});
   let suggestions = $state({});
-  let tags = $state([]);
-  let tags0 = "";
   let aliases = $state([]);
   let aliases0 = "";
   let indexContent = $state("inherit");
@@ -49,8 +48,6 @@
         const own = r.own[d];
         rows[d] = own ? { values: [...own], own: true } : { values: [...(r.derived[d] ?? [])], own: false };
       }
-      tags = r.tags;
-      tags0 = norm(r.tags);
       aliases = [...(r.aliases ?? [])];
       aliases0 = (r.aliases ?? []).join("\u0001"); // the order is kept
     } catch (e) {
@@ -85,7 +82,6 @@
         if (r.own && norm(r.values) !== norm(derived[d] ?? [])) dims[d] = r.values;
       }
       if (indexContent !== "inherit") dims.index_content = [indexContent];
-      if (norm(tags) !== tags0) await api.nodeTagsSet(lib, bookId, path, title, tags.join(","));
       const res = await api.propsSet(lib, bookId, path, dims, aliases.join("\u0001") !== aliases0 ? aliases : null);
       onsaved?.(res);
       onclose();
@@ -146,14 +142,7 @@
         <div class="row">
           <div class="field"><ChipInput bind:values={aliases} placeholder="这个节点的其他名字，可多个，如 简称、旧称" /></div>
         </div>
-        <p class="muted hint">标题快搜里输入别名也能找到这个节点（不会继承给下面的内容，也不是搜索过滤）。</p>
-      </fieldset>
-
-      <fieldset>
-        <legend>标签</legend>
-        <div class="row">
-          <div class="field"><ChipInput bind:values={tags} placeholder="如 待读、精读" /></div>
-        </div>
+        <p class="muted hint">标题快搜和全文搜索里输入别名都能找到这个节点（在全文搜索中也会作用于子节点）。</p>
       </fieldset>
     {/if}
 
