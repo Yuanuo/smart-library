@@ -429,7 +429,7 @@
         const l = libraries.find((x) => x.id === v.lib);
         const bookId = v.book_id ?? null;
         const nodePath = libPanel?.nodePath(v.lib, { bookId, path: v.path }) || [l?.title, docTitle(v)].filter(Boolean).join("/");
-        tagNode(v.lib, bookId, v.path, docTitle(v), nodePath);
+        await tagNode(v.lib, bookId, v.path, docTitle(v), nodePath);
       } else if (a.type === "props") {
         openPropsOf({ lib: v.lib, bookId: v.book_id ?? null, path: v.path, title: docTitle(v) });
       }
@@ -1378,6 +1378,7 @@
           doc={workspace.ws.activeDoc}
           searchContext={workspace.ws.activeSearch}
           incoming={aiIncoming}
+          onIncomingConsumed={() => (aiIncoming = null)}
           onEditDoc={workspace.ws.activeDoc?.writable ? workspace.ws.activeDoc.editDoc : null}
           onOpenDoc={(req) => workspace.openVolume(req).catch((e) => (error = String(e)))}
           onLibraryChanged={(lib, path) => {

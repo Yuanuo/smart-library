@@ -1336,6 +1336,11 @@ export function appendIfEditing(lib, id, text) {
 export function refreshDocument(lib, id) {
   const st = states[`${lib}|${id}`];
   if (st) st.reload += 1;
+  for (const info of Object.values(popouts)) {
+    if (info?.lib === lib && String(info.path) === String(id)) {
+      emitTo(info.label, "popout-reload", null).catch(() => {});
+    }
+  }
 }
 
 export function refreshLibraryReaders(lib) {
@@ -1412,9 +1417,9 @@ export async function closeDocuments(lib, paths) {
     ([, info]) => info?.lib === lib && pathSet.has(info.path),
   );
   for (const [tab, info] of matchedPopouts) {
-    await preparePopout(tab, info);
+    const win = await preparePopout(tab, info);
     try {
-      await info.win?.close?.();
+      await win?.close?.();
     } catch {}
   }
   if (open.length || matchedPopouts.length) scheduleSave();
@@ -1441,9 +1446,9 @@ export async function closeUnder(lib, path) {
   open.forEach(closePrepared);
   openFolders.forEach((p) => p.api.close());
   for (const [tab, info] of matchedPopouts) {
-    await preparePopout(tab, info);
+    const win = await preparePopout(tab, info);
     try {
-      await info.win?.close?.();
+      await win?.close?.();
     } catch {}
   }
   if (open.length || openFolders.length || matchedPopouts.length) scheduleSave();

@@ -34,6 +34,8 @@
     searchContext = null,
     // Selected text sent from reader/editor: { text, action, nonce }
     incoming = null,
+    // Called once an `incoming` command has been applied, so the host can clear it
+    onIncomingConsumed = null,
     // Callback to edit the current writable document: ({ mode: "replace"|"append", text }) => Promise<void>|void
     onEditDoc = null,
     // Callback to open a document in workspace
@@ -330,6 +332,7 @@
   }
 
   async function selectSession(id) {
+    if (busy) stopStream();
     try {
       const s = await api.aiSessionGet(id);
       if (s) applyLoadedSession(s);
@@ -354,6 +357,7 @@
   // ---- Incoming selection / quick command from Reader or Editor
   // Write-tool names never change during a run; one IPC per name is enough.
   const writeToolCache = new Map();
+  let sending = false; // a send is gathering context, before `busy` takes over
   async function isWriteTool(name) {
     if (!writeToolCache.has(name)) {
       try {
@@ -392,6 +396,7 @@
         inputEl?.focus();
       }
     });
+    onIncomingConsumed?.();
   });
 
   // ---- Reference Picker (`+ 引用文档` or `@` trigger, plus tree drag-drop)
@@ -688,7 +693,7 @@
 
   async function sendPrompt(customText = null) {
     const text = (customText ?? input).trim();
-    if (!text || busy) return;
+    if (!text || busy || sending) return;
     if (!curPreset?.baseUrl?.trim() || !curPreset?.model?.trim()) {
       errorMsg = `请先在「设置（${formatShortcut("settings", settings.shortcuts) || formatCombo("Ctrl+,")}）› AI 助手」中配置模型接口地址与模型名称。`;
       return;
@@ -698,7 +703,15 @@
     abortedRun = false;
     if (customText == null) input = "";
 
-    const contextBlock = await gatherContextBlocks();
+    sending = true;
+    let contextBlock;
+    try {
+      contextBlock = await gatherContextBlocks();
+    } catch (e) {
+      sending = false;
+      errorMsg = String(e);
+      return;
+    }
     const displayContent = quotes.length
       ? `${quotes
           .map((q) => {
@@ -724,10 +737,11 @@
     scrollBottom();
 
     busy = true;
-    const tools = await ensureTools();
+    sending = false;
     const MAX_ROUNDS = 10;
 
     try {
+      const tools = await ensureTools();
       for (let round = 0; round < MAX_ROUNDS; round++) {
         if (abortedRun) break;
         const toolCalls = await streamOnce(apiMessages, tools);

@@ -145,6 +145,14 @@ export function matchesShortcut(e, id) {
   return matchesCombo(e, getShortcut(id));
 }
 
+/** The global shortcuts are for reading/navigating, not for text fields. */
+function isTypingTarget(e) {
+  const t = e.target;
+  if (!t || t.nodeType !== 1) return false;
+  if (t.isContentEditable) return true;
+  return t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT";
+}
+
 /** The text selected in a reader (not in an input), else "". */
 export function readerSelection() {
   const s = window.getSelection();
@@ -163,7 +171,7 @@ export function installShortcuts(fire) {
   const globalDefs = SHORTCUT_DEFS.filter((d) => !d.local);
 
   function down(e) {
-    if (recording) return;
+    if (recording || isTypingTarget(e)) return;
 
     for (const def of globalDefs) {
       const combo = getShortcut(def.id);
@@ -194,7 +202,7 @@ export function installShortcuts(fire) {
 
   // Shift pressed twice (no other key in between, within 400 ms)
   function up(e) {
-    if (recording) return;
+    if (recording || isTypingTarget(e)) return;
     if (e.key !== "Shift" || !shiftAlone) return;
     const now = performance.now();
     if (now - lastShift < 400) {
