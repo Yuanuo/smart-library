@@ -1434,7 +1434,7 @@
     // quick search waits for it, so say so instead of looking stuck
     const t = titles[l.id];
     if (t) return { text: t.total ? `加载标题 ${Math.floor((100 * t.done) / t.total)}%` : "加载标题…" };
-    if (!l.index_ready) return { text: "未建索引", warn: true, index: true };
+    if (!l.index_ready) return { text: l.index_outdated ? "索引需重建" : "未建索引", warn: true, index: true };
     if (l.index_data_version && l.data_version && l.index_data_version !== l.data_version)
       return { text: "索引过期", warn: true, index: true };
     if (l.remote) {

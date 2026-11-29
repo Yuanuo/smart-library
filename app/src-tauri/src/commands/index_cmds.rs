@@ -246,11 +246,30 @@ fn sync_folder_documents(
 
 pub(super) fn index_overlay(state: &AppState, l: &Library) -> Result<props::Overlay, String> {
     let mut overlay = state.props.overlay(&l.id)?;
-    if overlay.is_empty() || !matches!(l.kind.as_str(), "cbeta" | "html") {
+    // Only a property set on a navigation folder (`@nav…`) needs the ancestors;
+    // without one, walking the whole tree would be pure waste.
+    if overlay.is_empty() || !matches!(l.kind.as_str(), "cbeta" | "html") || !overlay.has_nav_properties() {
         return Ok(overlay);
     }
+    // The ancestors of every document in a navigation tree. Walking the tree
+    // (and resolving every leaf) is expensive; do it once per library and
+    // source version, not on every property lookup.
+    let bc = state.bookcase_of(l)?;
+    let stamp = format!("{}:{}:{}", l.kind, l.tree, bc.data_version());
+    if let Some((cached_stamp, map)) = state.nav_ancestors.lock().unwrap().get(&l.id).cloned() {
+        if cached_stamp == stamp {
+            overlay.set_nav_ancestors((*map).clone());
+            return Ok(overlay);
+        }
+    }
     let nodes = navigation_nodes(state, l)?;
-    overlay.set_nav_ancestors(navigation_ancestors(&nodes));
+    let map = Arc::new(navigation_ancestors(&nodes));
+    state
+        .nav_ancestors
+        .lock()
+        .unwrap()
+        .insert(l.id.clone(), (stamp, map.clone()));
+    overlay.set_nav_ancestors((*map).clone());
     Ok(overlay)
 }
 

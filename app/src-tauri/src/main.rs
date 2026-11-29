@@ -192,6 +192,7 @@ fn main() {
             commands::mark_list,
             commands::mark_tags,
             commands::props_get,
+            commands::props_values,
             commands::props_set,
             commands::node_tags_get,
             commands::node_tags_set,

@@ -1880,6 +1880,27 @@ impl FolderLibrary {
         self.all_dir_meta_list_field("aliases")
     }
 
+    /// Every non-empty dimension set defined in any `.meta.json` of the library
+    /// (for the property dialog's suggestions).
+    pub fn all_dir_meta_dims(&self) -> Vec<crate::props::Dims> {
+        let mut out = Vec::new();
+        for rel_dir in std::iter::once(String::new()).chain(self.dirs()) {
+            let meta_path = if rel_dir.is_empty() {
+                self.root.join(DIR_META_FILE)
+            } else {
+                self.root.join(&rel_dir).join(DIR_META_FILE)
+            };
+            if let Some(meta) = read_dir_meta(&meta_path) {
+                for (_, dims) in meta {
+                    if !dims.is_empty() {
+                        out.push(dims);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Display title of a file or folder (prefers `.meta.json` `title` over disk name).
     pub fn display_title(&self, rel: &str) -> String {
         if rel.is_empty() {

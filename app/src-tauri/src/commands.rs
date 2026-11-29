@@ -29,7 +29,7 @@ use smart_library_core::dict::{DictConfig, DictEntryDetail, DictInfo, DictManage
 use smart_library_core::titles::{query_words, TitleIndex};
 use smart_library_core::toc::TocItem;
 use smart_library_core::volume::VolumeText;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -119,6 +119,10 @@ pub struct AppState {
     indexes: RwLock<HashMap<String, Arc<SearchIndex>>>,
     /// title quick search, per library (built on first use)
     titles: RwLock<HashMap<String, Arc<TitleIndex>>>,
+    /// nav folder -> ancestors, per library, with the stamp it was built for.
+    /// Building it walks the whole navigation tree, so it is kept between
+    /// property dialogs.
+    nav_ancestors: Mutex<HashMap<String, (String, Arc<HashMap<String, Vec<(String, String)>>>)>>,
     /// monotonically increases whenever `titles` changes (used to invalidate book-ref caches)
     titles_version: AtomicU64,
     /// libraries whose title list is being built right now (the window shows
@@ -197,6 +201,7 @@ impl AppState {
             sidecar_seen: Mutex::new(HashMap::new()),
             indexes: RwLock::new(HashMap::new()),
             titles: RwLock::new(HashMap::new()),
+            nav_ancestors: Mutex::new(HashMap::new()),
             titles_version: AtomicU64::new(1),
             titles_building: Mutex::new(HashSet::new()),
             building: Mutex::new(HashSet::new()),
@@ -1248,6 +1253,8 @@ pub struct LibraryDto {
     error: Option<String>,
     data_version: Option<String>,
     index_ready: bool,
+    /// index files exist but cannot be opened (usually a new INDEX_VERSION)
+    index_outdated: bool,
     /// data version the index was built for (may differ from the source)
     index_data_version: Option<String>,
     /// number of skipped/metadata-only issues recorded in the latest index report
@@ -1287,6 +1294,7 @@ fn status_of(state: &AppState) -> StatusDto {
             let writable = l.writable || l.kind == "notes";
             let index_data_version = SearchIndex::data_version(&dir);
             let index_ready = state.index(&l.id).is_some() && (l.kind != "zim" || data_version.is_some() && data_version == index_data_version);
+            let index_outdated = !index_ready && error.is_none() && dir.join("smart-library-index.json").exists();
             let index_issues = index_cmds::index_issue_count(&dir);
             let is_git_repo = l.kind == "folder" && l.remote.is_empty() && Path::new(&l.source).join(".git").exists();
             LibraryDto {
@@ -1298,6 +1306,7 @@ fn status_of(state: &AppState) -> StatusDto {
                 error,
                 data_version,
                 index_ready,
+                index_outdated,
                 index_data_version,
                 index_issues,
                 building: building.contains(&l.id),
@@ -5652,6 +5661,34 @@ pub async fn props_get(lib: String, book_id: Option<String>, path: String, state
         tags: state.marks.node_tags(&lib, book_id.as_deref(), &path).unwrap_or_default(),
         aliases: state.folder_node_aliases(&l, book_id.as_deref(), &path),
     })
+}
+
+/// Values a library already uses, per dimension, for the property dialog's
+/// suggestions. Read from `props.db` and folder `.meta.json` only — the old
+/// implementation searched the whole index for facets, which spun the CPU for
+/// seconds on every dialog.
+#[tauri::command]
+pub async fn props_values(lib: String, state: State<'_, AppState>) -> Result<HashMap<String, Vec<String>>, String> {
+    let l = state.library(&lib)?;
+    let mut sets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut add = |dims: Dims| {
+        for (dim, values) in dims {
+            if props::is_dim(&dim) {
+                sets.entry(dim).or_default().extend(values);
+            }
+        }
+    };
+    for (_, _, dims) in state.props.all(&lib)? {
+        add(dims);
+    }
+    if l.kind == "folder" {
+        if let Ok(f) = state.folder(&l) {
+            for dims in f.all_dir_meta_dims() {
+                add(dims);
+            }
+        }
+    }
+    Ok(sets.into_iter().map(|(dim, values)| (dim, values.into_iter().collect())).collect())
 }
 
 // ------------------------------------------------------------ history

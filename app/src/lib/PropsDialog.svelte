@@ -61,7 +61,7 @@
     if (!library) return "";
     if (building) return "正在建立全文索引…";
     if (library.error) return "资料源不可用";
-    if (!library.index_ready) return "未建立全文索引";
+    if (!library.index_ready) return library.index_outdated ? "索引需重建" : "未建立全文索引";
     if (library.index_data_version && library.data_version && library.index_data_version !== library.data_version) return "索引已过期";
     return "索引已就绪";
   });
@@ -96,10 +96,9 @@
       loading = false;
       tick().then(() => contentEl?.querySelector('input:not([type="hidden"]):not([disabled]):not([readonly])')?.focus());
     }
-    // values already in use in this library (when it has an index)
+    // values already set in this library; reading them must not scan the index
     try {
-      const s = await api.search({ query: "", phrase: false, lib, limit: 1 });
-      suggestions = Object.fromEntries(s.facets.map((f) => [f.root.slice(1), f.values.map((v) => v.name)]));
+      suggestions = await api.propsValues(lib);
     } catch {}
   });
 
