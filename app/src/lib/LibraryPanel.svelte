@@ -218,14 +218,7 @@
       return String(e);
     }
   };
-  const checkName = async (t) => {
-    try {
-      await api.checkFileName(t);
-      return "";
-    } catch (e) {
-      return String(e);
-    }
-  };
+  const checkNoSlash = (t) => (t.includes("/") ? "名称不能包含「/」" : "");
 
   /** Switch an external folder between read-only and read-write mode. Going to
    * read-write needs the user to accept the rules first. */
@@ -393,18 +386,18 @@
     nameDlg = {
       title: dir ? `重命名文件夹：${node.title}` : `重命名：${node.title}`,
       nodePath: pathOf(lib, key),
-      label: dir ? "文件夹名称" : file ? "文件名（不含后缀）" : "标题",
+      label: dir ? "文件夹名称" : file ? "名称" : "标题",
       value: node.title,
       okLabel: "确定",
-      hint: file ? nameRules : "",
-      validate: file ? checkName : null,
+      hint: "",
+      validate: checkNoSlash,
       aiSuggest: !dir && isAiReady()
         ? async () => {
             const doc = await api.aiDocText(lib, null, node.path ?? node.rel);
             const body = (doc?.text || "").trim();
             if (!body) throw new Error("笔记内容为空，请先输入内容后再使用 AI 自动命名");
             let suggested = await api.aiSummarizeNoteTitle(toBackendAiConfig(), body);
-            if (file) suggested = suggested.replace(/[\\/:*?"<>|]/g, "").trim();
+            suggested = suggested.replace(/\//g, "").trim();
             return suggested;
           }
         : null,
@@ -416,6 +409,7 @@
           await relocate(lib, node, () => api.renameNote(lib, node.rel, title));
         }
         await refresh(lib, parentKey(key) || null);
+        workspace.refreshLibraryTooltips(lib);
       }),
     };
   }
@@ -448,6 +442,7 @@
         onok: guard(lib, async (parent) => {
           const rel = await relocate(lib, node, () => api.moveFolderNode(lib, node.rel, parent));
           await refresh(lib, parentKey(key) || null);
+        workspace.refreshLibraryTooltips(lib);
           await showNew({ lib, id: rel, chain: chainOf(rel) });
         }),
       };
@@ -774,8 +769,8 @@
       label: folderLib ? "文件名（不含后缀）" : "笔记标题",
       value: nameFrom(text),
       okLabel: "新建",
-      hint: folderLib ? nameRules : "",
-      validate: folderLib ? checkName : null,
+      hint: "",
+      validate: checkNoSlash,
       onok: guard(lib, async (title) => {
         let r;
         if (folderLib) {
@@ -890,10 +885,13 @@
     try {
       const changed = await api.checkFolderChanges();
       for (const c of changed || []) {
-        const detail =
-          c.has_snapshot && (c.added > 0 || c.modified > 0 || c.removed > 0)
-            ? `（新增 ${c.added} 篇、修改 ${c.modified} 篇、删除 ${c.removed} 篇）`
-            : "";
+        const parts = [];
+        if (c.has_snapshot) {
+          if (c.added > 0) parts.push(`新增 ${c.added} 篇`);
+          if (c.modified > 0) parts.push(`修改 ${c.modified} 篇`);
+          if (c.removed > 0) parts.push(`删除 ${c.removed} 篇`);
+        }
+        const detail = parts.length ? `（${parts.join("、")}）` : "";
         onnotice?.(`检测到「${c.title}」外部更新${detail}，正在更新索引…`);
         onindex?.(c.lib, true);
       }
@@ -973,13 +971,44 @@
   /** Menu sections (lists of items) joined by separators; empty ones are left out. */
   const sections = (...groups) => groups.filter((g) => g.length).flatMap((g, i) => (i ? ["separator", ...g] : g));
 
-  /** Items of a node's menu, grouped: new, edit, copy, search, tags, import / export. */
+  /** Items of a node's menu, grouped: new, edit (incl. props & tags), copy, search, import / export. */
   function nodeItems(l, node, key) {
     const notes = l.kind === "notes";
     // read-write folders: new files go into a folder (or next to a file); only the files the program edits can be renamed or deleted
     const rw = l.kind === "folder" && l.writable;
     const rwFile = rw && node.path != null && isEditableName(node.rel);
     const label = `${l.title} › ${node.title}`;
+    const editItems = notes
+      ? [
+          { label: "重命名…（F2）", action: () => renameNote(l.id, node, key) },
+          { label: "移动到…", action: () => moveNoteNode(l.id, node, key) },
+          { label: "上移", action: () => shiftNote(l.id, node, key, -1), disabled: !canShift(l.id, node, key, -1) },
+          { label: "下移", action: () => shiftNote(l.id, node, key, 1), disabled: !canShift(l.id, node, key, 1) },
+          { label: "删除…", action: () => deleteNote(l.id, node, key) },
+        ]
+      : rwFile
+        ? [
+            { label: "重命名…（F2）", action: () => renameNote(l.id, node, key) },
+            { label: "移动到…", action: () => moveNode(l.id, node, key) },
+            // files are ordered by name, there is no moving up or down
+            { label: "上移", action: () => {}, disabled: true },
+            { label: "下移", action: () => {}, disabled: true },
+            { label: "删除…", action: () => deleteNote(l.id, node, key) },
+          ]
+        : rw && node.path == null
+          ? [
+              { label: "重命名…（F2）", action: () => renameNote(l.id, node, key) },
+              { label: "移动到…", action: () => moveNode(l.id, node, key) },
+              { label: "删除文件夹…", action: () => deleteNote(l.id, node, key) },
+            ]
+          : [];
+    const metaItems =
+      node.book_id || node.path || node.rel || l.kind === "cbeta" || l.kind === "html"
+        ? [
+            { label: "属性…", action: () => onprops(l, node, key, pathOf(l.id, key)) },
+            ...(node.book_id || node.path || node.rel ? [{ label: "Tags…", action: () => ontag(l, node, pathOf(l.id, key)) }] : []),
+          ]
+        : [];
     return sections(
       notes || rw
         ? [
@@ -989,30 +1018,7 @@
             ...(rw ? [{ label: "新建文件夹…", action: () => newFolder(l.id, key) }] : []),
           ]
         : [],
-      notes
-        ? [
-            { label: "重命名…（F2）", action: () => renameNote(l.id, node, key) },
-            { label: "移动到…", action: () => moveNoteNode(l.id, node, key) },
-            { label: "上移", action: () => shiftNote(l.id, node, key, -1), disabled: !canShift(l.id, node, key, -1) },
-            { label: "下移", action: () => shiftNote(l.id, node, key, 1), disabled: !canShift(l.id, node, key, 1) },
-            { label: "删除…", action: () => deleteNote(l.id, node, key) },
-          ]
-        : rwFile
-          ? [
-              { label: "重命名…（F2）", action: () => renameNote(l.id, node, key) },
-              { label: "移动到…", action: () => moveNode(l.id, node, key) },
-              // files are ordered by name, there is no moving up or down
-              { label: "上移", action: () => {}, disabled: true },
-              { label: "下移", action: () => {}, disabled: true },
-              { label: "删除…", action: () => deleteNote(l.id, node, key) },
-            ]
-          : rw && node.path == null
-            ? [
-                { label: "重命名…（F2）", action: () => renameNote(l.id, node, key) },
-                { label: "移动到…", action: () => moveNode(l.id, node, key) },
-                { label: "删除文件夹…", action: () => deleteNote(l.id, node, key) },
-              ]
-            : [],
+      [...editItems, ...metaItems],
       [
         ...(l.kind === "folder" && node.rel ? [{ label: openFolderLabel, action: () => openInFileManager(l.id, node.rel) }] : []),
         ...(notes ? [] : [{ label: "复制原文件路径", action: () => oncopy(filePath(l, node)) }]),
@@ -1024,12 +1030,6 @@
         { label: "加入搜索范围", action: () => onsearchfrom("scope-add", { scopes: [scopeOf(l, node, key)] }) },
         { label: "加入每日一句来源", action: () => onsearchfrom("daily-add", { lib: l.id, label: titleChain(l, key).join(" › "), within: withinOf(l, node) }) },
       ],
-      node.book_id || node.path || node.rel || l.kind === "cbeta" || l.kind === "html"
-        ? [
-            { label: "属性…", action: () => onprops(l, node, key, pathOf(l.id, key)) },
-            ...(node.book_id || node.path || node.rel ? [{ label: "标签…", action: () => ontag(l, node, pathOf(l.id, key)) }] : []),
-          ]
-        : [],
       [
         ...(notes ? [{ label: "导入到这里（作为子节点）…", action: () => onimport({ lib: l.id, parent: node.rel, key }) }] : []),
         { label: "导出此节点…", action: () => onexport(l, { whole: false, keys: [key], rels: node.rel ? [node.rel] : [] }, node.title, node.title, pathOf(l.id, key)) },
@@ -1424,7 +1424,7 @@
     if (l.error) return { text: "数据不可用", warn: true, relink: l.kind !== "notes" && !gitUpdating[l.id] && !l.building };
     if (gitUpdating[l.id]) return { text: "更新中…" };
     const p = progress[l.id];
-    if (l.building || p) return { text: p ? `建索引 ${Math.floor((100 * p.done) / Math.max(1, p.total))}%` : "建索引…" };
+    if (l.building || p) return { text: p?.stage || (p ? `建索引 ${Math.floor((100 * p.done) / Math.max(1, p.total))}%` : "建索引…") };
     // the title list is being built (a big ZIM is read entry by entry);
     // quick search waits for it, so say so instead of looking stuck
     const t = titles[l.id];
@@ -1506,6 +1506,7 @@
       label: "名称",
       value: l.title,
       okLabel: "确定",
+      validate: checkNoSlash,
       onok: guard(l.id, async (title) => {
         await api.renameLibrary(l.id, title);
         await onlibs?.();

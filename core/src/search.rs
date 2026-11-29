@@ -211,6 +211,17 @@ impl SearchIndex {
         overlay: &Overlay,
         progress: impl FnMut(usize, usize),
     ) -> Result<BuildStats, String> {
+        Self::build_with_stage(bc, dir, overlay, progress, |_| {})
+    }
+
+    /// Like [`Self::build`], also reporting post-read indexing stages (commit, segment merge).
+    pub fn build_with_stage(
+        bc: &Bookcase,
+        dir: &Path,
+        overlay: &Overlay,
+        progress: impl FnMut(usize, usize),
+        on_stage: impl FnMut(&str),
+    ) -> Result<BuildStats, String> {
         let (total, docs) = cbeta_docs(bc, None);
         let meta = serde_json::json!({
             "kind": "cbeta",
@@ -218,7 +229,7 @@ impl SearchIndex {
             "bookcase_version": bc.version,
             "bookcase_date": bc.date,
         });
-        build_index(dir, meta, total, docs, overlay, progress)
+        build_index_with_stage(dir, meta, total, docs, overlay, progress, on_stage)
     }
 
     /// Build the index of an HTML library (a user-made tree of a bookcase).
@@ -229,6 +240,18 @@ impl SearchIndex {
         overlay: &Overlay,
         progress: impl FnMut(usize, usize),
     ) -> Result<BuildStats, String> {
+        Self::build_html_with_stage(bc, lib, dir, overlay, progress, |_| {})
+    }
+
+    /// Like [`Self::build_html`], also reporting post-read indexing stages (commit, segment merge).
+    pub fn build_html_with_stage(
+        bc: &Bookcase,
+        lib: &HtmlTree,
+        dir: &Path,
+        overlay: &Overlay,
+        progress: impl FnMut(usize, usize),
+        on_stage: impl FnMut(&str),
+    ) -> Result<BuildStats, String> {
         let (total, docs) = lib.docs(bc, None);
         let meta = serde_json::json!({
             "kind": "html",
@@ -237,7 +260,7 @@ impl SearchIndex {
             "bookcase_version": bc.version,
             "bookcase_date": bc.date,
         });
-        build_index(dir, meta, total, docs, overlay, progress)
+        build_index_with_stage(dir, meta, total, docs, overlay, progress, on_stage)
     }
 
     pub fn open(dir: &Path) -> Result<SearchIndex, String> {
@@ -473,11 +496,25 @@ fn make_doc(f: &Fields, d: &IndexDoc, tops: &mut BTreeMap<String, BTreeSet<Strin
 /// properties (`overlay`) are put into the facets of each document.
 pub fn build_index(
     dir: &Path,
+    meta: serde_json::Value,
+    total: usize,
+    docs: impl Iterator<Item = Result<IndexDoc, String>>,
+    overlay: &Overlay,
+    progress: impl FnMut(usize, usize),
+) -> Result<BuildStats, String> {
+    build_index_with_stage(dir, meta, total, docs, overlay, progress, |_| {})
+}
+
+/// Like [`build_index`], also invoking `on_stage` before `commit` and segment merging
+/// so callers can show what the final step is doing instead of appearing stuck at 100%.
+pub fn build_index_with_stage(
+    dir: &Path,
     mut meta: serde_json::Value,
     total: usize,
     docs: impl Iterator<Item = Result<IndexDoc, String>>,
     overlay: &Overlay,
     mut progress: impl FnMut(usize, usize),
+    mut on_stage: impl FnMut(&str),
 ) -> Result<BuildStats, String> {
     let start = std::time::Instant::now();
     if dir.exists() && std::fs::read_dir(dir).map(|mut d| d.next().is_some()).unwrap_or(false) {
@@ -506,7 +543,9 @@ pub fn build_index(
         stats.volumes += 1;
     }
     progress(total, total);
+    on_stage("写入索引…");
     writer.commit().map_err(|e| e.to_string())?;
+    on_stage("合并索引…");
     writer.wait_merging_threads().map_err(|e| e.to_string())?;
     meta["index_version"] = serde_json::json!(INDEX_VERSION);
     meta["documents"] = serde_json::json!(stats.volumes);

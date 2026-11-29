@@ -464,13 +464,13 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
             .collect();
         let mut changed = Vec::new();
         for l in libs {
-            let dir = state.index_dir(&l.id);
-            if !dir.join("smart-library-index.json").exists() {
-                continue;
-            }
             if state.building.lock().unwrap().contains(&l.id) {
                 continue;
             }
+            if state.index(&l.id).is_none() {
+                continue;
+            }
+            let dir = state.index_dir(&l.id);
             // Flush any pending in-app edits first so their fingerprint matches the index
             state.flush_dirty(std::slice::from_ref(&l));
             let indexed_ver = SearchIndex::data_version(&dir);
@@ -593,6 +593,19 @@ pub async fn build_index(
                     },
                 );
             };
+            let app_stage = app.clone();
+            let lib_stage = lib.clone();
+            let mut emit_stage = move |name: &str| {
+                let _ = app_stage.emit(
+                    "index-progress",
+                    ProgressDto {
+                        lib: lib_stage.clone(),
+                        done: 0,
+                        total: 0,
+                        stage: Some(name.to_string()),
+                    },
+                );
+            };
             if try_incremental {
                 if let IndexSource::Folder(f) = &source {
                     if dir.join("smart-library-index.json").exists() {
@@ -634,7 +647,7 @@ pub async fn build_index(
                                 }
                                 // Fingerprint changed with no affected files; fall through to full rebuild.
                             } else if total_changes <= INCREMENTAL_INDEX_MAX_CHANGES {
-                                progress(0, total_changes);
+                                emit_stage("增量更新…");
                                 let start = std::time::Instant::now();
                                 let removed_count = removed.len();
                                 if sync_folder_documents(
@@ -647,6 +660,7 @@ pub async fn build_index(
                                 )
                                 .is_ok()
                                 {
+                                    emit_stage("保存快照…");
                                     save_folder_snapshot(&dir, &cur_snap);
                                     progress(total_changes, total_changes);
                                     let mut parts = Vec::new();
@@ -685,13 +699,14 @@ pub async fn build_index(
                     let jobs = z.article_jobs();
                     let total = jobs.len();
                     let docs = jobs.into_iter().map(|i| z.index_doc(i));
-                    smart_library_core::search::build_index(
+                    smart_library_core::search::build_index_with_stage(
                         &dir,
                         serde_json::json!({"kind": "zim", "data_version": zim_stamp}),
                         total,
                         docs,
                         &overlay,
                         progress,
+                        &mut emit_stage,
                     )?
                 }
                 IndexSource::Notes(n) => {
@@ -700,13 +715,14 @@ pub async fn build_index(
                         .expect("an index build reads every note");
                     let docs = notes::docs(&batch.rows, &lib_title);
                     let meta = serde_json::json!({ "kind": "notes", "data_version": notes::index_version(batch.revision) });
-                    let stats = smart_library_core::search::build_index(
+                    let stats = smart_library_core::search::build_index_with_stage(
                         &dir,
                         meta,
                         docs.len(),
                         docs.into_iter().map(Ok),
                         &overlay,
                         progress,
+                        &mut emit_stage,
                     )?;
                     let _ = n.prune_index_changes(batch.revision);
                     stats
@@ -717,21 +733,25 @@ pub async fn build_index(
                         "kind": "folder",
                         "data_version": f.fingerprint(&files),
                     });
-                    let stats = smart_library_core::search::build_index(
+                    let stats = smart_library_core::search::build_index_with_stage(
                         &dir,
                         meta,
                         files.len(),
                         f.docs_with_properties(&files, Some(&overlay), |issue| issues.push(issue)),
                         &props::Overlay::default(),
                         progress,
+                        &mut emit_stage,
                     )?;
+                    emit_stage("保存快照…");
                     save_folder_snapshot(&dir, &folder_snapshot_map(f, &files, &overlay));
                     stats
                 }
                 IndexSource::Html(bc, t) => {
-                    SearchIndex::build_html(bc, t, &dir, &overlay, progress)?
+                    SearchIndex::build_html_with_stage(bc, t, &dir, &overlay, progress, &mut emit_stage)?
                 }
-                IndexSource::Cbeta(bc) => SearchIndex::build(bc, &dir, &overlay, progress)?,
+                IndexSource::Cbeta(bc) => {
+                    SearchIndex::build_with_stage(bc, &dir, &overlay, progress, &mut emit_stage)?
+                }
             };
             if !matches!(source, IndexSource::Folder(_)) {
                 issues.extend(stats.skipped.iter().map(|reason| folder::FolderIndexIssue {

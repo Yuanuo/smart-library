@@ -724,6 +724,9 @@ impl FolderLibrary {
         if name.is_empty() {
             return Err("名称不能为空".into());
         }
+        if name.contains('/') {
+            return Err("名称不能包含「/」".into());
+        }
         let path = self.abs(rel)?;
         let parent = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let old_name = rel.rsplit('/').next().unwrap_or(rel);
@@ -831,6 +834,9 @@ impl FolderLibrary {
         let main = main.trim();
         if main.is_empty() {
             return Err("名称不能为空".into());
+        }
+        if main.contains('/') {
+            return Err("名称不能包含「/」".into());
         }
         if check_name(main).is_err() {
             self.set_dir_meta_title(rel, Some(main))?;
@@ -3294,10 +3300,11 @@ mod tests {
         assert_eq!(lib.dir_meta_own_dims(&moved_rel).get("tags"), Some(&vec!["问答".to_string()]));
         assert_eq!(lib.dir_meta_own_aliases(&moved_rel), vec!["空性问答"]);
 
-        // 4. Rename file to another arbitrary title (with `/`): path stays, `title` updates
-        let same_rel = lib.rename(&moved_rel, "A/B: 最终版?").unwrap();
+        // 4. Rename file: `/` is rejected; other restricted characters (e.g. `*`, `:`, `?`) keep path and update `title`
+        assert!(lib.rename(&moved_rel, "A/B: 最终版?").is_err());
+        let same_rel = lib.rename(&moved_rel, "A*B: 最终版?").unwrap();
         assert_eq!(same_rel, moved_rel);
-        assert_eq!(lib.display_title(&same_rel), "A/B: 最终版?");
+        assert_eq!(lib.display_title(&same_rel), "A*B: 最终版?");
 
         // 5. Rename file to a valid disk name: renames on disk, preserves tags/aliases, clears `title`
         let clean_rel = lib.rename(&same_rel, "干净名称").unwrap();

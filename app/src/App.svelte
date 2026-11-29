@@ -47,25 +47,37 @@
   // are kept in a list for the rest of the run. A toast goes away after a few
   // seconds, but stays while the mouse rests on it or nothing was touched
   // since it appeared (the user may be away).
-  let log = $state([]); // { id, time, kind, text }, newest first
-  let unreadLog = $state(0);
+  let log = $state([]); // { id, time, kind, text, unread }, newest first
   let toast = $state(null);
   let showLog = $state(false);
+  const unreadLog = $derived(log.filter((m) => m.unread && m.id !== toast?.id).length);
   let lastActive = Date.now();
   let toastTimer = null;
   let toastSeq = 0;
   let toastHover = false;
 
+  function markAllRead() {
+    for (const m of log) m.unread = false;
+  }
+
+  function dismissToast() {
+    if (toast) {
+      toast.unread = false;
+      toast = null;
+    }
+    toastHover = false;
+    clearTimeout(toastTimer);
+  }
+
   function toggleLog() {
     showLog = !showLog;
-    if (showLog) unreadLog = 0;
+    if (showLog) markAllRead();
   }
 
   function push(kind, text, actions = null) {
-    const m = { id: ++toastSeq, time: new Date().toLocaleTimeString("zh-CN", { hour12: false }), kind, text, actions };
+    const m = { id: ++toastSeq, time: new Date().toLocaleTimeString("zh-CN", { hour12: false }), kind, text, actions, unread: !showLog };
     log = [m, ...log].slice(0, 200);
-    if (!showLog) unreadLog += 1;
-    toast = m;
+    toast = log[0];
     scheduleHide(m.id, Date.now(), actions?.length ? 15000 : kind === "error" ? 10000 : 5000);
   }
 
@@ -74,7 +86,7 @@
     toastTimer = setTimeout(() => {
       if (toast?.id !== id) return;
       if (toastHover || lastActive < shownAt) scheduleHide(id, shownAt, 2000);
-      else toast = null;
+      else dismissToast();
     }, ms);
   }
 
@@ -375,10 +387,10 @@
   async function tagNode(lib, bookId, path, title, nodePath = "") {
     const current = await api.nodeTagsGet(lib, bookId, path);
     tagDlg = {
-      heading: `标签：${title}`, nodePath, subtitle: "", tags: current.join(", "),
+      heading: `Tags：${title}`, nodePath, subtitle: "", tags: current.join(", "),
       onok: async (tags) => {
         await api.nodeTagsSet(lib, bookId, path, title, tags);
-        notice = tags.trim() ? "标签已保存。" : "已清除标签。";
+        notice = tags.trim() ? "Tags 已保存。" : "已清除 Tags。";
         ping();
       },
     };
@@ -684,8 +696,12 @@
     for (const id of Object.keys(progress)) {
       const p = progress[id];
       const title = libraries.find((l) => l.id === id)?.title ?? id;
-      const pct = Math.min(100, Math.floor((100 * (p.done || 0)) / Math.max(1, p.total || 1)));
-      list.push({ id: `idx:${id}`, title: `${title} · 建立全文索引`, detail: `${p.done || 0} / ${p.total || 1}`, pct });
+      if (p.stage) {
+        list.push({ id: `idx:${id}`, title: `${title} · 建立全文索引`, detail: p.stage, pct: null });
+      } else {
+        const pct = Math.min(100, Math.floor((100 * (p.done || 0)) / Math.max(1, p.total || 1)));
+        list.push({ id: `idx:${id}`, title: `${title} · 建立全文索引`, detail: `${p.done || 0} / ${p.total || 1}`, pct });
+      }
     }
     for (const id of Object.keys(titlesProgress)) {
       const p = titlesProgress[id];
@@ -1390,7 +1406,7 @@
         <div class="log-head">
           <strong>消息</strong>
           <span class="grow"></span>
-          <button class="link" onclick={() => { log = []; unreadLog = 0; }}>清空</button>
+          <button class="link" onclick={() => { log = []; }}>清空</button>
           <button class="link" onclick={() => (showLog = false)}>关闭</button>
         </div>
         {#each log as m (m.id)}
@@ -1417,8 +1433,7 @@
               class:primary={act.primary}
               title={act.title || ""}
               onclick={() => {
-                toast = null;
-                toastHover = false;
+                dismissToast();
                 act.onClick?.();
               }}
             >{act.label}</button>
@@ -1426,7 +1441,7 @@
         </div>
       {/if}
     </div>
-    <button class="link" onclick={() => ((toast = null), (toastHover = false))} aria-label="关闭">×</button>
+    <button class="link" onclick={dismissToast} aria-label="关闭">×</button>
   </div>
 {/if}
 

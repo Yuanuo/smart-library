@@ -39,6 +39,7 @@ let popouts = {}; // tab -> { label, lib, bookId, path, title }
 const readyPopouts = new Set();
 let draftCheckSeq = 0;
 let tooltips = {}; // tab -> tooltip of its tab (title, author, path)
+let baseTooltips = {}; // tab -> base tooltip before appending tree path
 let states = {}; // tab -> the reactive state of its panel (for notes changed from outside)
 const readerClose = new Map(); // panel id -> editor and the original Dockview close action
 let appendSeq = 0;
@@ -253,16 +254,11 @@ function readerRenderer() {
             infos[panelApi.id] = { title: t, lib: state.lib, path: state.path, bookId: state.bookId, author: meta?.author || "" };
             if (panelApi?.isActive) ws.current = { ...infos[panelApi.id] };
             const id = panelApi.id;
+            baseTooltips[id] = tooltip;
             tooltips[id] = tooltip;
             applyTooltip(id);
             // the path in the tree joins the tooltip when it is known
-            Promise.resolve(hooks.ontreepath?.({ lib: state.lib, bookId: state.bookId, path: state.path }))
-              .then((tp) => {
-                if (!tp || tooltips[id] === undefined) return;
-                tooltips[id] = `${tooltip}\n${tp}`;
-                applyTooltip(id);
-              })
-              .catch(() => {});
+            refreshReaderTooltip(id);
           },
         },
       });
@@ -296,6 +292,7 @@ function readerRenderer() {
         readerClose.delete(panelApi.id);
         delete states[panelApi.id];
         delete tooltips[panelApi.id];
+        delete baseTooltips[panelApi.id];
         delete infos[panelApi.id];
         delete docStates[panelApi.id];
       }
@@ -309,6 +306,19 @@ function readerRenderer() {
 function applyTooltip(id) {
   const el = dv?.getPanel(id)?.view?.tab?.element;
   if (el && tooltips[id] && el.title !== tooltips[id]) el.title = tooltips[id];
+}
+
+function refreshReaderTooltip(id) {
+  const state = states[id];
+  const base = baseTooltips[id];
+  if (!state || base === undefined) return;
+  Promise.resolve(hooks.ontreepath?.({ lib: state.lib, bookId: state.bookId, path: state.path }))
+    .then((tp) => {
+      if (baseTooltips[id] !== base || tooltips[id] === undefined) return;
+      tooltips[id] = tp ? `${base}\n${tp}` : base;
+      applyTooltip(id);
+    })
+    .catch(() => {});
 }
 
 const isSearchTab = (id) => typeof id === "string" && id.startsWith("search:");
@@ -382,6 +392,7 @@ function folderRenderer() {
       if (panelApi) {
         delete folderStates[panelApi.id];
         delete tooltips[panelApi.id];
+        delete baseTooltips[panelApi.id];
       }
       if (instance) unmount(instance);
     },
@@ -799,8 +810,47 @@ function listenToPopouts() {
 
 // ------------------------------------------------------------ public
 
+/** Refresh tooltips of all open reading tabs and reload open folder tabs of a library
+ *  (e.g. after renaming a library or any ancestor folder/node). */
+export function refreshLibraryTooltips(lib) {
+  for (const [id, st] of Object.entries(states)) {
+    if (st.lib === lib) refreshReaderTooltip(id);
+  }
+  for (const st of Object.values(folderStates)) {
+    if (st.lib === lib) st.reload += 1;
+  }
+}
+
 export function setLibraries(libs) {
+  const prev = new Map((hooks.libraries || []).map((l) => [l.id, l.title]));
   hooks.libraries = libs || [];
+  const renamed = new Set();
+  for (const l of hooks.libraries) {
+    const oldTitle = prev.get(l.id);
+    if (oldTitle !== undefined && oldTitle !== l.title) renamed.add(l.id);
+  }
+  if (!renamed.size) return;
+  for (const lib of renamed) refreshLibraryTooltips(lib);
+  for (const st of Object.values(searchStates)) {
+    if (!st.scopes?.length) continue;
+    let changed = false;
+    const next = st.scopes.map((sc) => {
+      if (!renamed.has(sc.lib)) return sc;
+      const oldTitle = prev.get(sc.lib);
+      const newTitle = hooks.libraries.find((l) => l.id === sc.lib)?.title;
+      if (!oldTitle || !newTitle) return sc;
+      if (sc.label === oldTitle) {
+        changed = true;
+        return { ...sc, label: newTitle };
+      }
+      if (sc.label?.startsWith(`${oldTitle} › `)) {
+        changed = true;
+        return { ...sc, label: `${newTitle}${sc.label.slice(oldTitle.length)}` };
+      }
+      return sc;
+    });
+    if (changed) st.scopes = next;
+  }
 }
 
 /** Create the dockview in `element` and restore the saved workspace. */
@@ -1362,9 +1412,20 @@ export async function reopenLibrary(lib, change) {
 
 /** Show a new title on the tab of a document (a renamed note). */
 export function retitle(lib, path, title) {
-  dv?.getPanel(`${lib}|${path}`)?.api.setTitle(title);
-  const st = states[`${lib}|${path}`];
+  const id = `${lib}|${path}`;
+  const panel = dv?.getPanel(id);
+  panel?.api.setTitle(title);
+  const st = states[id];
   if (st) st.retitled = title; // the title in the tab's own tool bar
+  if (infos[id]) {
+    infos[id].title = title;
+    if (panel?.api.isActive) ws.current = { ...infos[id] };
+  }
+  if (baseTooltips[id]) {
+    const lines = baseTooltips[id].split("\n");
+    lines[0] = title;
+    baseTooltips[id] = lines.join("\n");
+  }
 }
 
 /** Close every tab and pop-out window of a library (after unbinding it). */

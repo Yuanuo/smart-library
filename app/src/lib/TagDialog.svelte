@@ -58,11 +58,11 @@
     <div class="dialog-content">
     {#if subtitle}<p class="muted sub">{subtitle}</p>{/if}
     {#if quote}<blockquote>{quote}</blockquote>{/if}
-    <label>标签（用逗号分隔）
+    <label>Tags（用逗号分隔）
       <input type="text" bind:value={text} bind:this={input} placeholder="例如：反馈, 待读" />
     </label>
     {#if known.length}
-      <div class="chips" aria-label="已有的标签">
+      <div class="chips" aria-label="已有的 Tags">
         {#each known as k}
           <button type="button" class="chip" class:on={current.includes(k.tag)} onclick={() => toggle(k.tag)}>{k.tag}</button>
         {/each}
