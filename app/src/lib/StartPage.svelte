@@ -17,10 +17,11 @@
 
   const libraryCount = $derived(st?.libraries?.length ?? 0);
   const hasLibs = $derived(libraryCount > 0);
+  const hasIndexedLib = $derived((st?.libraries ?? []).some((l) => l.index_ready));
   const aiReady = $derived(!!st?.aiConfigured);
   const mcpRunning = $derived(!!st?.mcpRunning);
   const step1Done = $derived(hasLibs);
-  const step2Done = $derived(aiReady || mcpRunning);
+  const step2Done = $derived(hasIndexedLib);
   const doneCount = $derived((step1Done ? 1 : 0) + (step2Done ? 1 : 0));
 
   const searchKey = $derived(formatShortcut("search", settings.shortcuts) || formatCombo("Ctrl+H"));
@@ -136,10 +137,10 @@
           </li>
           <li class:done={step2Done}>
             <span class="check">{step2Done ? "✓" : "2"}</span>
-            <span class="step-text">配置内置 AI 大模型（支持 DeepSeek / OpenAI / Claude / 本地 Ollama）或开启本地 MCP 服务</span>
-            {#if !step2Done}
-              <button type="button" class="link" onclick={() => actions.onai?.()}>去配置 AI</button>
-              <button type="button" class="link" onclick={() => actions.onsettings?.("mcp")}>配置 MCP</button>
+            <span class="step-text">完成全文索引后，使用全文搜索（<code>{searchKey}</code>）或标题快搜（双击 <code>Shift</code>）查找并阅读资料</span>
+            {#if hasLibs}
+              <button type="button" class="link" onclick={() => actions.onsearch?.()}>全文搜索</button>
+              <button type="button" class="link" onclick={() => actions.onquick?.()}>标题快搜</button>
             {/if}
           </li>
         </ol>
