@@ -1007,7 +1007,7 @@
       node.book_id || node.path || node.rel || l.kind === "cbeta" || l.kind === "html"
         ? [
             { label: "属性…", action: () => onprops(l, node, key, pathOf(l.id, key)) },
-            ...(node.book_id || node.path || node.rel ? [{ label: "Tags…", action: () => ontag(l, node, pathOf(l.id, key)) }] : []),
+            ...(node.book_id || node.path || node.rel ? [{ label: "收藏 Tags…", action: () => ontag(l, node, pathOf(l.id, key)) }] : []),
           ]
         : [];
     return sections(
@@ -1209,7 +1209,7 @@
         for (const k of Object.keys(ex)) void ex[k];
       }
     }
-    persistTreeState();
+    untrack(() => persistTreeState());
   });
 
   const loadings = {}; // lib id -> the running load

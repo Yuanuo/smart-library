@@ -442,7 +442,10 @@
   async function tagNode(lib, bookId, path, title, nodePath = "") {
     const current = await api.nodeTagsGet(lib, bookId, path);
     tagDlg = {
-      heading: `Tags：${title}`, nodePath, subtitle: "", tags: current.join(", "),
+      heading: `Tags：${title}`,
+      nodePath,
+      subtitle: "个人收藏 Tags（用于 Ctrl+B 收藏与标签管理）；如需用于全文搜索筛选，请在「属性…」中设置文档 Tags。",
+      tags: current.join(", "),
       onok: async (tags) => {
         await api.nodeTagsSet(lib, bookId, path, title, tags);
         notice = tags.trim() ? "Tags 已保存。" : "已清除 Tags。";

@@ -2,6 +2,7 @@
 // `<config_dir>/settings.json` (portable across platforms, independent of
 // WebView storage) and cached in `localStorage` for zero-flash startup.
 // Changes in any window are broadcast via Tauri's `settings-changed` event.
+import { untrack } from "svelte";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { PLATFORM, MOD_KEY } from "./platform.js";
 import { loadSettings, saveSettings, onSettingsChanged } from "./api.js";
@@ -351,21 +352,36 @@ function scheduleUiDiskSave() {
   }, 150);
 }
 
+function sameUiValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
 /** Update a single key in `settings.ui` (used by `kv.svelte.js`). */
 export function setUi(key, value, { migrate = false } = {}) {
-  if (!settings.ui || typeof settings.ui !== "object") settings.ui = {};
-  if (value === undefined) {
-    if (!Object.prototype.hasOwnProperty.call(settings.ui, key)) return;
-    delete settings.ui[key];
-  } else {
-    if (settings.ui[key] === value) return;
+  const changed = untrack(() => {
+    if (!settings.ui || typeof settings.ui !== "object") settings.ui = {};
+    if (value === undefined) {
+      if (!Object.prototype.hasOwnProperty.call(settings.ui, key)) return false;
+      delete settings.ui[key];
+      return true;
+    }
+    if (sameUiValue(settings.ui[key], value)) return false;
     settings.ui[key] = value;
-  }
+    return true;
+  });
+  if (!changed) return;
   if (!hydrated) {
     const prev = preHydrateUi.get(key);
     if (!migrate || !prev) preHydrateUi.set(key, { value, migrate });
   }
-  writeLocalCache($state.snapshot(settings));
+  const snapshot = untrack(() => $state.snapshot(settings));
+  writeLocalCache(snapshot);
   if (hydrated) scheduleUiDiskSave();
 }
 

@@ -34,7 +34,7 @@
     ["canon", "文集", "如 丛书或文集名称"],
     ["kind", "典类", "用 / 分层，如 论文/综述"],
   ];
-  const TAGS_DIM = ["tags", "Tags", "主题或分类，可多个"];
+  const TAGS_DIM = ["tags", "Tags", "文档分类 Tags（用于全文搜索筛选，可多个）"];
   const ALL_DIMS = [...FILTER_DIMS, TAGS_DIM];
 
   // common values to pick with a click (names only: what is chosen is what the index gets)
