@@ -1309,7 +1309,13 @@ impl FolderLibrary {
             return Err("这一项没有可以恢复的名称".into());
         }
         let want = self.abs(&rel)?;
-        let dst = if src.is_dir() && want.is_dir() {
+        let saved_meta = rec.as_ref().and_then(|r| r.meta.clone());
+        if saved_meta.is_some() {
+            let want_parent = want.parent().unwrap_or(&self.root);
+            read_meta_object_strict(&want_parent.join(DIR_META_FILE))?;
+        }
+        let merged_into_existing = src.is_dir() && want.is_dir();
+        let dst = if merged_into_existing {
             // the folder is there again (restoring the note inside it recreated it,
             // or a new one was made): put its contents back into it instead of
             // making `b 2`; only names that already exist get a number
@@ -1325,16 +1331,21 @@ impl FolderLibrary {
             dst
         };
         let rel = dst.strip_prefix(&self.root).unwrap_or(&dst).to_string_lossy().replace('\\', "/");
-        if let Some(meta_entry) = rec.as_ref().and_then(|r| r.meta.clone()) {
+        if let Some(meta_entry) = saved_meta {
             let parent_dir = dst.parent().unwrap_or(&self.root);
             if let Some(restored_name) = dst.file_name().and_then(|n| n.to_str()) {
                 let meta_pos = rec.as_ref().and_then(|r| r.meta_pos);
-                let _ = insert_list_meta_entry_at(
+                if let Err(e) = insert_list_meta_entry_at(
                     &parent_dir.join(DIR_META_FILE),
                     restored_name,
                     meta_entry,
                     meta_pos,
-                );
+                ) {
+                    if !merged_into_existing {
+                        let _ = std::fs::rename(&dst, &src);
+                    }
+                    return Err(e);
+                }
             }
         }
         index.retain(|t| t.entry != entry);
@@ -3523,6 +3534,32 @@ mod tests {
         assert!(!d.join("dst/a.md").exists());
         assert_eq!(lib.dir_meta_own_aliases("src/a.md"), vec!["重要别名"]);
         assert_eq!(std::fs::read_to_string(d.join("dst").join(DIR_META_FILE)).unwrap(), corrupt);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn trash_restore_rejects_corrupt_parent_meta_and_keeps_trash_entry() {
+        let d = tmp("trash-corrupt-meta");
+        std::fs::write(d.join("a.md"), "hello\n").unwrap();
+        let lib = FolderLibrary::open(&d, FolderFilter::default()).unwrap().with_writable(true);
+        lib.set_dir_meta_aliases("a.md", &["原别名".into()]).unwrap();
+        lib.delete("a.md").unwrap();
+
+        let corrupt = "{ \"list\": [";
+        std::fs::write(d.join(DIR_META_FILE), corrupt).unwrap();
+        let entry = lib.trash().unwrap().into_iter().find(|t| t.rel == "a.md").unwrap().entry;
+
+        let err = lib.restore(&entry).expect_err("corrupt parent .meta.json must abort restore");
+        assert!(err.contains("格式无效"), "unexpected err: {}", err);
+        assert!(!d.join("a.md").exists());
+        assert_eq!(lib.trash().unwrap().len(), 1);
+        assert_eq!(std::fs::read_to_string(d.join(DIR_META_FILE)).unwrap(), corrupt);
+
+        // Once the parent .meta.json is repaired, retrying restore succeeds with the alias intact.
+        std::fs::remove_file(d.join(DIR_META_FILE)).unwrap();
+        lib.restore(&entry).unwrap();
+        assert_eq!(lib.dir_meta_own_aliases("a.md"), vec!["原别名"]);
 
         let _ = std::fs::remove_dir_all(&d);
     }
