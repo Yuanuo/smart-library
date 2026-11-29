@@ -415,8 +415,18 @@ pub fn kmind_to_mindmap(text: &str) -> Result<KmindConverted, String> {
 // ------------------------------------------------------------ the package
 
 pub struct PackageWriter {
-    zip: zip::ZipWriter<std::fs::File>,
+    zip: Option<zip::ZipWriter<std::fs::File>>,
+    dest: std::path::PathBuf,
+    tmp: std::path::PathBuf,
     docs: usize,
+}
+
+impl Drop for PackageWriter {
+    fn drop(&mut self) {
+        if self.zip.take().is_some() {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 fn zerr(e: impl std::fmt::Display) -> String {
@@ -425,8 +435,21 @@ fn zerr(e: impl std::fmt::Display) -> String {
 
 impl PackageWriter {
     pub fn create(path: &Path) -> Result<PackageWriter, String> {
-        let f = std::fs::File::create(path).map_err(|e| format!("{}: {}", path.display(), e))?;
-        Ok(PackageWriter { zip: zip::ZipWriter::new(f), docs: 0 })
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(".export.tmp");
+        let tmp = std::path::PathBuf::from(tmp_name);
+        let _ = std::fs::remove_file(&tmp);
+        let f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {}", tmp.display(), e))?;
+        Ok(PackageWriter {
+            zip: Some(zip::ZipWriter::new(f)),
+            dest: path.to_path_buf(),
+            tmp,
+            docs: 0,
+        })
+    }
+
+    fn zip_mut(&mut self) -> &mut zip::ZipWriter<std::fs::File> {
+        self.zip.as_mut().expect("PackageWriter already finished")
     }
 
     fn options() -> zip::write::SimpleFileOptions {
@@ -456,31 +479,48 @@ impl PackageWriter {
     pub fn add_doc(&mut self, markdown: &str) -> Result<String, String> {
         self.docs += 1;
         let name = format!("docs/{:06}.md", self.docs);
-        self.zip.start_file(&name, Self::options()).map_err(zerr)?;
-        self.zip.write_all(markdown.as_bytes()).map_err(zerr)?;
+        self.zip_mut().start_file(&name, Self::options()).map_err(zerr)?;
+        self.zip_mut().write_all(markdown.as_bytes()).map_err(zerr)?;
         Ok(name)
     }
 
     /// Add a file as it is (`name` is the path in the package).
     pub fn add_file(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        self.zip.start_file(name, Self::options_for(name)).map_err(zerr)?;
-        self.zip.write_all(bytes).map_err(zerr)
+        self.zip_mut().start_file(name, Self::options_for(name)).map_err(zerr)?;
+        self.zip_mut().write_all(bytes).map_err(zerr)
+    }
+
+    /// Add an empty directory entry (`name` should end with `/`).
+    pub fn add_dir(&mut self, name: &str) -> Result<(), String> {
+        let dir_name = if name.ends_with('/') { name.to_string() } else { format!("{}/", name) };
+        self.zip_mut().add_directory(dir_name, Self::options()).map_err(zerr)
     }
 
     /// Add data that is not Markdown (`ext` like `mm.json`); returns its name.
     pub fn add_data(&mut self, content: &str, ext: &str) -> Result<String, String> {
         self.docs += 1;
         let name = format!("docs/{:06}.{}", self.docs, ext);
-        self.zip.start_file(&name, Self::options()).map_err(zerr)?;
-        self.zip.write_all(content.as_bytes()).map_err(zerr)?;
+        self.zip_mut().start_file(&name, Self::options()).map_err(zerr)?;
+        self.zip_mut().write_all(content.as_bytes()).map_err(zerr)?;
         Ok(name)
     }
 
     pub fn finish(mut self, manifest: &Value) -> Result<(), String> {
-        self.zip.start_file("manifest.json", Self::options()).map_err(zerr)?;
+        let mut zip = self.zip.take().expect("PackageWriter already finished");
+        zip.start_file("manifest.json", Self::options()).map_err(zerr)?;
         let text = serde_json::to_string_pretty(manifest).map_err(zerr)?;
-        self.zip.write_all(text.as_bytes()).map_err(zerr)?;
-        self.zip.finish().map_err(zerr)?;
+        zip.write_all(text.as_bytes()).map_err(zerr)?;
+        let file = zip.finish().map_err(zerr)?;
+        drop(file);
+        if std::fs::rename(&self.tmp, &self.dest).is_err() {
+            if self.dest.exists() {
+                let _ = std::fs::remove_file(&self.dest);
+            }
+            std::fs::rename(&self.tmp, &self.dest).map_err(|e| {
+                let _ = std::fs::remove_file(&self.tmp);
+                format!("{}: {}", self.dest.display(), e)
+            })?;
+        }
         Ok(())
     }
 }
@@ -787,8 +827,8 @@ fn import_nodes(
         // the heading with the title that the export put first is the note's title
         let first = format!("# {}", title);
         if let Some(rest) = content.strip_prefix(&first) {
-            if rest.is_empty() || rest.starts_with('\n') {
-                content = rest.trim_start().to_string();
+            if rest.is_empty() || rest.starts_with('\n') || rest.starts_with("\r\n") {
+                content = rest.trim_start_matches(['\r', '\n']).to_string();
             }
         }
         // a mind map comes with its data (the Markdown file is only its outline)
@@ -811,7 +851,7 @@ fn import_nodes(
 
 /// `# title`, the text, and the line with the source, as written to a document.
 pub fn document(title: &str, body: &str, source: &str) -> String {
-    let mut s = format!("# {}\n\n{}", title, body.trim());
+    let mut s = format!("# {}\n\n{}", title, body.trim_matches(['\r', '\n']));
     if !source.is_empty() {
         s.push_str(&format!("\n\n来源：{}", source));
     }
@@ -930,21 +970,24 @@ pub fn export_folder_dir(
         strip: &str,
         entries: &mut Vec<(std::path::PathBuf, String, String)>,
         seen_dst: &mut HashSet<String>,
+        empty_dirs: &mut Vec<String>,
     ) -> Result<(), String> {
         let mut items: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("{}: {}", dir.display(), e))?
             .flatten()
             .collect();
         items.sort_by_key(|e| e.file_name());
+        let mut has_any = false;
         for e in items {
             let name = e.file_name().to_string_lossy().into_owned();
             if is_ignored_dir_export_name(&name) {
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };
+            has_any = true;
             let src_rel = if src_prefix.is_empty() { name.clone() } else { format!("{}/{}", src_prefix, name) };
             if ft.is_dir() {
-                walk_dir(&e.path(), &src_rel, strip, entries, seen_dst)?;
+                walk_dir(&e.path(), &src_rel, strip, entries, seen_dst, empty_dirs)?;
             } else if ft.is_file() {
                 let dst_rel = strip_rel_prefix(&src_rel, strip);
                 if seen_dst.insert(dst_rel.clone()) {
@@ -952,14 +995,21 @@ pub fn export_folder_dir(
                 }
             }
         }
+        if !has_any && !src_prefix.is_empty() {
+            let dst_rel = strip_rel_prefix(src_prefix, strip);
+            if !dst_rel.is_empty() {
+                empty_dirs.push(dst_rel);
+            }
+        }
         Ok(())
     }
 
     let is_whole = whole || rels.is_empty();
     let mut partial_meta: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut empty_dirs: Vec<String> = Vec::new();
 
     if is_whole {
-        walk_dir(&folder.root, "", "", &mut entries, &mut seen_dst)?;
+        walk_dir(&folder.root, "", "", &mut entries, &mut seen_dst, &mut empty_dirs)?;
     } else {
         let picked = drop_nested_rels(rels);
         if picked.is_empty() {
@@ -974,7 +1024,7 @@ pub fn export_folder_dir(
         for rel in &picked {
             let abs = folder.abs(rel)?;
             if abs.is_dir() {
-                walk_dir(&abs, rel, &strip, &mut entries, &mut seen_dst)?;
+                walk_dir(&abs, rel, &strip, &mut entries, &mut seen_dst, &mut empty_dirs)?;
             } else if abs.is_file() {
                 let dst_rel = strip_rel_prefix(rel, &strip);
                 if seen_dst.insert(dst_rel.clone()) {
@@ -1077,6 +1127,9 @@ pub fn export_folder_dir(
     for (dst_meta_rel, bytes) in partial_meta {
         w.add_file(&format!("data/{}", dst_meta_rel), &bytes)?;
     }
+    for empty_dir in empty_dirs {
+        w.add_dir(&format!("data/{}/", empty_dir))?;
+    }
 
     let attach_root = folder.root.join(crate::folder::SIDECAR_DIR).join("attachments");
     let mut files = 0usize;
@@ -1135,26 +1188,51 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
         return Err("目标文件夹不为空，请选择一个空目录".into());
     }
     let names = pkg.names();
-    let mut count = 0usize;
-    for name in names {
-        let Some(rel) = name.strip_prefix("data/") else { continue };
-        if rel.is_empty() || rel.ends_with('/') {
-            continue;
+    let res = (|| -> Result<usize, String> {
+        let mut count = 0usize;
+        for name in names {
+            let Some(rel) = name.strip_prefix("data/") else { continue };
+            if rel.is_empty() {
+                continue;
+            }
+            let is_dir_entry = rel.ends_with('/');
+            let clean_rel = rel.trim_end_matches('/');
+            if clean_rel.is_empty() {
+                continue;
+            }
+            if clean_rel.starts_with('/') || clean_rel.contains('\\') || clean_rel.split('/').any(|s| s == ".." || s.contains(':')) {
+                return Err(format!("数据包里有不安全的路径：{}", rel));
+            }
+            let target = clean_rel.split('/').filter(|s| !s.is_empty()).fold(dest.to_path_buf(), |p, s| p.join(s));
+            if is_dir_entry {
+                std::fs::create_dir_all(&target).map_err(|e| format!("{}: {}", target.display(), e))?;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+            }
+            let bytes = pkg.read_bytes(&name)?;
+            std::fs::write(&target, &bytes).map_err(|e| format!("{}: {}", target.display(), e))?;
+            if !clean_rel.starts_with(&format!("{}/", crate::folder::SIDECAR_DIR)) && !clean_rel.ends_with(crate::folder::DIR_META_FILE) {
+                count += 1;
+            }
         }
-        if rel.starts_with('/') || rel.contains('\\') || rel.split('/').any(|s| s == ".." || s.contains(':')) {
-            return Err(format!("数据包里有不安全的路径：{}", rel));
-        }
-        let target = rel.split('/').filter(|s| !s.is_empty()).fold(dest.to_path_buf(), |p, s| p.join(s));
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
-        }
-        let bytes = pkg.read_bytes(&name)?;
-        std::fs::write(&target, &bytes).map_err(|e| format!("{}: {}", target.display(), e))?;
-        if !rel.starts_with(&format!("{}/", crate::folder::SIDECAR_DIR)) && !rel.ends_with(crate::folder::DIR_META_FILE) {
-            count += 1;
+        Ok(count)
+    })();
+    if res.is_err() {
+        // `dest` was verified empty before extraction; clean up partial output so retry can reuse it.
+        if let Ok(rd) = std::fs::read_dir(dest) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         }
     }
-    Ok(count)
+    res
 }
 
 /// Import a `.smartdir` package into an internal notes library (SQLite).
@@ -1218,7 +1296,8 @@ pub fn import_dir_into_notes(
     ) -> Result<(), String> {
         for e in folder.children(rel)? {
             if e.is_dir {
-                let id = store.create(parent, &e.name, "")?;
+                let dir_title = if e.title.trim().is_empty() { e.name.as_str() } else { e.title.as_str() };
+                let id = store.create(parent, dir_title, "")?;
                 *n += 1;
                 if let Some(dims) = folder.dir_meta_dims(&e.rel) {
                     let cleaned = crate::props::clean(&dims);
@@ -1228,11 +1307,12 @@ pub fn import_dir_into_notes(
                 }
                 import_folder_children(folder, &e.rel, store, Some(id), n, props)?;
             } else {
-                let title = match crate::folder::EditKind::of(&e.name) {
+                let fallback_title = match crate::folder::EditKind::of(&e.name) {
                     Some(crate::folder::EditKind::MindMap) => e.name.strip_suffix(".map.json").unwrap_or(&e.name),
                     Some(crate::folder::EditKind::Whiteboard) => e.name.strip_suffix(".wbd.json").unwrap_or(&e.name),
                     _ => e.name.rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty()).unwrap_or(&e.name),
                 };
+                let title = if e.title.trim().is_empty() { fallback_title } else { e.title.as_str() };
                 let id = match crate::folder::EditKind::of(&e.name) {
                     Some(crate::folder::EditKind::MindMap) => {
                         let text = std::fs::read_to_string(folder.abs(&e.rel)?).map_err(|err| err.to_string())?;

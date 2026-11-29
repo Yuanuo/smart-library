@@ -88,7 +88,10 @@ fn plan_of_dto(n: &NodeDto, kind: &str, parts: &HashMap<String, Vec<String>>) ->
 }
 
 fn plan_of_folder(f: &FolderLibrary, rel: &str, name: &str, is_dir: bool) -> Result<Plan, String> {
-    let title = if is_dir {
+    let display = f.display_title(rel);
+    let title = if !display.trim().is_empty() {
+        display
+    } else if is_dir {
         name.to_string()
     } else {
         name.rsplit_once('.').map(|(s, _)| s.to_string()).filter(|s| !s.is_empty()).unwrap_or(name.to_string())
@@ -521,6 +524,7 @@ pub async fn import_package(
             // a whole library comes as one note named like it; picked nodes come as they are
             let wrap = pkg.manifest["scope"] == "library";
             let dir = state.attachments_dir(&lib_id);
+            let mut pending_props: Vec<(i64, Dims)> = Vec::new();
             let notes = if is_dir {
                 smart_library_core::exchange::import_dir_into_notes(
                     &store,
@@ -528,9 +532,7 @@ pub async fn import_package(
                     parent,
                     wrap,
                     &mut |name, bytes| keep_picture(&dir, name, &bytes),
-                    &mut |id, dims| {
-                        let _ = state.props.set(&lib_id, None, &id.to_string(), dims);
-                    },
+                    &mut |id, dims| pending_props.push((id, dims.clone())),
                 )?
             } else {
                 smart_library_core::exchange::import_into(
@@ -539,11 +541,12 @@ pub async fn import_package(
                     parent,
                     wrap,
                     &mut |name, bytes| keep_picture(&dir, name, &bytes),
-                    &mut |id, dims| {
-                        let _ = state.props.set(&lib_id, None, &id.to_string(), dims);
-                    },
+                    &mut |id, dims| pending_props.push((id, dims.clone())),
                 )?
             };
+            for (id, dims) in pending_props {
+                state.props.set(&lib_id, None, &id.to_string(), &dims)?;
+            }
             Ok(ImportDone { status: status_of(&state), title: state.library(&lib_id)?.title, notes })
         })
         .await
@@ -566,6 +569,7 @@ pub async fn import_package(
         let store = state.notes(&lib)?;
         let dir = state.attachments_dir(&lib.id);
         let lib_id = lib.id.clone();
+        let mut pending_props: Vec<(i64, Dims)> = Vec::new();
         let notes = if is_dir {
             smart_library_core::exchange::import_dir_into_notes(
                 &store,
@@ -573,9 +577,7 @@ pub async fn import_package(
                 None,
                 false,
                 &mut |name, bytes| keep_picture(&dir, name, &bytes),
-                &mut |id, dims| {
-                    let _ = state.props.set(&lib_id, None, &id.to_string(), dims);
-                },
+                &mut |id, dims| pending_props.push((id, dims.clone())),
             )?
         } else {
             smart_library_core::exchange::import_into(
@@ -584,11 +586,12 @@ pub async fn import_package(
                 None,
                 false,
                 &mut |name, bytes| keep_picture(&dir, name, &bytes),
-                &mut |id, dims| {
-                    let _ = state.props.set(&lib_id, None, &id.to_string(), dims);
-                },
+                &mut |id, dims| pending_props.push((id, dims.clone())),
             )?
         };
+        for (id, dims) in pending_props {
+            state.props.set(&lib_id, None, &id.to_string(), &dims)?;
+        }
         state.titles.write().unwrap().remove(&lib.id);
         Ok(ImportDone { status: status_of(&state), title, notes })
     })
