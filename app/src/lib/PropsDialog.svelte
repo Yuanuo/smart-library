@@ -96,11 +96,22 @@
       loading = false;
       tick().then(() => contentEl?.querySelector('input:not([type="hidden"]):not([disabled]):not([readonly])')?.focus());
     }
-    // values already set in this library; reading them must not scan the index
+  });
+
+  // The values already used in this library are only read when one of the
+  // search fields is actually touched: opening the dialog to edit an alias
+  // should not scan every `.meta.json`.
+  let suggestionsLoaded = false;
+  let suggestionsLoading = false;
+  async function loadSuggestions() {
+    if (suggestionsLoaded || suggestionsLoading) return;
+    suggestionsLoading = true;
     try {
       suggestions = await api.propsValues(lib);
+      suggestionsLoaded = true;
     } catch {}
-  });
+    suggestionsLoading = false;
+  }
 
   function touched(d) {
     rows[d].own = true;
@@ -147,7 +158,10 @@
               class="tab-btn"
               class:on={activeTab === t.id}
               aria-selected={activeTab === t.id}
-              onclick={() => (activeTab = t.id)}
+              onclick={() => {
+                activeTab = t.id;
+                if (t.id === "search") loadSuggestions();
+              }}
             >{t.label}</button>
           {/each}
         </div>
@@ -182,7 +196,7 @@
               </div>
             </div>
           {/if}
-          <div class="row">
+          <div class="row" onfocusin={loadSuggestions}>
             <span class="lab">{TAGS_DIM[1]}</span>
             <div class="field">
               <ChipInput
@@ -226,7 +240,7 @@
           <p class="muted hint">标题和搜索过滤属性仍会索引；下级节点可以覆盖此设置。</p>
         </fieldset>
 
-        <fieldset>
+        <fieldset onfocusin={loadSuggestions}>
           <legend>搜索过滤</legend>
           {#each FILTER_DIMS as [d, label, hint]}
             <div class="row">
