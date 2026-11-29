@@ -320,6 +320,20 @@ impl Marks {
         tx.commit().map_err(err)
     }
 
+    /// Re-associate all marks from `old_lib` to `new_lib`.
+    pub fn rekey_lib(&self, old_lib: &str, new_lib: &str) -> Result<(), String> {
+        if old_lib == new_lib {
+            return Ok(());
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE marks SET lib = ?2 WHERE lib = ?1",
+            params![old_lib, new_lib],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
     /// Every mark of a library (with its tags).
     pub fn export_lib(&self, lib: &str) -> Result<Vec<Mark>, String> {
         self.list(&MarkFilter { lib: Some(lib.to_string()), ..Default::default() }, 1_000_000)

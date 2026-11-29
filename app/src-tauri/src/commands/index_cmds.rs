@@ -383,6 +383,13 @@ struct FolderDelta<'a> {
 }
 
 impl<'a> FolderDelta<'a> {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty()
+            && self.modified.is_empty()
+            && self.metadata.is_empty()
+            && self.removed.is_empty()
+    }
+
     fn between(old: &'a FolderSnapshot, current: &'a FolderSnapshot) -> Self {
         let mut delta = Self::default();
         let meta_dirs = changed_meta_dirs(old, current);
@@ -429,6 +436,45 @@ impl<'a> FolderDelta<'a> {
 pub(super) fn save_folder_snapshot(index_dir: &Path, snap: &FolderSnapshot) {
     if let Ok(bytes) = serde_json::to_vec(snap) {
         let _ = std::fs::write(index_dir.join(FOLDER_SNAPSHOT_FILE), bytes);
+    }
+}
+
+/// After an in-app metadata-only write that does not change any indexed document
+/// content (e.g. renaming a writable folder library's root `.meta.json` title or
+/// removing an empty folder's `.meta.json` entry), advance the saved snapshot's
+/// `metas` stamps and—when no other external drift exists—advance `data_version`
+/// so the next focus check does not falsely report external updates.
+pub(super) fn sync_folder_meta_only(state: &AppState, lib: &Library, meta_dirs: &[&str]) {
+    if lib.kind != "folder" || state.building.lock().unwrap().contains(&lib.id) {
+        return;
+    }
+    if state.index(&lib.id).is_none() {
+        return;
+    }
+    let dir = state.index_dir(&lib.id);
+    let Some(mut snap) = load_folder_snapshot(&dir) else { return };
+    let Ok(f) = state.folder(lib) else { return };
+    let Ok(overlay) = index_overlay(state, lib) else { return };
+    let all_files = f.files();
+    let cur_snap = folder_snapshot_map(&f, &all_files, &overlay);
+    for &meta_dir in meta_dirs {
+        if let Some(&stamp) = cur_snap.metas.get(meta_dir) {
+            snap.metas.insert(meta_dir.to_string(), stamp);
+        } else {
+            snap.metas.remove(meta_dir);
+        }
+    }
+    if FolderDelta::between(&snap, &cur_snap).is_empty()
+        && changed_meta_dirs(&snap, &cur_snap).is_empty()
+    {
+        let ver = f.fingerprint(&all_files);
+        state.indexes.write().unwrap().remove(&lib.id);
+        let empty = std::iter::empty::<Result<smart_library_core::library::IndexDoc, String>>();
+        if smart_library_core::search::sync_docs(&dir, empty, &[], Some(&ver), &props::Overlay::default()).is_ok() {
+            save_folder_snapshot(&dir, &snap);
+        }
+    } else {
+        save_folder_snapshot(&dir, &snap);
     }
 }
 
@@ -934,7 +980,10 @@ pub async fn props_set(
                 }
                 Job::Folder(f, files, prop_path) => {
                     let docs = f.docs_with_properties(files, Some(&overlay), |_| {});
-                    let n = update_docs(&dir, docs, &props::Overlay::default())?;
+                    let all_files = f.files();
+                    let cur_snap = folder_snapshot_map(f, &all_files, &overlay);
+                    let mut new_ver: Option<String> = None;
+                    let mut next_snap: Option<FolderSnapshot> = None;
                     if let Some(mut snap) = load_folder_snapshot(&dir) {
                         let cur_props = overlay.folder_properties();
                         if prop_path.is_empty() {
@@ -946,27 +995,38 @@ pub async fn props_set(
                                 props.remove(prop_path);
                             }
                         }
-                        let meta_dir = if f.abs(prop_path).ok().is_some_and(|p| p.is_dir()) {
-                            prop_path.as_str()
+                        let is_dir = f.abs(prop_path).ok().is_some_and(|p| p.is_dir());
+                        let mut touched_dirs = Vec::with_capacity(2);
+                        if is_dir {
+                            touched_dirs.push(prop_path.as_str());
+                            if !prop_path.is_empty() {
+                                touched_dirs.push(prop_path.rsplit_once('/').map_or("", |(d, _)| d));
+                            }
                         } else {
-                            prop_path.rsplit_once('/').map_or("", |(d, _)| d)
-                        };
-                        let meta_path = if meta_dir.is_empty() {
-                            f.root.join(folder::DIR_META_FILE)
-                        } else {
-                            f.root.join(meta_dir).join(folder::DIR_META_FILE)
-                        };
-                        if let Ok(m) = std::fs::metadata(&meta_path) {
-                            let mtime = m
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            snap.metas.insert(meta_dir.to_string(), (m.len(), mtime));
-                        } else {
-                            snap.metas.remove(meta_dir);
+                            touched_dirs.push(prop_path.rsplit_once('/').map_or("", |(d, _)| d));
                         }
+                        for meta_dir in touched_dirs {
+                            if let Some(&stamp) = cur_snap.metas.get(meta_dir) {
+                                snap.metas.insert(meta_dir.to_string(), stamp);
+                            } else {
+                                snap.metas.remove(meta_dir);
+                            }
+                        }
+                        if FolderDelta::between(&snap, &cur_snap).is_empty()
+                            && changed_meta_dirs(&snap, &cur_snap).is_empty()
+                        {
+                            new_ver = Some(f.fingerprint(&all_files));
+                        }
+                        next_snap = Some(snap);
+                    }
+                    let n = smart_library_core::search::sync_docs(
+                        &dir,
+                        docs,
+                        &[],
+                        new_ver.as_deref(),
+                        &props::Overlay::default(),
+                    )?;
+                    if let Some(snap) = next_snap {
                         save_folder_snapshot(&dir, &snap);
                     }
                     Ok(n)

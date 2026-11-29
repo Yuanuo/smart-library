@@ -251,6 +251,20 @@ impl AiChatStore {
         Ok(())
     }
 
+    /// Re-associate all AI chat sessions from `old_lib` to `new_lib`.
+    pub fn rekey_lib(&self, old_lib: &str, new_lib: &str) -> Result<(), String> {
+        if old_lib == new_lib {
+            return Ok(());
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE ai_sessions SET lib = ?2 WHERE lib = ?1",
+            params![old_lib, new_lib],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
     pub fn clear(&self) -> Result<usize, String> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM ai_sessions", []).map_err(err)

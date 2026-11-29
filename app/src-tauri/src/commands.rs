@@ -68,6 +68,10 @@ pub struct Library {
     /// remote git URL when this folder library is a read-only git clone
     #[serde(default)]
     pub remote: String,
+    /// True when the local directory of a remote git library was cloned by this app
+    /// (false when binding an existing user-managed local repository).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cloned_by_app: bool,
     /// Previous library IDs kept internally so old personal data (marks,
     /// history, workspace tabs, `smartlib://` links) keeps resolving after a
     /// library adopts a new standard ID from `/.meta.json`.
@@ -660,6 +664,9 @@ impl AppState {
             let merged = Self::merge_string_lists(f.dir_meta_own_aliases(&path), aliases);
             f.set_dir_meta_aliases(&path, &merged)?;
             self.props.set_aliases(&l.id, None, &path, &[])?;
+            if !migrated_paths.iter().any(|p| p == &path) {
+                migrated_paths.push(path);
+            }
             migrated_aliases = true;
         }
         if !migrated_paths.is_empty() || migrated_aliases {
@@ -1005,6 +1012,17 @@ impl AppState {
         }
 
         if let Some(old_id) = old_id_migrated {
+            // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
+            // so Windows does not reject the directory rename due to open Tantivy handles.
+            self.folders.write().unwrap().remove(&old_id);
+            self.titles.write().unwrap().remove(&old_id);
+            self.indexes.write().unwrap().remove(&old_id);
+            self.dirty.lock().unwrap().remove(&old_id);
+            self.stamps
+                .lock()
+                .unwrap()
+                .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
+
             let old_repo = self.data_dir.join("repos").join(&old_id);
             let new_repo = self.data_dir.join("repos").join(&sync.new_id);
             if old_repo.exists() && !new_repo.exists() {
@@ -1017,14 +1035,13 @@ impl AppState {
             if new_index_dir.join("smart-library-index.json").exists() {
                 let _ = std::fs::write(new_index_dir.join("rebuild-required"), b"id-changed");
             }
-            self.folders.write().unwrap().remove(&old_id);
-            self.titles.write().unwrap().remove(&old_id);
-            self.indexes.write().unwrap().remove(&old_id);
-            self.dirty.lock().unwrap().remove(&old_id);
-            self.stamps
-                .lock()
-                .unwrap()
-                .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
+
+            // Migrate user-owned personal data records to the adopted standard ID.
+            let _ = self.props.rekey_lib(&old_id, &sync.new_id);
+            let _ = self.marks.rekey_lib(&old_id, &sync.new_id);
+            let _ = self.snapshots.rekey_lib(&old_id, &sync.new_id);
+            let _ = self.history.rekey_lib(&old_id, &sync.new_id);
+            let _ = self.ai_chat.rekey_lib(&old_id, &sync.new_id);
         }
         if sync.title_changed {
             self.titles.write().unwrap().remove(&sync.new_id);
@@ -1105,6 +1122,8 @@ pub struct LibraryDto {
     writable: bool,
     /// remote git URL (non-empty for read-only git remote libraries)
     remote: String,
+    /// true when this remote git library's local directory was cloned by the app
+    cloned_by_app: bool,
     /// true when a local folder library's root contains a `.git` repository
     is_git_repo: bool,
     /// previous library IDs kept internally for compatibility
@@ -1157,6 +1176,7 @@ fn status_of(state: &AppState) -> StatusDto {
             LibraryDto {
                 writable,
                 remote: l.remote,
+                cloned_by_app: l.cloned_by_app,
                 is_git_repo,
                 id_fallbacks: l.id_fallbacks,
                 error,
@@ -1443,7 +1463,7 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
     let remote_dir = if delete_local.unwrap_or(false) {
         removed
             .as_ref()
-            .filter(|l| l.kind == "folder" && !l.remote.is_empty() && !l.source.is_empty())
+            .filter(|l| l.kind == "folder" && !l.remote.is_empty() && l.cloned_by_app && !l.source.is_empty())
             .map(|l| PathBuf::from(&l.source))
     } else {
         None
@@ -1623,6 +1643,9 @@ pub async fn relink_library(id: String, path: String, state: State<'_, AppState>
             return Err("新位置的这份资料已经绑定为其他知识库".into());
         }
         current.source = path.clone();
+        if current.kind == "folder" && !current.remote.is_empty() {
+            current.cloned_by_app = false;
+        }
         Ok(true)
     })?;
     if let Some(bookcase) = bookcase {
@@ -1743,7 +1766,9 @@ pub async fn rename_library(id: String, title: String, state: State<'_, AppState
     };
     if let Some(l) = writable_folder_lib {
         if let Ok(f) = state.folder(&l) {
-            let _ = f.set_library_title(&title);
+            if f.set_library_title(&title).is_ok() {
+                index_cmds::sync_folder_meta_only(&state, &l, &[""]);
+            }
         }
     }
     state.titles.write().unwrap().remove(&id);
@@ -1999,6 +2024,13 @@ pub async fn delete_folder_dir(lib: String, rel: String, state: State<'_, AppSta
         stamps.retain(|k, _| !k.starts_with(&format!("{}|{}", lib, prefix)));
     }
     state.mark_dirty(&lib, before.iter().cloned());
+    if before.is_empty() {
+        if let Ok(l) = state.library(&lib) {
+            let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            index_cmds::sync_folder_meta_only(&state, &l, &[parent_dir]);
+        }
+    }
+    state.titles.write().unwrap().remove(&lib);
     let _ = state.props.remove_nodes(&lib, std::slice::from_ref(&rel));
     let _ = state.props.remove_nodes(&lib, &before);
     state.sidecar_sync(&lib);
@@ -2039,6 +2071,13 @@ pub async fn trash_restore(lib: String, entry: String, state: State<'_, AppState
     // what came back must be indexed when the full-text search next runs
     let files = files_under(&f, &r.rel);
     state.mark_dirty(&lib, files.iter().cloned());
+    if files.is_empty() {
+        if let Ok(l) = state.library(&lib) {
+            let parent_dir = r.rel.rsplit_once('/').map_or("", |(d, _)| d);
+            index_cmds::sync_folder_meta_only(&state, &l, &[parent_dir]);
+        }
+    }
+    state.titles.write().unwrap().remove(&lib);
     Ok(RestoreDto { rel: r.rel, pictures: r.pictures })
 }
 
@@ -2231,6 +2270,7 @@ pub async fn create_folder_file(
     let f = rw_folder(&state, &lib)?.ok_or("只有读写模式的外部文件夹可以这样新建")?;
     let rel = f.create(&parent, title.as_deref(), folder::EditKind::parse(kind.as_deref().unwrap_or("md")))?;
     state.mark_dirty(&lib, [rel.clone()]);
+    state.titles.write().unwrap().remove(&lib);
     let mut chain = Vec::new();
     let mut cur = String::new();
     for part in rel.split('/') {
@@ -2249,6 +2289,11 @@ pub async fn create_folder_file(
 pub async fn create_folder_dir(lib: String, parent: String, name: String, state: State<'_, AppState>) -> Result<NewNoteDto, String> {
     let f = rw_folder(&state, &lib)?.ok_or("只有读写模式的外部文件夹可以新建文件夹")?;
     let rel = f.create_dir(&parent, &name)?;
+    if let Ok(l) = state.library(&lib) {
+        let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+        index_cmds::sync_folder_meta_only(&state, &l, &[parent_dir]);
+    }
+    state.titles.write().unwrap().remove(&lib);
     let mut chain = Vec::new();
     let mut cur = String::new();
     for part in rel.split('/') {
@@ -2368,6 +2413,7 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
         // a file of a folder library goes to the trash inside `.smart-library`
         f.delete(&id)?;
         state.mark_dirty(&lib, [id.clone()]);
+        state.titles.write().unwrap().remove(&lib);
         state.stamps.lock().unwrap().remove(&format!("{}|{}", lib, id));
         let _ = state.props.remove_nodes(&lib, &[id]);
         state.sidecar_sync(&lib);
@@ -6282,6 +6328,139 @@ mod library_id_tests {
         let got2 = state.library("std-lib-2").unwrap();
         assert_eq!(got2.title, "我的自定义名");
         assert_eq!(state.library("remote-2").unwrap().id, "std-lib-2");
+
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn sync_folder_library_identity_migrates_personal_data_and_renames_open_index() {
+        let tmp = std::env::temp_dir().join(format!("sl_id_migrate_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "hello world\n").unwrap();
+
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let lib = Library {
+            id: "remote".into(),
+            kind: "folder".into(),
+            title: "repo".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            remote: "https://example.com/org/repo.git".into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            cfg.join("libraries.json"),
+            serde_json::to_vec(&serde_json::json!({ "libraries": [&lib] })).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new(cfg, data.clone());
+        // Build a real Tantivy index and hold it open in `state.indexes`.
+        let dir = state.index_dir("remote");
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let meta = serde_json::json!({ "kind": "folder", "data_version": f.fingerprint(&files) });
+        let docs = f.docs_with_properties(&files, None, |_| {});
+        smart_library_core::search::build_index_with_stage(
+            &dir,
+            meta,
+            files.len(),
+            docs,
+            &props::Overlay::default(),
+            |_, _| {},
+            &mut |_: &str| {},
+        )
+        .unwrap();
+        assert!(state.index("remote").is_some());
+
+        // Add personal data under the old ID.
+        let mut dims = props::Dims::new();
+        dims.insert("tags".into(), vec!["重要".into()]);
+        state.props.set("remote", None, "a.md", &dims).unwrap();
+        state.props.set_aliases("remote", None, "a.md", &["旧别名".into()]).unwrap();
+        state.marks.set_node_tags("remote", None, "a.md", "a", "repo", &["书签标签".into()]).unwrap();
+        state.history.touch("remote", "a.md", None, "a").unwrap();
+        state.snapshots.create("remote", "a.md", "manual", "v1", "md", "hello").unwrap();
+
+        // Upstream adds a standard ID in root `.meta.json`.
+        std::fs::write(root.join(".meta.json"), r#"{"." : {"id": "std-migrated"}}"#).unwrap();
+        let sync = state.sync_folder_library_identity("remote").unwrap();
+        assert!(sync.id_changed);
+        assert_eq!(sync.new_id, "std-migrated");
+
+        // Index directory must have been renamed cleanly even on Windows.
+        assert!(!data.join("repos/remote").exists());
+        assert!(data.join("repos/std-migrated/index/rebuild-required").exists());
+
+        // Personal data must be accessible under the new ID.
+        assert_eq!(state.props.get("std-migrated", None, "a.md").unwrap().get("tags"), Some(&vec!["重要".to_string()]));
+        assert_eq!(state.props.aliases("std-migrated", None, "a.md").unwrap(), vec!["旧别名"]);
+        assert_eq!(state.marks.node_tags("std-migrated", None, "a.md").unwrap(), vec!["书签标签"]);
+        assert!(state.history.list("", 10).unwrap().iter().any(|h| h.lib == "std-migrated" && h.path == "a.md"));
+        assert_eq!(state.snapshots.list("std-migrated", "a.md").unwrap().len(), 1);
+
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn sync_folder_meta_only_advances_data_version_for_library_rename() {
+        let tmp = std::env::temp_dir().join(format!("sl_meta_only_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("notes");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "hello\n").unwrap();
+
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let lib = Library {
+            id: "rwlib".into(),
+            kind: "folder".into(),
+            title: "notes".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            writable: true,
+            ..Default::default()
+        };
+        std::fs::write(
+            cfg.join("libraries.json"),
+            serde_json::to_vec(&serde_json::json!({ "libraries": [&lib] })).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new(cfg, data);
+        let dir = state.index_dir("rwlib");
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let overlay = state.props.overlay("rwlib").unwrap();
+        let meta = serde_json::json!({ "kind": "folder", "data_version": f.fingerprint(&files) });
+        let docs = f.docs_with_properties(&files, Some(&overlay), |_| {});
+        smart_library_core::search::build_index_with_stage(
+            &dir,
+            meta,
+            files.len(),
+            docs,
+            &props::Overlay::default(),
+            |_, _| {},
+            &mut |_: &str| {},
+        )
+        .unwrap();
+        let snap = index_cmds::folder_snapshot_map(&f, &files, &overlay);
+        index_cmds::save_folder_snapshot(&dir, &snap);
+
+        // Simulate renaming the writable library (writes root `.meta.json`).
+        f.set_library_title("重命名后的库").unwrap();
+        let new_ver = f.fingerprint(&f.files());
+        assert_ne!(SearchIndex::data_version(&dir).as_deref(), Some(new_ver.as_str()));
+
+        index_cmds::sync_folder_meta_only(&state, &lib, &[""]);
+        assert_eq!(SearchIndex::data_version(&dir).as_deref(), Some(new_ver.as_str()));
 
         drop(state);
         std::fs::remove_dir_all(&tmp).unwrap();

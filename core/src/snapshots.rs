@@ -327,6 +327,20 @@ impl SnapshotStore {
         Ok(n)
     }
 
+    /// Re-associate all snapshots from `old_lib` to `new_lib`.
+    pub fn rekey_lib(&self, old_lib: &str, new_lib: &str) -> Result<(), String> {
+        if old_lib == new_lib {
+            return Ok(());
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE snapshots SET lib = ?2 WHERE lib = ?1",
+            params![old_lib, new_lib],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
     pub fn get(&self, id: i64) -> Result<Option<SnapshotRecord>, String> {
         let c = self.conn.lock().unwrap();
         c.query_row(

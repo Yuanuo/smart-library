@@ -289,9 +289,31 @@ impl Props {
     }
 
     pub fn remove_lib(&self, lib: &str) -> Result<(), String> {
-        let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM node_props WHERE lib = ?1", params![lib]).map_err(err)?;
-        Ok(())
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        tx.execute("DELETE FROM node_props WHERE lib = ?1", params![lib]).map_err(err)?;
+        tx.execute("DELETE FROM node_alias WHERE lib = ?1", params![lib]).map_err(err)?;
+        tx.commit().map_err(err)
+    }
+
+    /// Re-associate all properties and aliases from `old_lib` to `new_lib`.
+    pub fn rekey_lib(&self, old_lib: &str, new_lib: &str) -> Result<(), String> {
+        if old_lib == new_lib {
+            return Ok(());
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        tx.execute(
+            "UPDATE OR REPLACE node_props SET lib = ?2 WHERE lib = ?1",
+            params![old_lib, new_lib],
+        )
+        .map_err(err)?;
+        tx.execute(
+            "UPDATE OR REPLACE node_alias SET lib = ?2 WHERE lib = ?1",
+            params![old_lib, new_lib],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
     }
 
     /// The properties of a library, ready to be put into index documents.
