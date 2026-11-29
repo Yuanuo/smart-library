@@ -143,6 +143,8 @@ export const cancelBind = () => invoke("cancel_bind");
 /** A library's title list being built: { lib, done, total } (total 0 = starting). */
 export const onTitlesProgress = (fn) => listen("titles-progress", (e) => fn(e.payload));
 export const onTitlesDone = (fn) => listen("titles-done", (e) => fn(e.payload));
+/** A library's title list was invalidated (e.g. an alias was saved). */
+export const onTitlesInvalidated = (fn) => listen("titles-invalidated", (e) => fn(e.payload));
 export const loadWorkspace = () => invoke("load_workspace");
 export const saveWorkspace = (workspace) => invoke("save_workspace", { workspace });
 export const loadSettings = () => invoke("load_settings");

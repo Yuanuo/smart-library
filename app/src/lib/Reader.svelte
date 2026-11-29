@@ -76,7 +76,9 @@
 
   $effect(() =>
     onBookRefsRefresh(() => {
-      if (bookRefPending || bookRefMatches.size > 0) bookRefEpoch += 1;
+      // Also refresh when nothing matched before: a newly added alias turns a
+      // fuzzy link into a real one.
+      bookRefEpoch += 1;
     }),
   );
 

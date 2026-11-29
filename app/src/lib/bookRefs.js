@@ -18,16 +18,18 @@ const refreshCallbacks = new Set();
 function ensureTitlesListener() {
   if (titlesListenersAttached) return;
   titlesListenersAttached = true;
-  api
-    .onTitlesDone(() => {
-      docCache.clear();
-      for (const fn of refreshCallbacks) {
-        try {
-          fn();
-        } catch {}
-      }
-    })
-    .catch(() => {});
+  // `titles-done`: a background build finished; `titles-invalidated`: an alias
+  // or title changed, so cached document results are stale.
+  const refresh = () => {
+    docCache.clear();
+    for (const fn of refreshCallbacks) {
+      try {
+        fn();
+      } catch {}
+    }
+  };
+  api.onTitlesDone(refresh).catch(() => {});
+  api.onTitlesInvalidated(refresh).catch(() => {});
 }
 
 export function onBookRefsRefresh(fn) {

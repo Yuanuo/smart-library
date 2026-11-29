@@ -972,6 +972,8 @@ pub async fn props_set(
                 .set_aliases(&lib, book_id.as_deref(), &path, &names)?;
         }
         state.titles.write().unwrap().remove(&lib); // the quick search reads them again
+        // open documents resolve 《…》 against the title list; make them look again
+        let _ = app.emit("titles-invalidated", &lib);
     }
     state.sidecar_sync(&lib);
     let dir = state.index_dir(&lib);
