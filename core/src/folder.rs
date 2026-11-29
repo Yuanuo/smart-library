@@ -2058,10 +2058,10 @@ impl FolderLibrary {
             }
         }
 
-        let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
-            .map_err(|e| e.to_string())?
-            + "\n";
-        write_meta_text(&meta_path, &text)
+        // Clearing the last field must remove the file, not leave `{}` behind:
+        // an empty object still counts as "this library uses .meta.json" and
+        // makes every document fall back to the “其他” facet.
+        write_or_remove_meta_json(&meta_path, root)
     }
 
     /// Persist the library display title under `"."` in the root `.meta.json`,
@@ -3354,6 +3354,27 @@ mod tests {
         let fp2 = lib.fingerprint(&files);
         assert_ne!(fp1, fp2);
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn clearing_a_folder_entry_removes_an_empty_meta_file() {
+        let d = tmp("empty-meta");
+        std::fs::create_dir_all(d.join("专题")).unwrap();
+        std::fs::write(d.join("专题/a.md"), "正文").unwrap();
+        let lib = FolderLibrary::open(&d, FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+
+        let dims: crate::props::Dims =
+            [("person".to_string(), vec!["甲".to_string()])].into_iter().collect();
+        lib.set_dir_meta_dims("专题", &dims).unwrap();
+        assert!(d.join("专题/.meta.json").is_file());
+        lib.set_dir_meta_dims("专题", &crate::props::Dims::new()).unwrap();
+        assert!(
+            !d.join("专题/.meta.json").exists(),
+            "an empty .meta.json must be removed, not left as {{}}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

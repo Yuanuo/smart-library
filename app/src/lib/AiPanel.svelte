@@ -331,6 +331,13 @@
     }
   }
 
+  /** Save the current conversation before the panel is unmounted for a new window. */
+  async function popOutToWindow() {
+    if (busy) stopStream();
+    await persistSession();
+    await onPopout?.();
+  }
+
   async function selectSession(id) {
     if (busy) stopStream();
     try {
@@ -947,7 +954,7 @@
     <button class="icon-btn" onclick={newSession} title="新建对话">＋新对话</button>
     <button class="icon-btn" class:on={showHistory} onclick={() => (showHistory = true)} title="查看、搜索或恢复会话历史">历史</button>
     {#if onPopout}
-      <button class="icon-btn" onclick={onPopout} title="在独立窗口中打开">新窗口</button>
+      <button class="icon-btn" onclick={popOutToWindow} title="在独立窗口中打开">新窗口</button>
     {/if}
     {#if onClose}
       <button class="icon-btn" onclick={onClose} title="收起 AI 助手" aria-label="收起">×</button>

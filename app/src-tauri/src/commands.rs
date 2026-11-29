@@ -444,12 +444,22 @@ impl AppState {
         }
         // A bookcase tree or a big ZIM takes a while to turn into titles;
         // both are read again only when the source itself changed.
+        // The cache stores folded keys (t2s/variants) and the title rules, so
+        // it must also expire when INDEX_VERSION changes; the data version
+        // alone does not change when the program's folding tables do.
         let stamp = match lib.kind.as_str() {
-            "zim" => zim_version(&lib.source).ok().map(|v| format!("zim:{v}")),
-            "cbeta" | "html" => self
-                .bookcase_of(lib)
+            "zim" => zim_version(&lib.source)
                 .ok()
-                .map(|bc| format!("{}:{}:{}", lib.kind, bc.data_version(), lib.tree)),
+                .map(|v| format!("zim:{v}:v{}", smart_library_core::search::INDEX_VERSION)),
+            "cbeta" | "html" => self.bookcase_of(lib).ok().map(|bc| {
+                format!(
+                    "{}:{}:{}:v{}",
+                    lib.kind,
+                    bc.data_version(),
+                    lib.tree,
+                    smart_library_core::search::INDEX_VERSION
+                )
+            }),
             _ => None,
         };
         if let Some(stamp) = &stamp {

@@ -225,10 +225,15 @@ fn main() {
             let prefix = args.get(3).filter(|a| !a.starts_with("--")).map(|s| s.as_str()).unwrap_or("XML/");
             let flag = |name: &str| args.iter().position(|a| a == name).and_then(|p| args.get(p + 1));
             let every = flag("--every").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
-            if args.iter().any(|a| a == "--render") {
-                cmd_render_check(&bc, prefix, every);
+            let failures = if args.iter().any(|a| a == "--render") {
+                cmd_render_check(&bc, prefix, every)
             } else {
-                cmd_volumes(&bc, prefix, flag("--out").map(|s| s.as_str()), every, args.iter().any(|a| a == "--keep-mulu"));
+                cmd_volumes(&bc, prefix, flag("--out").map(|s| s.as_str()), every, args.iter().any(|a| a == "--keep-mulu"))
+            };
+            // The extraction regression must fail loudly: diff_extract only sees
+            // the files that were written, so a silent exit 0 hides lost volumes.
+            if failures > 0 {
+                std::process::exit(1);
             }
         }
         _ => {
@@ -837,7 +842,7 @@ fn cmd_text(bc: &Bookcase, target: &str, juan: Option<&str>, punct: bool) {
 /// Extract many volumes: report failures and timing; with `--out`, write
 /// `{stem}.text.txt`, `{stem}.plain.txt`, `{stem}.linemap.json` in the same
 /// format as `tools/ref_extract.py --golden` for `tools/diff_extract.py`.
-fn cmd_volumes(bc: &Bookcase, prefix: &str, out: Option<&str>, every: usize, keep_mulu: bool) {
+fn cmd_volumes(bc: &Bookcase, prefix: &str, out: Option<&str>, every: usize, keep_mulu: bool) -> usize {
     let mut paths: Vec<String> = bc
         .source
         .list()
@@ -855,6 +860,7 @@ fn cmd_volumes(bc: &Bookcase, prefix: &str, out: Option<&str>, every: usize, kee
     let start = std::time::Instant::now();
     let (mut ok, mut chars, mut no_lines) = (0usize, 0usize, Vec::new());
     let mut failed: Vec<String> = Vec::new();
+    let mut write_failed = 0usize;
     let (mut anchors_ok, mut anchors_bad) = (0usize, Vec::<String>::new());
     for p in &paths {
         let res = match (keep_mulu, bc.source.read(p)) {
@@ -921,6 +927,7 @@ fn cmd_volumes(bc: &Bookcase, prefix: &str, out: Option<&str>, every: usize, kee
                         .and(w("linemap.json", &json))
                     {
                         eprintln!("error writing {}: {}", base.display(), e);
+                        write_failed += 1;
                     }
                 }
             }
@@ -946,11 +953,12 @@ fn cmd_volumes(bc: &Bookcase, prefix: &str, out: Option<&str>, every: usize, kee
     for p in no_lines.iter().take(10) {
         println!("    {}", p);
     }
+    failed.len() + write_failed
 }
 
 /// Render every volume to HTML and check that the renderer counts exactly the
 /// extraction's `plain` text, and that every image it refers to exists.
-fn cmd_render_check(bc: &Bookcase, prefix: &str, every: usize) {
+fn cmd_render_check(bc: &Bookcase, prefix: &str, every: usize) -> usize {
     use smart_library_core::render::{render_volume, RenderOptions};
     let mut paths: Vec<String> = bc
         .source
@@ -999,4 +1007,5 @@ fn cmd_render_check(bc: &Bookcase, prefix: &str, every: usize) {
     for m in missing.iter().take(10) {
         println!("  MISSING {}", m);
     }
+    bad.len() + missing.len()
 }
