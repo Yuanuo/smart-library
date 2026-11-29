@@ -344,11 +344,14 @@ function queueDiskSave(snapshot) {
   })();
 }
 
+const pendingUi = new Map(); // key -> value (undefined = delete), awaiting debounced disk save
+
 function scheduleUiDiskSave() {
   clearTimeout(uiSaveTimer);
   uiSaveTimer = setTimeout(() => {
     uiSaveTimer = null;
-    queueDiskSave($state.snapshot(settings));
+    pendingUi.clear();
+    queueDiskSave(untrack(() => $state.snapshot(settings)));
   }, 150);
 }
 
@@ -379,6 +382,8 @@ export function setUi(key, value, { migrate = false } = {}) {
   if (!hydrated) {
     const prev = preHydrateUi.get(key);
     if (!migrate || !prev) preHydrateUi.set(key, { value, migrate });
+  } else {
+    pendingUi.set(key, value);
   }
   const snapshot = untrack(() => $state.snapshot(settings));
   writeLocalCache(snapshot);
@@ -407,6 +412,18 @@ export function initSettings() {
     const normalized = normalize(incoming);
     const serialized = JSON.stringify(normalized);
     if (serialized === lastSavedJson || serialized === JSON.stringify($state.snapshot(settings))) return;
+    if (pendingUi.size > 0) {
+      for (const [k, v] of pendingUi) {
+        if (v === undefined) delete normalized.ui[k];
+        else normalized.ui[k] = v;
+      }
+      lastSavedJson = serialized;
+      Object.assign(settings, normalized);
+      writeLocalCache(normalized);
+      apply();
+      scheduleUiDiskSave();
+      return;
+    }
     lastSavedJson = serialized;
     Object.assign(settings, normalized);
     writeLocalCache(normalized);
