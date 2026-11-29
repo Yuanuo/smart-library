@@ -223,6 +223,13 @@
               </div>
             </div>
           {/if}
+          <div class="row">
+            <span class="lab">别名</span>
+            <div class="field">
+              <ChipInput bind:values={aliases} placeholder="这个节点的其他名字，可多个，如 简称、旧称" />
+              <p class="muted hint">标题快搜和全文搜索里输入别名都能找到这个节点（在全文搜索中也会作用于子节点）。</p>
+            </div>
+          </div>
           <div class="row" onfocusin={loadSuggestions}>
             <span class="lab">{TAGS_DIM[1]}</span>
             <div class="field">
@@ -243,13 +250,6 @@
                   {/if}
                 </div>
               {/if}
-            </div>
-          </div>
-          <div class="row">
-            <span class="lab">别名</span>
-            <div class="field">
-              <ChipInput bind:values={aliases} placeholder="这个节点的其他名字，可多个，如 简称、旧称" />
-              <p class="muted hint">标题快搜和全文搜索里输入别名都能找到这个节点（在全文搜索中也会作用于子节点）。</p>
             </div>
           </div>
         </fieldset>
