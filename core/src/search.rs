@@ -763,34 +763,16 @@ fn build_query(f: &Fields, q: &str, mode: MatchMode) -> Result<Box<dyn Query>, S
             Ok(Box::new(BooleanQuery::new(clauses)))
         }
         MatchMode::Phrase => {
-            // consecutive non-single terms form phrases; a single-char run
-            // (only next to a symbol or a Latin word) is required on its own
-            let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-            let mut group: Vec<Term> = Vec::new();
-            let flush = |group: &mut Vec<Term>, clauses: &mut Vec<(Occur, Box<dyn Query>)>| {
-                match group.len() {
-                    0 => {}
-                    1 => clauses.push((
-                        Occur::Must,
-                        Box::new(TermQuery::new(group.pop().unwrap(), IndexRecordOption::WithFreqs)),
-                    )),
-                    _ => clauses.push((Occur::Must, Box::new(PhraseQuery::new(std::mem::take(group))))),
-                }
-            };
-            for t in &terms {
-                if t.kind == TermKind::Single {
-                    flush(&mut group, &mut clauses);
-                    clauses.push((Occur::Must, tq(t)));
-                } else {
-                    group.push(term_of(t));
-                }
-            }
-            flush(&mut group, &mut clauses);
-            if clauses.len() == 1 {
-                Ok(clauses.pop().unwrap().1)
-            } else {
-                Ok(Box::new(BooleanQuery::new(clauses)))
-            }
+            // Punctuation and break characters do not add a position, so all
+            // query terms are consecutive in the index and form one phrase.
+            // Singles must use `body` here (`body1` has no positions); keeping
+            // them as separate `TermQuery`s would turn 「佛○法」 into
+            // 「佛 AND 法」 and match nearly every volume.
+            let phrase: Vec<Term> = terms
+                .iter()
+                .map(|t| Term::from_field_text(f.body, &t.text))
+                .collect();
+            Ok(Box::new(PhraseQuery::new(phrase)))
         }
     }
 }
@@ -821,6 +803,13 @@ pub fn locate(vt: &VolumeText, query: &str, mode: MatchMode) -> Vec<Occurrence> 
         buf.clear();
         analyzer::fold(c, &mut buf);
         for f in buf.chars() {
+            // The index never stores punctuation or break characters, and
+            // `match_key` drops them too; drop them here as well so a phrase
+            // like `妙法○蓮華` can be located in the same text. Keep
+            // `INDEX_GAP` (omitted ZIM headings), which must stop a phrase.
+            if !analyzer::is_match_char(f) && f != analyzer::INDEX_GAP {
+                continue;
+            }
             hay.push(f);
             hay_idx.push(i);
         }
@@ -1059,6 +1048,42 @@ mod tests {
         assert_eq!(books(&idx.search(&req).unwrap()), vec!["T0001_1"]);
         req.query = "比丘他念".to_string();
         assert_eq!(idx.search(&req).unwrap().total_volumes, 0);
+    }
+
+    #[test]
+    fn phrase_keeps_break_characters_transparent_for_query_and_locate() {
+        let mut src = MemSource::new();
+        src.add("index.xml", "<metadata><version>0.9.5.0</version><date>2025-04-26</date></metadata>");
+        src.add("bookdata.txt", encode_utf16le_bom("T,1,【大】,大正新脩大藏經,Taisho\n"));
+        src.add(
+            "catalog.txt",
+            "T , 法華部類 , 法華部 , 09 , 0262 , 1 , 妙法蓮華經 , 鳩摩羅什譯\n",
+        );
+        let nav = r#"<html><body><nav type="catalog"><span>x</span></nav></body></html>"#;
+        src.add("menu_nav.xhtml", r#"<html><body><nav type="catalog"><navlink href="simple_nav.xhtml">s</navlink></nav></body></html>"#);
+        for n in ["simple_nav.xhtml", "advance_nav.xhtml", "bulei_nav.xhtml"] {
+            src.add(n, nav);
+        }
+        src.add("spine.txt", "");
+        src.add(
+            "XML/T/T09/T09n0262_001.xml",
+            vol(r#"<p><lb n="0001a01" ed="T"/>妙法○蓮華，self-esteem。</p>"#),
+        );
+        let bc = Bookcase::open(Box::new(src)).unwrap();
+        let dir = tempdir::Dir::new();
+        SearchIndex::build(&bc, dir.path(), &Overlay::default(), |_, _| {}).unwrap();
+        let idx = SearchIndex::open(dir.path()).unwrap();
+
+        let mut req = SearchRequest::new("妙法○蓮華");
+        req.mode = MatchMode::Phrase;
+        let r = idx.search(&req).unwrap();
+        assert_eq!(books(&r), vec!["T0262_1"]);
+        req.query = "self-esteem".to_string();
+        assert_eq!(books(&idx.search(&req).unwrap()), vec!["T0262_1"]);
+
+        let vt = bc.volume_text(&r.hits[0].path).unwrap();
+        assert!(!locate(&vt, "妙法○蓮華", MatchMode::Phrase).is_empty());
+        assert!(!locate(&vt, "self-esteem", MatchMode::Phrase).is_empty());
     }
 
     #[test]

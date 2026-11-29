@@ -115,12 +115,19 @@ impl Source for DirSource {
     }
 
     fn list(&self) -> Vec<String> {
-        fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+        fn walk(dir: &Path, base: &Path, depth: usize, out: &mut Vec<String>) {
+            if depth > crate::folder::MAX_DIR_DEPTH {
+                return;
+            }
             if let Ok(rd) = fs::read_dir(dir) {
                 for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
                     let p = entry.path();
-                    if p.is_dir() {
-                        walk(&p, base, out);
+                    if ft.is_dir() {
+                        walk(&p, base, depth + 1, out);
                     } else if let Ok(rel) = p.strip_prefix(base) {
                         out.push(rel.to_string_lossy().replace('\\', "/"));
                     }
@@ -128,7 +135,7 @@ impl Source for DirSource {
             }
         }
         let mut out = Vec::new();
-        walk(&self.root, &self.root, &mut out);
+        walk(&self.root, &self.root, 0, &mut out);
         out
     }
 }

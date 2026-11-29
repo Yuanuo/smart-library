@@ -284,6 +284,10 @@ pub struct FolderLibrary {
 /// What the program keeps inside a library folder itself (hidden from the tree and the index).
 pub const SIDECAR_DIR: &str = ".smart-library";
 
+/// Deepest folder nesting the walkers follow. Guards recursive walks against
+/// hostile or damaged trees (and long junction chains) overflowing the stack.
+pub const MAX_DIR_DEPTH: usize = 128;
+
 /// The file next to `trash/` that remembers where each trashed entry came from,
 /// so it can be put back. It is only an index: a missing or damaged file loses
 /// the original folders, not the trashed data, which is still on disk.
@@ -407,18 +411,21 @@ impl FolderLibrary {
     /// Every file that passes the filter, in path order. Links are not followed.
     pub fn files(&self) -> Vec<FolderFile> {
         let mut out = Vec::new();
-        fn walk(lib: &FolderLibrary, rel: &str, out: &mut Vec<FolderFile>) {
+        fn walk(lib: &FolderLibrary, rel: &str, depth: usize, out: &mut Vec<FolderFile>) {
+            if depth > MAX_DIR_DEPTH {
+                return;
+            }
             let Ok(list) = lib.children(rel) else { return };
             for e in list {
                 if e.is_dir {
-                    walk(lib, &e.rel, out);
+                    walk(lib, &e.rel, depth + 1, out);
                 } else {
                     let size = lib.abs(&e.rel).ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
                     out.push(FolderFile { rel: e.rel, name: e.name, title: e.title, size });
                 }
             }
         }
-        walk(self, "", &mut out);
+        walk(self, "", 0, &mut out);
         out
     }
 
@@ -837,16 +844,19 @@ impl FolderLibrary {
     /// Every folder below the root, as paths, in order (to pick a place to move to).
     pub fn dirs(&self) -> Vec<String> {
         let mut out = Vec::new();
-        fn walk(lib: &FolderLibrary, rel: &str, out: &mut Vec<String>) {
+        fn walk(lib: &FolderLibrary, rel: &str, depth: usize, out: &mut Vec<String>) {
+            if depth > MAX_DIR_DEPTH {
+                return;
+            }
             let Ok(list) = lib.children(rel) else { return };
             for e in list.into_iter().filter(|e| e.is_dir) {
                 out.push(e.rel.clone());
                 if out.len() < 5000 {
-                    walk(lib, &e.rel, out);
+                    walk(lib, &e.rel, depth + 1, out);
                 }
             }
         }
-        walk(self, "", &mut out);
+        walk(self, "", 0, &mut out);
         out
     }
 

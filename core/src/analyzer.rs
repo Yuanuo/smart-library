@@ -358,13 +358,19 @@ pub fn unigrams(text: &str) -> Vec<Unigram> {
         .collect()
 }
 
+/// True for folded characters that take part in matching (CJK and word chars).
+/// Punctuation, whitespace and break characters (`○ △ - /` …) do not.
+pub fn is_match_char(c: char) -> bool {
+    matches!(classify(c), Class::Cjk | Class::Word)
+}
+
 /// The query-side view of a text: the folded chars that matter for matching
 /// (CJK and word chars), used to find hit positions inside a volume.
 pub fn match_key(text: &str) -> Vec<char> {
     folded_chars(text)
         .into_iter()
         .map(|(c, _, _)| c)
-        .filter(|c| matches!(classify(*c), Class::Cjk | Class::Word))
+        .filter(|c| is_match_char(*c))
         .collect()
 }
 
@@ -451,5 +457,8 @@ mod tests {
         let u: Vec<String> = unigrams("如是，No妙").into_iter().map(|u| u.text).collect();
         assert_eq!(u, vec!["如", "是", "妙"]);
         assert_eq!(match_key("如是，Ｎｏ 妙"), vec!['如', '是', 'n', 'o', '妙']);
+        // Break characters are not part of the matching key.
+        assert_eq!(match_key("妙法○蓮華"), vec!['妙', '法', '莲', '华']);
+        assert_eq!(match_key("self-esteem"), "selfesteem".chars().collect::<Vec<_>>());
     }
 }

@@ -94,6 +94,11 @@ fn collect_text(e: &Element, buf: &mut String) {
 
 const VOID: [&str; 6] = ["meta", "br", "img", "link", "hr", "input"];
 
+/// Deepest element nesting that is kept. Deeper start tags are ignored (their
+/// children attach to the last kept element), so a hostile document cannot
+/// overflow the stack in `text`, `find_descendant`, `Drop` or the renderers.
+pub const MAX_DEPTH: usize = 256;
+
 /// Parse into a synthetic root element named `#root`.
 pub fn parse(input: &str) -> Element {
     let mut stack: Vec<Element> = vec![Element {
@@ -148,9 +153,12 @@ pub fn parse(input: &str) -> Element {
                     };
                     if self_closing || VOID.contains(&name.as_str()) {
                         stack.last_mut().unwrap().children.push(Node::Element(el));
-                    } else {
+                    } else if stack.len() <= MAX_DEPTH {
                         stack.push(el);
                     }
+                    // beyond MAX_DEPTH the start tag is dropped: its children
+                    // become siblings of the last kept element, keeping both
+                    // the tree and every recursive walk shallow.
                 }
             }
             i = end + 1;
@@ -317,5 +325,29 @@ mod tests {
     #[test]
     fn unescapes_entities() {
         assert_eq!(unescape("a &lt; b &#x4E00; &#20108; &foo; &"), "a < b 一 二 &foo; &");
+    }
+
+    #[test]
+    fn deep_nesting_is_flattened_at_the_limit() {
+        let input = format!(
+            "{}深{}",
+            "<div>".repeat(20_000),
+            "</div>".repeat(20_000)
+        );
+        let root = parse(&input);
+        // Walking the tree must stay shallow (and must not recurse 20k levels).
+        let mut max_depth = 0usize;
+        let mut stack = vec![(&root, 0usize)];
+        while let Some((el, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
+            for child in &el.children {
+                if let Node::Element(child) = child {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        assert!(max_depth <= MAX_DEPTH);
+        // Content below the cut is still present, attached to the last kept node.
+        assert!(root.text().contains('深'));
     }
 }

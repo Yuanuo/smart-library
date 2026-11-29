@@ -270,9 +270,20 @@ mod tests {
         let handle = thread::spawn(move || {
             for idx in 0..2 {
                 let (mut sock, _) = listener.accept().unwrap();
+                // A single read may stop in the middle of the headers.
+                let mut raw = Vec::new();
                 let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
+                loop {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
                 assert!(req.contains("Authorization: Bearer tok123"));
                 if idx == 0 {
                     let body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;

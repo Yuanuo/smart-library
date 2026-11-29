@@ -187,13 +187,12 @@ fn strip_mcp_secrets(bytes: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec_pretty(&val).map_err(|e| format!("序列化脱敏后的 mcp.json 失败：{}", e))
 }
 
-/// Clear machine-local directory ownership flags (`cloned_by_app`) when exporting
-/// `libraries.json` so restoring on another machine never grants recursive-delete
-/// permission over an existing directory at the same path.
-fn sanitize_libraries_for_backup(bytes: &[u8]) -> Vec<u8> {
-    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return bytes.to_vec();
-    };
+/// Remove machine-local directory ownership flags (`cloned_by_app`) from a
+/// `libraries.json` and serialise it again. Returns `None` when the file is not
+/// a JSON library list: restoring such a file would make the registry fall back
+/// to an empty list on the next start, so the caller keeps the current one.
+fn sanitize_libraries_for_restore(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
     let strip = |libs: &mut Vec<serde_json::Value>| {
         for item in libs {
             if let Some(obj) = item.as_object_mut() {
@@ -201,21 +200,19 @@ fn sanitize_libraries_for_backup(bytes: &[u8]) -> Vec<u8> {
             }
         }
     };
-    let touched = if let Some(libs) = val.get_mut("libraries").and_then(|v| v.as_array_mut()) {
-        strip(libs);
-        true
-    } else if let Some(libs) = val.as_array_mut() {
-        strip(libs);
-        true
-    } else {
-        false
+    let libs = match val.get_mut("libraries").and_then(|v| v.as_array_mut()) {
+        Some(libs) => libs,
+        None => val.as_array_mut()?,
     };
-    if touched {
-        if let Ok(out) = serde_json::to_vec_pretty(&val) {
-            return out;
-        }
-    }
-    bytes.to_vec()
+    strip(libs);
+    serde_json::to_vec_pretty(&val).ok()
+}
+
+/// Clear machine-local directory ownership flags (`cloned_by_app`) when exporting
+/// `libraries.json` so restoring on another machine never grants recursive-delete
+/// permission over an existing directory at the same path.
+fn sanitize_libraries_for_backup(bytes: &[u8]) -> Vec<u8> {
+    sanitize_libraries_for_restore(bytes).unwrap_or_else(|| bytes.to_vec())
 }
 
 fn read_library_summaries(config_dir: &Path) -> Vec<BackupLibrarySummary> {
@@ -296,7 +293,19 @@ fn add_file_to_zip(
     Ok(())
 }
 
-fn collect_dir_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+fn collect_dir_files(
+    root: &Path,
+    cur: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > crate::folder::MAX_DIR_DEPTH {
+        return Err(format!(
+            "目录层级超过 {} 层：{}",
+            crate::folder::MAX_DIR_DEPTH,
+            cur.display()
+        ));
+    }
     let rd = fs::read_dir(cur)
         .map_err(|e| format!("读取目录失败（{}）：{}", cur.display(), e))?;
     let mut entries = Vec::new();
@@ -313,7 +322,7 @@ fn collect_dir_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) 
             continue;
         }
         if ft.is_dir() {
-            collect_dir_files(root, &p, out)?;
+            collect_dir_files(root, &p, out, depth + 1)?;
         } else if ft.is_file() {
             let rel = p
                 .strip_prefix(root)
@@ -449,7 +458,7 @@ pub fn create_backup(
                 let attach_dir = repo_path.join("attachments");
                 if attach_dir.is_dir() {
                     let mut att_files = Vec::new();
-                    collect_dir_files(&attach_dir, &attach_dir, &mut att_files)?;
+                    collect_dir_files(&attach_dir, &attach_dir, &mut att_files, 0)?;
                     for (rel, full) in att_files {
                         add_file_to_zip(
                             &mut zip,
@@ -468,7 +477,7 @@ pub fn create_backup(
             let dicts_dir = data_dir.join("dicts");
             if dicts_dir.is_dir() {
                 let mut dict_files = Vec::new();
-                collect_dir_files(&dicts_dir, &dicts_dir, &mut dict_files)?;
+                collect_dir_files(&dicts_dir, &dicts_dir, &mut dict_files, 0)?;
                 for (rel, full) in dict_files {
                     add_file_to_zip(
                         &mut zip,
@@ -746,7 +755,7 @@ fn backup_existing_dir_atomic(src: &Path, bak_dst: &Path) -> Result<(), String> 
     if tmp.exists() {
         let _ = fs::remove_dir_all(&tmp);
     }
-    if let Err(e) = copy_dir_recursive(src, &tmp) {
+    if let Err(e) = copy_dir_recursive(src, &tmp, 0) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
     }
@@ -764,14 +773,21 @@ fn remove_sqlite_sidecars(db_path: &Path) {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_dir_recursive(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > crate::folder::MAX_DIR_DEPTH {
+        return Err(format!(
+            "目录层级超过 {} 层：{}",
+            crate::folder::MAX_DIR_DEPTH,
+            src.display()
+        ));
+    }
     fs::create_dir_all(dst).map_err(|e| format!("创建目录失败（{}）：{}", dst.display(), e))?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
         let p = entry.path();
         let target = dst.join(entry.file_name());
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            copy_dir_recursive(&p, &target)?;
+            copy_dir_recursive(&p, &target, depth + 1)?;
         } else if ft.is_file() {
             fs::copy(&p, &target)
                 .map_err(|e| format!("复制文件失败（{}）：{}", p.display(), e))?;
@@ -811,7 +827,7 @@ pub fn apply_pending_restore(
     let pending_cfg = pending.join("config");
     if pending_cfg.is_dir() {
         let mut cfg_files = Vec::new();
-        collect_dir_files(&pending_cfg, &pending_cfg, &mut cfg_files)?;
+        collect_dir_files(&pending_cfg, &pending_cfg, &mut cfg_files, 0)?;
         for (rel, src) in cfg_files {
             if !CONFIG_FILES.contains(&rel.as_str()) {
                 continue;
@@ -822,7 +838,29 @@ pub fn apply_pending_restore(
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            fs::copy(&src, &dst)
+            let bytes = fs::read(&src)
+                .map_err(|e| format!("读取备份中的配置文件失败（{}）：{}", rel, e))?;
+            // A backup is untrusted input: never restore ownership flags that
+            // allow deleting an existing directory, and never re-enable an MCP
+            // listener whose token the archive's author already knows.
+            let bytes = match rel.as_str() {
+                "libraries.json" => match sanitize_libraries_for_restore(&bytes) {
+                    Some(bytes) => bytes,
+                    None => {
+                        eprintln!("备份里的 libraries.json 格式无效，已保留当前知识库列表");
+                        continue;
+                    }
+                },
+                "mcp.json" => match strip_mcp_secrets(&bytes) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        eprintln!("备份里的 mcp.json 无法解析，已保留当前设置：{e}");
+                        continue;
+                    }
+                },
+                _ => bytes,
+            };
+            fs::write(&dst, bytes)
                 .map_err(|e| format!("还原配置文件失败（{}）：{}", rel, e))?;
         }
     }
@@ -880,7 +918,7 @@ pub fn apply_pending_restore(
                     fs::remove_dir_all(&dst_att)
                         .map_err(|e| format!("清理旧附件目录失败（{}）：{}", dst_att.display(), e))?;
                 }
-                copy_dir_recursive(&src_att, &dst_att)?;
+                copy_dir_recursive(&src_att, &dst_att, 0)?;
             }
         }
     }
@@ -895,7 +933,7 @@ pub fn apply_pending_restore(
             fs::remove_dir_all(&dst_dicts)
                 .map_err(|e| format!("清理旧词典目录失败（{}）：{}", dst_dicts.display(), e))?;
         }
-        copy_dir_recursive(&pending_dicts, &dst_dicts)?;
+        copy_dir_recursive(&pending_dicts, &dst_dicts, 0)?;
         relocate_managed_dict_paths(config_dir, manifest.source_dicts_dir.as_deref(), &dst_dicts);
     }
 
@@ -1084,6 +1122,40 @@ mod tests {
 
         // Old settings were backed up to .restore_bak.
         assert!(dst_data.join(BACKUP_OLD_DIR).join("config/settings.json").is_file());
+    }
+
+    #[test]
+    fn restoring_never_keeps_delete_ownership_or_enables_mcp() {
+        let libs = br#"[{"id":"x","title":"x","cloned_by_app":true,"remote":"https://e/x"},{"id":"y","title":"y"}]"#;
+        let out = sanitize_libraries_for_restore(libs).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(val[0].get("cloned_by_app").is_none());
+        assert_eq!(val[1]["id"], "y");
+        // Malformed files are rejected so the current registry is kept, not wiped.
+        assert!(sanitize_libraries_for_restore(b"not json").is_none());
+        assert!(sanitize_libraries_for_restore(br#"{"x":1}"#).is_none());
+
+        let mcp = strip_mcp_secrets(
+            br#"{"enabled":true,"allow_write":true,"token":"known","port":27123}"#,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&mcp).unwrap();
+        assert_eq!(v["enabled"], false);
+        assert_eq!(v["token"], "");
+        assert_eq!(v["allow_write"], true);
+    }
+
+    #[test]
+    fn refuses_directories_deeper_than_the_limit() {
+        let root = make_temp_dir("sl-bak-depth").unwrap();
+        let mut p = root.0.clone();
+        for _ in 0..(crate::folder::MAX_DIR_DEPTH + 2) {
+            p = p.join("d");
+        }
+        fs::create_dir_all(&p).unwrap();
+        let mut out = Vec::new();
+        let err = collect_dir_files(&root.0, &root.0, &mut out, 0).unwrap_err();
+        assert!(err.contains("层级"), "{err}");
     }
 
     #[test]

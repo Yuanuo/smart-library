@@ -589,6 +589,11 @@ fn legacy_manifest(names: &[String], title: &str) -> Option<Value> {
     let mut found = 0;
     for name in names {
         let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty() && *p != "__MACOSX").collect();
+        // A zip can name an entry with thousands of `x/` segments; building
+        // (and later serialising) that tree recursively would overflow.
+        if parts.len() > crate::folder::MAX_DIR_DEPTH {
+            continue;
+        }
         let Some((last, dirs)) = parts.split_last() else { continue };
         let is_dir = name.ends_with('/');
         let mut cur = &mut root;
@@ -971,7 +976,15 @@ pub fn export_folder_dir(
         entries: &mut Vec<(std::path::PathBuf, String, String)>,
         seen_dst: &mut HashSet<String>,
         empty_dirs: &mut Vec<String>,
+        depth: usize,
     ) -> Result<(), String> {
+        if depth > crate::folder::MAX_DIR_DEPTH {
+            return Err(format!(
+                "目录层级超过 {} 层，无法导出：{}",
+                crate::folder::MAX_DIR_DEPTH,
+                dir.display()
+            ));
+        }
         let mut items: Vec<_> = std::fs::read_dir(dir)
             .map_err(|e| format!("{}: {}", dir.display(), e))?
             .flatten()
@@ -987,7 +1000,7 @@ pub fn export_folder_dir(
             has_any = true;
             let src_rel = if src_prefix.is_empty() { name.clone() } else { format!("{}/{}", src_prefix, name) };
             if ft.is_dir() {
-                walk_dir(&e.path(), &src_rel, strip, entries, seen_dst, empty_dirs)?;
+                walk_dir(&e.path(), &src_rel, strip, entries, seen_dst, empty_dirs, depth + 1)?;
             } else if ft.is_file() {
                 let dst_rel = strip_rel_prefix(&src_rel, strip);
                 if seen_dst.insert(dst_rel.clone()) {
@@ -1009,7 +1022,7 @@ pub fn export_folder_dir(
     let mut empty_dirs: Vec<String> = Vec::new();
 
     if is_whole {
-        walk_dir(&folder.root, "", "", &mut entries, &mut seen_dst, &mut empty_dirs)?;
+        walk_dir(&folder.root, "", "", &mut entries, &mut seen_dst, &mut empty_dirs, 0)?;
     } else {
         let picked = drop_nested_rels(rels);
         if picked.is_empty() {
@@ -1024,7 +1037,7 @@ pub fn export_folder_dir(
         for rel in &picked {
             let abs = folder.abs(rel)?;
             if abs.is_dir() {
-                walk_dir(&abs, rel, &strip, &mut entries, &mut seen_dst, &mut empty_dirs)?;
+                walk_dir(&abs, rel, &strip, &mut entries, &mut seen_dst, &mut empty_dirs, 0)?;
             } else if abs.is_file() {
                 let dst_rel = strip_rel_prefix(rel, &strip);
                 if seen_dst.insert(dst_rel.clone()) {
@@ -1268,12 +1281,19 @@ pub fn import_dir_into_notes(
     let folder = crate::folder::FolderLibrary::open(&tmp, filter)?;
 
     // Copy all attachments into the target internal library's attachment store
-    fn walk_attachments(dir: &Path, attach: &mut AttachFn<'_>) -> Result<(), String> {
+    fn walk_attachments(dir: &Path, attach: &mut AttachFn<'_>, depth: usize) -> Result<(), String> {
+        if depth > crate::folder::MAX_DIR_DEPTH {
+            return Err(format!(
+                "附件目录层级超过 {} 层：{}",
+                crate::folder::MAX_DIR_DEPTH,
+                dir.display()
+            ));
+        }
         let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
         for e in rd.flatten() {
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
-                walk_attachments(&e.path(), attach)?;
+                walk_attachments(&e.path(), attach, depth + 1)?;
             } else if ft.is_file() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 if crate::attach::is_name(&name) {
@@ -1284,7 +1304,7 @@ pub fn import_dir_into_notes(
         }
         Ok(())
     }
-    walk_attachments(&tmp.join(crate::folder::SIDECAR_DIR).join("attachments"), attach)?;
+    walk_attachments(&tmp.join(crate::folder::SIDECAR_DIR).join("attachments"), attach, 0)?;
 
     fn import_folder_children(
         folder: &crate::folder::FolderLibrary,
@@ -1293,7 +1313,15 @@ pub fn import_dir_into_notes(
         parent: Option<i64>,
         n: &mut usize,
         props: &mut dyn FnMut(i64, &Dims),
+        depth: usize,
     ) -> Result<(), String> {
+        if depth > crate::folder::MAX_DIR_DEPTH {
+            return Err(format!(
+                "目录层级超过 {} 层，无法导入：{}",
+                crate::folder::MAX_DIR_DEPTH,
+                rel
+            ));
+        }
         for e in folder.children(rel)? {
             if e.is_dir {
                 let dir_title = if e.title.trim().is_empty() { e.name.as_str() } else { e.title.as_str() };
@@ -1305,7 +1333,7 @@ pub fn import_dir_into_notes(
                         props(id, &cleaned);
                     }
                 }
-                import_folder_children(folder, &e.rel, store, Some(id), n, props)?;
+                import_folder_children(folder, &e.rel, store, Some(id), n, props, depth + 1)?;
             } else {
                 let fallback_title = match crate::folder::EditKind::of(&e.name) {
                     Some(crate::folder::EditKind::MindMap) => e.name.strip_suffix(".map.json").unwrap_or(&e.name),
@@ -1356,7 +1384,7 @@ pub fn import_dir_into_notes(
             parent = Some(store.create(parent, &pkg.title(), "")?);
             n += 1;
         }
-        import_folder_children(&folder, "", store, parent, &mut n, props)
+        import_folder_children(&folder, "", store, parent, &mut n, props, 0)
     })();
     match done {
         Ok(()) => store.commit()?,

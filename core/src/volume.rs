@@ -232,6 +232,11 @@ fn named_entity(name: &str) -> Option<char> {
     })
 }
 
+/// Deepest element nesting that is kept; deeper elements are flattened so a
+/// hostile volume cannot overflow the stack in the renderer or when the tree
+/// is dropped.
+const MAX_XML_DEPTH: usize = 256;
+
 /// Parse the whole document into a tree; returns the root element.
 fn parse_tree(xml: &str) -> Result<Elem, String> {
     let mut reader = NsReader::from_str(xml);
@@ -241,6 +246,8 @@ fn parse_tree(xml: &str) -> Result<Elem, String> {
         attrs: Vec::new(),
         children: Vec::new(),
     }];
+    // Number of currently-open elements beyond MAX_XML_DEPTH that were dropped.
+    let mut skipped = 0usize;
     loop {
         let pos = reader.buffer_position();
         let (res, ev) = reader
@@ -248,14 +255,24 @@ fn parse_tree(xml: &str) -> Result<Elem, String> {
             .map_err(|e| format!("XML error at byte {}: {}", pos, e))?;
         match ev {
             Event::Start(e) => {
-                let el = new_elem(ns_of(&res), &e)?;
-                stack.push(el);
+                if skipped > 0 {
+                    skipped += 1;
+                } else if stack.len() > MAX_XML_DEPTH {
+                    skipped = 1;
+                } else {
+                    let el = new_elem(ns_of(&res), &e)?;
+                    stack.push(el);
+                }
             }
             Event::Empty(e) => {
                 let el = new_elem(ns_of(&res), &e)?;
                 stack.last_mut().unwrap().children.push(Node::Elem(el));
             }
             Event::End(_) => {
+                if skipped > 0 {
+                    skipped -= 1;
+                    continue;
+                }
                 if stack.len() < 2 {
                     return Err(format!("unbalanced end tag at byte {}", pos));
                 }
@@ -935,6 +952,17 @@ mod tests {
         let golden = golden_lines(T0004_LINES);
         assert_eq!(v.lines.len(), golden.len());
         assert_eq!(v.lines, golden);
+    }
+
+    #[test]
+    fn deeply_nested_volume_is_flattened_without_overflow() {
+        let body = format!(
+            "{}<lb n=\"0001a01\" ed=\"T\"/>深{}",
+            "<div>".repeat(20_000),
+            "</div>".repeat(20_000)
+        );
+        let v = extract_volume(&wrap(&body)).unwrap();
+        assert!(v.plain.contains('深'));
     }
 
     #[test]
