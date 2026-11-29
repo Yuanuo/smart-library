@@ -877,12 +877,12 @@
     const un2 = api.onIndexDone((d) => {
       delete progress[d.lib];
       const l = libraries.find((x) => x.id === d.lib);
-      if (d.ok) push(
-        "notice",
-        `${l?.title ?? d.lib}：${d.message}`,
-        d.issues > 0 ? [{ label: "查看索引报告", onClick: () => openIndexDialog(d.lib, "report") }] : [],
-      );
-      else error = `${l?.title ?? d.lib}：${d.message}`;
+      // Success is silent: the left rail and progress popup already show the run.
+      // Only failures and skipped files are worth interrupting the reader.
+      if (!d.ok) error = `${l?.title ?? d.lib}：${d.message}`;
+      else if (d.issues > 0) push("notice", `${l?.title ?? d.lib}：${d.message}`, [
+        { label: "查看索引报告", onClick: () => openIndexDialog(d.lib, "report") },
+      ]);
       refresh();
     });
     let closing = false;
@@ -1565,7 +1565,7 @@
     onrules={propsLib?.kind === "folder" ? () => { const id = propsLib.id; propsDlg = null; openIndexDialog(id, "rules"); } : null}
     onrelink={propsLib && propsLib.kind !== "notes" ? () => { const lib = propsLib; propsDlg = null; relinkDialog = lib; } : null}
     onclose={() => (propsDlg = null)}
-    onsaved={(r) => (notice = r.updating ? "属性已保存，正在更新索引…" : "属性已保存。建立索引后才能用在搜索过滤里。")}
+    onsaved={(r) => (notice = r.updating ? "属性已保存。" : "属性已保存。建立索引后才能用在搜索过滤里。")}
   />
 {/if}
 
