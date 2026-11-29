@@ -785,12 +785,26 @@ impl FolderLibrary {
             return Err(format!("目标文件夹里已经有叫「{}」的文件或文件夹", name));
         }
         let src_dir = path.parent().unwrap_or(&self.root).to_path_buf();
-        std::fs::rename(&path, dest.join(name)).map_err(|e| format!("{}: {}", rel, e))?;
-        // Carry any `.meta.json` list entry from the old parent dir to the destination dir
-        if let Some(entry) = remove_list_meta_entry(&src_dir.join(DIR_META_FILE), name) {
-            if entry.keys().any(|k| k != "name") {
-                let _ = upsert_list_meta_entry(&dest.join(DIR_META_FILE), name, entry);
+        let src_meta = src_dir.join(DIR_META_FILE);
+        let dest_meta = dest.join(DIR_META_FILE);
+        let src_entry = peek_list_meta_entry_with_pos(&src_meta, name).map(|(v, _)| v);
+        let carry_entry = src_entry.as_ref().and_then(|v| v.as_object()).filter(|o| o.keys().any(|k| k != "name")).cloned();
+        if carry_entry.is_some() {
+            // Validate destination `.meta.json` before touching disk so corrupt JSON is never overwritten.
+            read_meta_object_strict(&dest_meta)?;
+        }
+        let dest_path = dest.join(name);
+        std::fs::rename(&path, &dest_path).map_err(|e| format!("{}: {}", rel, e))?;
+        // Carry any `.meta.json` list entry from the old parent dir to the destination dir.
+        // Write destination first; if that fails, roll back the rename so source metadata is never lost.
+        if let Some(entry) = carry_entry {
+            if let Err(e) = upsert_list_meta_entry(&dest_meta, name, entry) {
+                let _ = std::fs::rename(&dest_path, &path);
+                return Err(e);
             }
+            let _ = remove_list_meta_entry(&src_meta, name);
+        } else if src_entry.is_some() {
+            let _ = remove_list_meta_entry(&src_meta, name);
         }
         // the links of a note to its pictures are relative: they are written again for the new place
         let new_rel = if parent.is_empty() { name.to_string() } else { format!("{}/{}", parent, name) };
@@ -2159,22 +2173,28 @@ fn peek_list_meta_entry_with_pos(
     Some((list[idx].clone(), idx))
 }
 
+fn read_meta_object_strict(
+    meta_path: &Path,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    if !meta_path.exists() {
+        return Ok(serde_json::Map::new());
+    }
+    let text = std::fs::read_to_string(meta_path)
+        .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
+    let val = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| format!("{} 格式无效，已取消写入以避免覆盖原有配置：{}", meta_path.display(), e))?;
+    val.as_object()
+        .cloned()
+        .ok_or_else(|| format!("{} 格式无效（根节点必须是 JSON 对象），已取消写入", meta_path.display()))
+}
+
 fn insert_list_meta_entry_at(
     meta_path: &Path,
     name: &str,
     entry: serde_json::Value,
     pos: Option<usize>,
 ) -> Result<(), String> {
-    let mut root = if meta_path.exists() {
-        let text = std::fs::read_to_string(meta_path)
-            .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
-        serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
-    } else {
-        serde_json::Map::new()
-    };
+    let mut root = read_meta_object_strict(meta_path)?;
     let mut list = root
         .get("list")
         .and_then(|v| v.as_array())
@@ -2252,16 +2272,7 @@ fn upsert_list_meta_entry(
     name: &str,
     mut entry: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    let mut root = if meta_path.exists() {
-        let text = std::fs::read_to_string(meta_path)
-            .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
-        serde_json::from_str::<serde_json::Value>(&text)
-            .ok()
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default()
-    } else {
-        serde_json::Map::new()
-    };
+    let mut root = read_meta_object_strict(meta_path)?;
     let mut list = root
         .get("list")
         .and_then(|v| v.as_array())
@@ -3489,6 +3500,29 @@ mod tests {
         assert_eq!(r_a2.rel, "a 2.md");
         assert_eq!(lib.display_title("a 2.md"), "Display title");
         assert_eq!(lib.dir_meta_own_aliases("a 2.md"), vec!["别名一", "Alias A"]);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn move_to_rejects_corrupt_dest_meta_without_overwriting_or_losing_source_meta() {
+        let d = tmp("move-corrupt-meta");
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::create_dir_all(d.join("dst")).unwrap();
+        std::fs::write(d.join("src/a.md"), "hello\n").unwrap();
+        let corrupt = "{\n  \"list\": [{ \"name\": \"keep.md\", \"title\": \"保留\", }],\n}\n";
+        std::fs::write(d.join("dst").join(DIR_META_FILE), corrupt).unwrap();
+
+        let lib = FolderLibrary::open(&d, FolderFilter::default()).unwrap().with_writable(true);
+        lib.set_dir_meta_aliases("src/a.md", &["重要别名".into()]).unwrap();
+
+        let err = lib.move_to("src/a.md", "dst").expect_err("corrupt dest .meta.json must abort move");
+        assert!(err.contains("格式无效"), "unexpected err: {}", err);
+        // Source file and its metadata remain intact, and destination .meta.json was not overwritten.
+        assert!(d.join("src/a.md").is_file());
+        assert!(!d.join("dst/a.md").exists());
+        assert_eq!(lib.dir_meta_own_aliases("src/a.md"), vec!["重要别名"]);
+        assert_eq!(std::fs::read_to_string(d.join("dst").join(DIR_META_FILE)).unwrap(), corrupt);
 
         let _ = std::fs::remove_dir_all(&d);
     }
