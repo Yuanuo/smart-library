@@ -89,6 +89,7 @@ fn main() {
             };
             if let Err(e) = smart_library_core::backup::apply_pending_restore(&config_dir, &data_dir) {
                 eprintln!("failed to apply pending restore: {e}");
+                smart_library_core::backup::disarm_failed_restore(&data_dir, &e);
             }
             let state = AppState::new(config_dir.clone(), data_dir);
             if let Some(main_win) = app.get_webview_window("main") {

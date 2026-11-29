@@ -297,15 +297,18 @@ fn add_file_to_zip(
 }
 
 fn collect_dir_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
-    let rd = match fs::read_dir(cur) {
-        Ok(rd) => rd,
-        Err(_) => return Ok(()),
-    };
-    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+    let rd = fs::read_dir(cur)
+        .map_err(|e| format!("读取目录失败（{}）：{}", cur.display(), e))?;
+    let mut entries = Vec::new();
+    for item in rd {
+        entries.push(item.map_err(|e| format!("读取目录项失败（{}）：{}", cur.display(), e))?);
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let p = entry.path();
-        let Ok(ft) = entry.file_type() else { continue };
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("读取文件类型失败（{}）：{}", p.display(), e))?;
         if ft.is_symlink() {
             continue;
         }
@@ -636,7 +639,11 @@ pub fn stage_restore(archive_path: &Path, data_dir: &Path) -> Result<BackupManif
         let mut zip = ZipArchive::new(f).map_err(|e| format!("打开备份压缩包失败：{}", e))?;
 
         for fe in &inspection.manifest.files {
-            if !fe.path.starts_with("config/") && !fe.path.starts_with("data/") {
+            if let Some(cfg_rel) = fe.path.strip_prefix("config/") {
+                if !CONFIG_FILES.contains(&cfg_rel) {
+                    continue;
+                }
+            } else if !fe.path.starts_with("data/") {
                 continue;
             }
             let rel = validate_archive_rel_path(&fe.path)?;
@@ -800,12 +807,15 @@ pub fn apply_pending_restore(
     fs::create_dir_all(config_dir).map_err(|e| format!("创建配置目录失败：{}", e))?;
     fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{}", e))?;
 
-    // 1. Restore config files
+    // 1. Restore config files (strictly whitelisted to `CONFIG_FILES`)
     let pending_cfg = pending.join("config");
     if pending_cfg.is_dir() {
         let mut cfg_files = Vec::new();
         collect_dir_files(&pending_cfg, &pending_cfg, &mut cfg_files)?;
         for (rel, src) in cfg_files {
+            if !CONFIG_FILES.contains(&rel.as_str()) {
+                continue;
+            }
             let dst = config_dir.join(&rel);
             let bak = bak_root.join("config").join(&rel);
             backup_existing_file(&dst, &bak)?;
@@ -891,6 +901,19 @@ pub fn apply_pending_restore(
 
     let _ = fs::remove_dir_all(&pending);
     Ok(Some(manifest))
+}
+
+/// Disarm a failed startup restore so subsequent launches do not replay the
+/// pending archive and overwrite edits made after the failed launch, while
+/// keeping `.restore_bak` intact and recording the failure reason.
+pub fn disarm_failed_restore(data_dir: &Path, reason: &str) {
+    let pending = data_dir.join(PENDING_DIR);
+    let ready = pending.join(READY_FILE);
+    if ready.is_file() {
+        let failed = pending.join("failed.json");
+        let _ = fs::rename(&ready, &failed);
+    }
+    let _ = fs::write(pending.join("error.txt"), reason.as_bytes());
 }
 
 fn normalize_path_key(p: &str) -> String {
