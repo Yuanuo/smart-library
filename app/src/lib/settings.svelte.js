@@ -337,6 +337,12 @@ function queueDiskSave(snapshot) {
         pendingSave = null;
         lastSavedJson = JSON.stringify(next);
         await saveSettings(next).catch(() => {});
+        // Only clear pendingUi keys whose value matches what was actually persisted,
+        // so concurrent broadcasts arriving while saveSettings is in flight still merge them.
+        for (const [k, v] of pendingUi) {
+          const savedVal = next?.ui && Object.prototype.hasOwnProperty.call(next.ui, k) ? next.ui[k] : undefined;
+          if (sameUiValue(savedVal, v)) pendingUi.delete(k);
+        }
       }
     } finally {
       saving = false;
@@ -344,13 +350,12 @@ function queueDiskSave(snapshot) {
   })();
 }
 
-const pendingUi = new Map(); // key -> value (undefined = delete), awaiting debounced disk save
+const pendingUi = new Map(); // key -> value (undefined = delete), awaiting confirmed disk save
 
 function scheduleUiDiskSave() {
   clearTimeout(uiSaveTimer);
   uiSaveTimer = setTimeout(() => {
     uiSaveTimer = null;
-    pendingUi.clear();
     queueDiskSave(untrack(() => $state.snapshot(settings)));
   }, 150);
 }

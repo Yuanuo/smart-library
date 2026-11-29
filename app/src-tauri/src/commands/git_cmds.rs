@@ -194,13 +194,9 @@ fn detect_local_git_repo(git: &str, canon_dir: &str) -> Option<(String, String)>
 }
 
 fn normalize_git_url(u: &str) -> String {
-    let s = u.trim().trim_end_matches(['/', '\\']);
-    let s = if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".git") {
-        &s[..s.len() - 4]
-    } else {
-        s
-    };
-    s.trim_end_matches(['/', '\\']).to_ascii_lowercase()
+    let lower = u.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    let stripped = lower.strip_suffix(".git").unwrap_or(&lower);
+    stripped.trim_end_matches(['/', '\\']).to_string()
 }
 
 fn same_git_url(a: &str, b: &str) -> bool {
@@ -1324,5 +1320,11 @@ mod tests {
         // Existing rebase state must remain untouched.
         assert!(repo.join(".git/rebase-merge").is_dir());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn normalize_git_url_handles_non_ascii_without_git_suffix() {
+        assert_eq!(normalize_git_url("https://example.org/文库"), "https://example.org/文库");
+        assert_eq!(normalize_git_url("https://example.org/文库.GIT/"), "https://example.org/文库");
     }
 }
