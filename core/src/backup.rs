@@ -773,6 +773,80 @@ fn remove_sqlite_sidecars(db_path: &Path) {
     }
 }
 
+fn restore_tmp_path(dst: &Path, tag: &str) -> PathBuf {
+    let name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "restore".to_string());
+    dst.with_file_name(format!(".{}.restore-{}.tmp", name, tag))
+}
+
+/// Replace a regular file in one step: write/copy to a sibling first, then
+/// rename over the target, so a failed copy leaves the old file untouched.
+fn write_file_atomic(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = restore_tmp_path(dst, "write");
+    let _ = fs::remove_file(&tmp);
+    fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败（{}）：{}", tmp.display(), e))?;
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("替换文件失败（{}）：{}", dst.display(), e)
+    })
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let tmp = restore_tmp_path(dst, "file");
+    let _ = fs::remove_file(&tmp);
+    fs::copy(src, &tmp).map_err(|e| format!("复制文件失败（{}）：{}", src.display(), e))?;
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("替换文件失败（{}）：{}", dst.display(), e)
+    })
+}
+
+/// Copy a database next to its target, drop the stale WAL/SHM sidecars, and
+/// only then rename it into place.
+fn copy_sqlite_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let tmp = restore_tmp_path(dst, "db");
+    let _ = fs::remove_file(&tmp);
+    fs::copy(src, &tmp).map_err(|e| format!("复制数据库失败（{}）：{}", src.display(), e))?;
+    remove_sqlite_sidecars(dst);
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("替换数据库失败（{}）：{}", dst.display(), e)
+    })
+}
+
+/// Replace a directory by copying into a sibling, moving the old directory
+/// aside, and renaming the new one into place. If the final rename fails the
+/// old directory is moved back.
+fn replace_dir_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let tmp = restore_tmp_path(dst, "new");
+    let old = restore_tmp_path(dst, "old");
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&old);
+    copy_dir_recursive(src, &tmp, 0)?;
+    let moved_old = if dst.exists() {
+        if let Err(e) = fs::rename(dst, &old) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!("移走旧目录失败（{}）：{}", dst.display(), e));
+        }
+        true
+    } else {
+        false
+    };
+    if let Err(e) = fs::rename(&tmp, dst) {
+        if moved_old {
+            let _ = fs::rename(&old, dst);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("替换目录失败（{}）：{}", dst.display(), e));
+    }
+    if moved_old {
+        let _ = fs::remove_dir_all(&old);
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
     if depth > crate::folder::MAX_DIR_DEPTH {
         return Err(format!(
@@ -860,7 +934,7 @@ pub fn apply_pending_restore(
                 },
                 _ => bytes,
             };
-            fs::write(&dst, bytes)
+            write_file_atomic(&dst, &bytes)
                 .map_err(|e| format!("还原配置文件失败（{}）：{}", rel, e))?;
         }
     }
@@ -872,8 +946,7 @@ pub fn apply_pending_restore(
         if src.is_file() {
             let dst = data_dir.join(db_name);
             backup_existing_sqlite(&dst, &bak_root.join("data").join(db_name))?;
-            remove_sqlite_sidecars(&dst);
-            fs::copy(&src, &dst)
+            copy_sqlite_atomic(&src, &dst)
                 .map_err(|e| format!("还原数据库失败（{}）：{}", db_name, e))?;
         }
     }
@@ -881,7 +954,7 @@ pub fn apply_pending_restore(
     if pending_ws.is_file() {
         let dst = data_dir.join("workspace.json");
         backup_existing_file(&dst, &bak_root.join("data").join("workspace.json"))?;
-        fs::copy(&pending_ws, &dst).map_err(|e| format!("还原工作区失败：{}", e))?;
+        copy_file_atomic(&pending_ws, &dst).map_err(|e| format!("还原工作区失败：{}", e))?;
     }
 
     // 3. Restore internal note repos (`repos/<id>/notes.db` + `attachments/`)
@@ -901,8 +974,7 @@ pub fn apply_pending_restore(
             if src_db.is_file() {
                 let dst_db = dst_repo.join("notes.db");
                 backup_existing_sqlite(&dst_db, &bak_repo.join("notes.db"))?;
-                remove_sqlite_sidecars(&dst_db);
-                fs::copy(&src_db, &dst_db)
+                copy_sqlite_atomic(&src_db, &dst_db)
                     .map_err(|e| format!("还原笔记库失败（{}）：{}", dst_db.display(), e))?;
                 // Drop stale rebuildable index/title caches for this repo.
                 let _ = fs::remove_dir_all(dst_repo.join("index"));
@@ -915,10 +987,8 @@ pub fn apply_pending_restore(
                 if dst_att.is_dir() {
                     let bak_att = bak_repo.join("attachments");
                     backup_existing_dir_atomic(&dst_att, &bak_att)?;
-                    fs::remove_dir_all(&dst_att)
-                        .map_err(|e| format!("清理旧附件目录失败（{}）：{}", dst_att.display(), e))?;
                 }
-                copy_dir_recursive(&src_att, &dst_att, 0)?;
+                replace_dir_atomic(&src_att, &dst_att)?;
             }
         }
     }
@@ -930,14 +1000,18 @@ pub fn apply_pending_restore(
         if dst_dicts.is_dir() {
             let bak_dicts = bak_root.join("data").join("dicts");
             backup_existing_dir_atomic(&dst_dicts, &bak_dicts)?;
-            fs::remove_dir_all(&dst_dicts)
-                .map_err(|e| format!("清理旧词典目录失败（{}）：{}", dst_dicts.display(), e))?;
         }
-        copy_dir_recursive(&pending_dicts, &dst_dicts, 0)?;
+        replace_dir_atomic(&pending_dicts, &dst_dicts)?;
         relocate_managed_dict_paths(config_dir, manifest.source_dicts_dir.as_deref(), &dst_dicts);
     }
 
-    let _ = fs::remove_dir_all(&pending);
+    // Never replay this archive: if the staging directory cannot be deleted
+    // (a locked file, antivirus), remove the commit marker first so the next
+    // start does not restore the same backup over newer edits.
+    if let Err(e) = fs::remove_dir_all(&pending) {
+        let _ = fs::rename(&ready, pending.join("done.json"));
+        eprintln!("清理还原暂存目录失败（不会再次还原）：{e}");
+    }
     Ok(Some(manifest))
 }
 

@@ -16,9 +16,11 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 
-/// Wraps a SQLite `Connection` with reentrant per-thread transaction ownership so
-/// concurrent writers on other threads wait until an outer `begin()`..`commit()`/`rollback()`
-/// finishes, preventing another thread's saved note from being rolled back by a failed import.
+/// Wraps a SQLite `Connection` with per-thread transaction ownership so
+/// concurrent writers on other threads wait until an outer
+/// `begin()`..`commit()`/`rollback()` finishes, preventing another thread's
+/// saved note from being rolled back by a failed import. Transactions are not
+/// nested: `begin()` while this thread already owns one is an error.
 struct TxConn {
     conn: Mutex<Connection>,
     owner: Mutex<(Option<ThreadId>, usize)>,
@@ -40,8 +42,13 @@ impl TxConn {
         while g.0.is_some() && g.0 != Some(me) {
             g = self.ready.wait(g).unwrap();
         }
+        // Take the connection while still holding the owner lock. Releasing the
+        // owner lock first would let `begin()` slip in between the check and the
+        // write, putting this write inside another thread's transaction (and a
+        // rollback of that transaction would silently drop it).
+        let conn = self.conn.lock();
         drop(g);
-        self.conn.lock()
+        conn
     }
 
     fn begin(&self) -> Result<(), String> {
@@ -51,8 +58,11 @@ impl TxConn {
             while g.0.is_some() && g.0 != Some(me) {
                 g = self.ready.wait(g).unwrap();
             }
+            if g.0 == Some(me) {
+                return Err("不支持嵌套事务".to_string());
+            }
             g.0 = Some(me);
-            g.1 += 1;
+            g.1 = 1;
         }
         let res = self.conn.lock().unwrap().execute_batch("BEGIN IMMEDIATE").map_err(err);
         if res.is_err() {
@@ -63,6 +73,12 @@ impl TxConn {
 
     fn commit(&self) -> Result<(), String> {
         let res = self.conn.lock().unwrap().execute_batch("COMMIT").map_err(err);
+        if res.is_err() {
+            // SQLite keeps the transaction open after some COMMIT failures
+            // (e.g. SQLITE_BUSY). Roll it back so later writes do not join a
+            // transaction that will never be committed.
+            let _ = self.conn.lock().unwrap().execute_batch("ROLLBACK");
+        }
         self.release_owner();
         res
     }
@@ -1003,6 +1019,38 @@ mod tests {
         s.create(None, "三", &format!("![](attach:{})", a)).unwrap();
         s.recount().unwrap();
         assert_eq!(s.picture_refs().unwrap(), vec![(a.into(), 1)]);
+    }
+
+    #[test]
+    fn transactions_are_not_reentrant_and_waiters_survive_rollback() {
+        let store = NotesStore::memory().unwrap();
+        store.begin().unwrap();
+        assert!(store.begin().is_err(), "nested transactions are rejected");
+        let inside = store.create(None, "事务内", "").unwrap();
+        store.rollback();
+        assert!(store.get(inside).unwrap().is_none());
+
+        store.begin().unwrap();
+        let committed = store.create(None, "已提交", "").unwrap();
+        store.commit().unwrap();
+        assert!(store.get(committed).unwrap().is_some());
+
+        // A writer on another thread waits for the open transaction; its write
+        // must not be swallowed by the transaction's rollback.
+        use std::sync::Arc;
+        let shared = Arc::new(NotesStore::memory().unwrap());
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let writer = shared.clone();
+        let handle = std::thread::spawn(move || {
+            writer.begin().unwrap();
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            writer.rollback();
+        });
+        ready_rx.recv().unwrap();
+        let after = shared.create(None, "等待后写入", "").unwrap();
+        handle.join().unwrap();
+        assert!(shared.get(after).unwrap().is_some());
     }
 
     #[test]
