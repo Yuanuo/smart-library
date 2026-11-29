@@ -5,10 +5,11 @@
   import * as api from "./api.js";
   import { kv } from "./kv.svelte.js";
   import Icon from "./Icon.svelte";
+  import ContextMenu from "./ContextMenu.svelte";
 
   const VIEW_STORAGE_KEY = "sl.folderViewMode";
 
-  let { p, getLibrary, onnavigate, onopen, onlocate = null, ontitle = null, onrules = null } = $props();
+  let { p, getLibrary, onnavigate, onopen, onlocate = null, ontitle = null, onrules = null, tabMenuItems = null } = $props();
 
   let items = $state([]); // { node, childKey }[]
   let excluded = $state([]);
@@ -176,11 +177,28 @@
     }
   }
 
+  // The location icon also carries the tab's own menu, like the reader title link.
+  let menu = $state(null);
+  function tabMenu(e) {
+    const items = tabMenuItems?.(e.currentTarget);
+    if (!items?.length) return;
+    e.preventDefault();
+    e.stopPropagation();
+    menu = { x: e.clientX, y: e.clientY, items };
+  }
+
   const libKind = $derived(getLibrary?.(p.lib)?.kind || "");
 </script>
 
 <div class="folder-panel">
   <div class="view-bar">
+    {#if onlocate}
+      <button type="button" class="tool-btn" onclick={onlocate}
+        oncontextmenu={tabMenuItems ? tabMenu : undefined}
+        title={tabMenuItems ? "在目录树中定位（右键：标签菜单）" : "在目录树中定位"} aria-label="在目录树中定位">
+        <Icon name="locate" size={16} />
+      </button>
+    {/if}
     <nav class="crumbs" aria-label="目录路径">
       {#each crumbs as c, i}
         {#if i > 0}<span class="sep">›</span>{/if}
@@ -195,11 +213,6 @@
         >{c.title}</button>
       {/each}
     </nav>
-    {#if onlocate}
-      <button type="button" class="tool-btn" onclick={onlocate} title="在目录树中定位" aria-label="在目录树中定位">
-        <Icon name="locate" size={16} />
-      </button>
-    {/if}
     {#if libKind === "folder" || libKind === "notes"}
       <button type="button" class="tool-btn" onclick={() => (p.reload = (p.reload ?? 0) + 1)} title="刷新目录" aria-label="刷新目录">
         <Icon name="refresh" size={15} />刷新
@@ -314,6 +327,10 @@
     {/if}
   </div>
 </div>
+
+{#if menu}
+  <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+{/if}
 
 <style>
   .excluded { margin: 12px 20px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }

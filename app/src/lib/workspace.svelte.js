@@ -354,6 +354,7 @@ function folderRenderer() {
         props: {
           p: state,
           getLibrary: (id) => (hooks.libraries || []).find((l) => l.id === id) || null,
+          tabMenuItems: getTabMenuItems,
           onnavigate: (req, opts = {}) =>
             openFolder(req, { ...opts, panelId: opts?.newTab ? null : panelApi.id }),
           onopen: (req) => openVolume(req),
