@@ -209,8 +209,8 @@ impl History {
         let c = self.conn.lock().unwrap();
         c.execute(
             "UPDATE OR REPLACE history SET path = ?3 || substr(path, ?4)
-             WHERE lib = ?1 AND (path = ?2 OR path LIKE ?5 ESCAPE '\\')",
-            params![lib, from, to, from.chars().count() as i64 + 1, crate::props::like_below(from)],
+             WHERE lib = ?1 AND (path = ?2 OR substr(path, 1, ?4) = ?2 || '/')",
+            params![lib, from, to, from.chars().count() as i64 + 1],
         )
         .map_err(err)?;
         if let Some(t) = title {

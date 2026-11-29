@@ -262,16 +262,17 @@ impl Props {
     pub fn rekey(&self, lib: &str, from: &str, to: &str) -> Result<(), String> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction().map_err(err)?;
+        let prefix_len = from.chars().count() as i64 + 1;
         tx.execute(
             "UPDATE OR REPLACE node_props SET path = ?3 || substr(path, ?4)
-             WHERE lib = ?1 AND book_id = '' AND (path = ?2 OR path LIKE ?5 ESCAPE '\\')",
-            params![lib, from, to, from.chars().count() as i64 + 1, like_below(from)],
+             WHERE lib = ?1 AND book_id = '' AND (path = ?2 OR substr(path, 1, ?4) = ?2 || '/')",
+            params![lib, from, to, prefix_len],
         )
         .map_err(err)?;
         tx.execute(
             "UPDATE OR REPLACE node_alias SET path = ?3 || substr(path, ?4)
-             WHERE lib = ?1 AND book_id = '' AND (path = ?2 OR path LIKE ?5 ESCAPE '\\')",
-            params![lib, from, to, from.chars().count() as i64 + 1, like_below(from)],
+             WHERE lib = ?1 AND book_id = '' AND (path = ?2 OR substr(path, 1, ?4) = ?2 || '/')",
+            params![lib, from, to, prefix_len],
         )
         .map_err(err)?;
         tx.commit().map_err(err)

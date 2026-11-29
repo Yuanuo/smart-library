@@ -13,10 +13,82 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::ThreadId;
+
+/// Wraps a SQLite `Connection` with reentrant per-thread transaction ownership so
+/// concurrent writers on other threads wait until an outer `begin()`..`commit()`/`rollback()`
+/// finishes, preventing another thread's saved note from being rolled back by a failed import.
+struct TxConn {
+    conn: Mutex<Connection>,
+    owner: Mutex<(Option<ThreadId>, usize)>,
+    ready: Condvar,
+}
+
+impl TxConn {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+            owner: Mutex::new((None, 0)),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Connection>, PoisonError<MutexGuard<'_, Connection>>> {
+        let me = std::thread::current().id();
+        let mut g = self.owner.lock().unwrap();
+        while g.0.is_some() && g.0 != Some(me) {
+            g = self.ready.wait(g).unwrap();
+        }
+        drop(g);
+        self.conn.lock()
+    }
+
+    fn begin(&self) -> Result<(), String> {
+        let me = std::thread::current().id();
+        {
+            let mut g = self.owner.lock().unwrap();
+            while g.0.is_some() && g.0 != Some(me) {
+                g = self.ready.wait(g).unwrap();
+            }
+            g.0 = Some(me);
+            g.1 += 1;
+        }
+        let res = self.conn.lock().unwrap().execute_batch("BEGIN IMMEDIATE").map_err(err);
+        if res.is_err() {
+            self.release_owner();
+        }
+        res
+    }
+
+    fn commit(&self) -> Result<(), String> {
+        let res = self.conn.lock().unwrap().execute_batch("COMMIT").map_err(err);
+        self.release_owner();
+        res
+    }
+
+    fn rollback(&self) {
+        let _ = self.conn.lock().unwrap().execute_batch("ROLLBACK");
+        self.release_owner();
+    }
+
+    fn release_owner(&self) {
+        let me = std::thread::current().id();
+        let mut g = self.owner.lock().unwrap();
+        if g.0 == Some(me) {
+            if g.1 > 1 {
+                g.1 -= 1;
+            } else {
+                g.0 = None;
+                g.1 = 0;
+                self.ready.notify_all();
+            }
+        }
+    }
+}
 
 pub struct NotesStore {
-    conn: Mutex<Connection>,
+    conn: TxConn,
 }
 
 #[derive(Debug, Clone)]
@@ -228,7 +300,7 @@ impl NotesStore {
              );",
         )
         .map_err(err)?;
-        let store = NotesStore { conn: Mutex::new(conn) };
+        let store = NotesStore { conn: TxConn::new(conn) };
         if fresh {
             store.recount()?;
         }
@@ -307,16 +379,17 @@ impl NotesStore {
     }
 
     /// Group many writes into one transaction (import); end with `commit` or `rollback`.
+    /// Blocks concurrent writers on other threads until `commit` or `rollback` completes.
     pub fn begin(&self) -> Result<(), String> {
-        self.conn.lock().unwrap().execute_batch("BEGIN").map_err(err)
+        self.conn.begin()
     }
 
     pub fn commit(&self) -> Result<(), String> {
-        self.conn.lock().unwrap().execute_batch("COMMIT").map_err(err)
+        self.conn.commit()
     }
 
     pub fn rollback(&self) {
-        let _ = self.conn.lock().unwrap().execute_batch("ROLLBACK");
+        self.conn.rollback()
     }
 
     /// One level of the tree (`None`: the top of the library).
