@@ -104,6 +104,26 @@ impl McpConfig {
     }
 }
 
+/// Update `denied_libs` in `mcp.json` when a library adopts a new standard ID.
+pub fn rekey_denied_lib(config_dir: &Path, old_id: &str, new_id: &str) -> Result<bool, String> {
+    if old_id == new_id || !McpConfig::path(config_dir).is_file() {
+        return Ok(false);
+    }
+    let mut cfg = McpConfig::load(config_dir);
+    let mut changed = false;
+    for id in &mut cfg.denied_libs {
+        if id == old_id {
+            *id = new_id.to_string();
+            changed = true;
+        }
+    }
+    if changed {
+        cfg = cfg.normalized();
+        cfg.save(config_dir)?;
+    }
+    Ok(changed)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct McpStatusDto {
     pub running: bool,
@@ -632,7 +652,13 @@ async fn dispatch_request(
         .await;
     }
 
-    let policy = shared.policy.read().unwrap().clone();
+    let mut policy = shared.policy.read().unwrap().clone();
+    // Expand denied_libs across each library's `id` and `id_fallbacks` so adopting a
+    // standard ID never bypasses an existing MCP denial policy even while running.
+    if !policy.denied_libs.is_empty() {
+        let state = app.state::<crate::commands::AppState>();
+        state.expand_denied_libs(&mut policy.denied_libs);
+    }
 
     // MCP Streamable HTTP endpoint
     if req.path == "/mcp" {

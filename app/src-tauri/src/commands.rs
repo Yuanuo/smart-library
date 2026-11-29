@@ -78,7 +78,7 @@ pub struct Library {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub id_fallbacks: Vec<String>,
     /// True once the user explicitly renamed this library locally.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub custom_title: bool,
 }
 
@@ -976,6 +976,24 @@ impl AppState {
     ///   to `repos/<new>`, and mark the index as needing a full rebuild.
     /// - If `/.meta.json` specifies a `title` and the user has not customized the
     ///   library title locally (still matches the default folder/repo name), adopt it.
+    /// Expand a set of denied library IDs across every library's current `id` and `id_fallbacks`.
+    pub fn expand_denied_libs(&self, denied: &mut HashSet<String>) {
+        if denied.is_empty() {
+            return;
+        }
+        let libs = self.libraries.read().unwrap();
+        for l in libs.iter() {
+            let is_denied = denied.contains(&l.id)
+                || l.id_fallbacks.iter().any(|fb| denied.contains(fb));
+            if is_denied {
+                denied.insert(l.id.clone());
+                for fb in &l.id_fallbacks {
+                    denied.insert(fb.clone());
+                }
+            }
+        }
+    }
+
     pub(super) fn sync_folder_library_identity(&self, id: &str) -> Result<LibraryIdentitySync, String> {
         let current = self.library(id)?;
         if current.kind != "folder" || !Path::new(&current.source).is_dir() {
@@ -1027,6 +1045,7 @@ impl AppState {
             self.snapshots.rekey_lib(&old_id, &target_id)?;
             self.history.rekey_lib(&old_id, &target_id)?;
             self.ai_chat.rekey_lib(&old_id, &target_id)?;
+            let _ = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id);
 
             // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
             // so Windows does not reject the directory rename due to open Tantivy handles.
@@ -1805,8 +1824,9 @@ pub async fn rename_library(id: String, title: String, state: State<'_, AppState
     };
     if let Some(l) = writable_folder_lib {
         if let Ok(f) = state.folder(&l) {
+            let pre = index_cmds::capture_meta_stamps(&state, &l, &[""]);
             if f.set_library_title(&title).is_ok() {
-                index_cmds::sync_folder_meta_only(&state, &l, &[""]);
+                index_cmds::sync_folder_meta_only(&state, &l, &pre);
             }
         }
     }
@@ -2056,6 +2076,14 @@ pub async fn move_folder_node(lib: String, rel: String, parent: String, state: S
 pub async fn delete_folder_dir(lib: String, rel: String, state: State<'_, AppState>) -> Result<usize, String> {
     let f = rw_folder(&state, &lib)?.ok_or("只有读写模式的外部文件夹可以这样删除")?;
     let before = files_under(&f, &rel);
+    let pre_meta = if before.is_empty() {
+        state.library(&lib).ok().map(|l| {
+            let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            (l.clone(), index_cmds::capture_meta_stamps(&state, &l, &[parent_dir]))
+        })
+    } else {
+        None
+    };
     f.delete_dir(&rel)?;
     let prefix = format!("{}/", rel);
     {
@@ -2063,11 +2091,8 @@ pub async fn delete_folder_dir(lib: String, rel: String, state: State<'_, AppSta
         stamps.retain(|k, _| !k.starts_with(&format!("{}|{}", lib, prefix)));
     }
     state.mark_dirty(&lib, before.iter().cloned());
-    if before.is_empty() {
-        if let Ok(l) = state.library(&lib) {
-            let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
-            index_cmds::sync_folder_meta_only(&state, &l, &[parent_dir]);
-        }
+    if let Some((l, pre)) = pre_meta {
+        index_cmds::sync_folder_meta_only(&state, &l, &pre);
     }
     state.titles.write().unwrap().remove(&lib);
     let _ = state.props.remove_nodes(&lib, std::slice::from_ref(&rel));
@@ -2106,14 +2131,24 @@ pub struct RestoreDto {
 #[tauri::command]
 pub async fn trash_restore(lib: String, entry: String, state: State<'_, AppState>) -> Result<RestoreDto, String> {
     let f = rw_folder(&state, &lib)?.ok_or("只有读写模式的外部文件夹有回收站")?;
+    let pre_parent = f
+        .trash()
+        .ok()
+        .and_then(|items| items.into_iter().find(|t| t.entry == entry))
+        .and_then(|item| {
+            let parent_dir = item.rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+            state.library(&lib).ok().map(|l| {
+                let pre = index_cmds::capture_meta_stamps(&state, &l, &[parent_dir.as_str()]);
+                (l, pre)
+            })
+        });
     let r = f.restore(&entry)?;
     // what came back must be indexed when the full-text search next runs
     let files = files_under(&f, &r.rel);
     state.mark_dirty(&lib, files.iter().cloned());
     if files.is_empty() {
-        if let Ok(l) = state.library(&lib) {
-            let parent_dir = r.rel.rsplit_once('/').map_or("", |(d, _)| d);
-            index_cmds::sync_folder_meta_only(&state, &l, &[parent_dir]);
+        if let Some((l, pre)) = pre_parent {
+            index_cmds::sync_folder_meta_only(&state, &l, &pre);
         }
     }
     state.titles.write().unwrap().remove(&lib);
@@ -2327,10 +2362,13 @@ pub async fn create_folder_file(
 #[tauri::command]
 pub async fn create_folder_dir(lib: String, parent: String, name: String, state: State<'_, AppState>) -> Result<NewNoteDto, String> {
     let f = rw_folder(&state, &lib)?.ok_or("只有读写模式的外部文件夹可以新建文件夹")?;
+    let pre_meta = state.library(&lib).ok().map(|l| {
+        let pre = index_cmds::capture_meta_stamps(&state, &l, &[parent.as_str()]);
+        (l, pre)
+    });
     let rel = f.create_dir(&parent, &name)?;
-    if let Ok(l) = state.library(&lib) {
-        let parent_dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
-        index_cmds::sync_folder_meta_only(&state, &l, &[parent_dir]);
+    if let Some((l, pre)) = pre_meta {
+        index_cmds::sync_folder_meta_only(&state, &l, &pre);
     }
     state.titles.write().unwrap().remove(&lib);
     let mut chain = Vec::new();
@@ -5374,6 +5412,7 @@ pub async fn mark_tags(state: State<'_, AppState>) -> Result<Vec<TagCountDto>, S
 
 #[tauri::command]
 pub async fn node_tags_get(lib: String, book_id: Option<String>, path: String, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
     state.marks.node_tags(&lib, book_id.as_deref(), &path)
 }
 
@@ -5386,9 +5425,9 @@ pub async fn node_tags_set(
     tags: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let lib_title = state.library(&lib)?.title;
-    state.marks.set_node_tags(&lib, book_id.as_deref(), &path, &doc_title, &lib_title, &parse_tags(&tags))?;
-    state.sidecar_sync(&lib);
+    let resolved = state.library(&lib)?;
+    state.marks.set_node_tags(&resolved.id, book_id.as_deref(), &path, &doc_title, &resolved.title, &parse_tags(&tags))?;
+    state.sidecar_sync(&resolved.id);
     Ok(())
 }
 
@@ -5828,6 +5867,7 @@ pub(crate) fn read_writable_raw(state: &AppState, lib: &str, id: &str) -> Result
 
 #[tauri::command]
 pub async fn list_snapshots(lib: String, doc_id: String, state: State<'_, AppState>) -> Result<Vec<SnapshotMeta>, String> {
+    let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
     state.snapshots.list(&lib, &doc_id)
 }
 
@@ -5840,6 +5880,7 @@ pub async fn create_snapshot(
     content: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SnapshotMeta, String> {
+    let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
     let (_, ctype, stored_raw) = read_writable_raw(&state, &lib, &doc_id)?;
     let body = content.unwrap_or(stored_raw);
     let kind_str = kind.as_deref().unwrap_or("manual");
@@ -6502,11 +6543,12 @@ mod library_id_tests {
         index_cmds::save_folder_snapshot(&dir, &snap);
 
         // Simulate renaming the writable library (writes root `.meta.json`).
+        let pre = index_cmds::capture_meta_stamps(&state, &lib, &[""]);
         f.set_library_title("重命名后的库").unwrap();
         let new_ver = f.fingerprint(&f.files());
         assert_ne!(SearchIndex::data_version(&dir).as_deref(), Some(new_ver.as_str()));
 
-        index_cmds::sync_folder_meta_only(&state, &lib, &[""]);
+        index_cmds::sync_folder_meta_only(&state, &lib, &pre);
         assert_eq!(SearchIndex::data_version(&dir).as_deref(), Some(new_ver.as_str()));
 
         drop(state);

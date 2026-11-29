@@ -439,12 +439,35 @@ pub(super) fn save_folder_snapshot(index_dir: &Path, snap: &FolderSnapshot) {
     }
 }
 
+/// Capture the current `(len, mtime)` stamp of `<meta_dir>/.meta.json` before an
+/// in-app metadata write so `sync_folder_meta_only` only advances the snapshot when
+/// no prior unindexed external edit existed on that `.meta.json`.
+pub(super) fn capture_meta_stamps(
+    state: &AppState,
+    lib: &Library,
+    meta_dirs: &[&str],
+) -> HashMap<String, Option<(u64, u64)>> {
+    if lib.kind != "folder" {
+        return HashMap::new();
+    }
+    let Ok(f) = state.folder(lib) else { return HashMap::new() };
+    meta_dirs
+        .iter()
+        .map(|&d| (d.to_string(), meta_file_stamp(&f.root, d)))
+        .collect()
+}
+
 /// After an in-app metadata-only write that does not change any indexed document
 /// content (e.g. renaming a writable folder library's root `.meta.json` title or
 /// removing an empty folder's `.meta.json` entry), advance the saved snapshot's
-/// `metas` stamps and—when no other external drift exists—advance `data_version`
+/// `metas` stamps (only for directories whose `.meta.json` matched the snapshot
+/// BEFORE our write) and—when no other external drift exists—advance `data_version`
 /// so the next focus check does not falsely report external updates.
-pub(super) fn sync_folder_meta_only(state: &AppState, lib: &Library, meta_dirs: &[&str]) {
+pub(super) fn sync_folder_meta_only(
+    state: &AppState,
+    lib: &Library,
+    pre_stamps: &HashMap<String, Option<(u64, u64)>>,
+) {
     if lib.kind != "folder" || state.building.lock().unwrap().contains(&lib.id) {
         return;
     }
@@ -457,12 +480,20 @@ pub(super) fn sync_folder_meta_only(state: &AppState, lib: &Library, meta_dirs: 
     let Ok(overlay) = index_overlay(state, lib) else { return };
     let all_files = f.files();
     let cur_snap = folder_snapshot_map(&f, &all_files, &overlay);
-    for &meta_dir in meta_dirs {
-        if let Some(&stamp) = cur_snap.metas.get(meta_dir) {
-            snap.metas.insert(meta_dir.to_string(), stamp);
-        } else {
-            snap.metas.remove(meta_dir);
+    let mut advanced_any = false;
+    for (meta_dir, &prev_disk) in pre_stamps {
+        let prev_snap = snap.metas.get(meta_dir).copied();
+        if prev_disk == prev_snap {
+            if let Some(&stamp) = cur_snap.metas.get(meta_dir) {
+                snap.metas.insert(meta_dir.clone(), stamp);
+            } else {
+                snap.metas.remove(meta_dir);
+            }
+            advanced_any = true;
         }
+    }
+    if !advanced_any {
+        return;
     }
     if FolderDelta::between(&snap, &cur_snap).is_empty()
         && changed_meta_dirs(&snap, &cur_snap).is_empty()
