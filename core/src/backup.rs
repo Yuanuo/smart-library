@@ -81,6 +81,8 @@ pub struct BackupManifest {
     pub source_os: String,
     pub include_secrets: bool,
     pub include_dicts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_dicts_dir: Option<String>,
     pub libraries: Vec<BackupLibrarySummary>,
     pub files: Vec<BackupFileEntry>,
 }
@@ -178,8 +180,42 @@ fn strip_mcp_secrets(bytes: &[u8]) -> Result<Vec<u8>, String> {
     })?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("token".to_string(), serde_json::Value::String(String::new()));
+        // Disable MCP in sanitized backups so restoring does not start an unauthenticated
+        // listener with the previously configured write permissions.
+        obj.insert("enabled".to_string(), serde_json::Value::Bool(false));
     }
     serde_json::to_vec_pretty(&val).map_err(|e| format!("序列化脱敏后的 mcp.json 失败：{}", e))
+}
+
+/// Clear machine-local directory ownership flags (`cloned_by_app`) when exporting
+/// `libraries.json` so restoring on another machine never grants recursive-delete
+/// permission over an existing directory at the same path.
+fn sanitize_libraries_for_backup(bytes: &[u8]) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return bytes.to_vec();
+    };
+    let strip = |libs: &mut Vec<serde_json::Value>| {
+        for item in libs {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("cloned_by_app");
+            }
+        }
+    };
+    let touched = if let Some(libs) = val.get_mut("libraries").and_then(|v| v.as_array_mut()) {
+        strip(libs);
+        true
+    } else if let Some(libs) = val.as_array_mut() {
+        strip(libs);
+        true
+    } else {
+        false
+    };
+    if touched {
+        if let Ok(out) = serde_json::to_vec_pretty(&val) {
+            return out;
+        }
+    }
+    bytes.to_vec()
 }
 
 fn read_library_summaries(config_dir: &Path) -> Vec<BackupLibrarySummary> {
@@ -334,6 +370,8 @@ pub fn create_backup(
                 strip_settings_secrets(&raw)?
             } else if !options.include_secrets && *name == "mcp.json" {
                 strip_mcp_secrets(&raw)?
+            } else if *name == "libraries.json" {
+                sanitize_libraries_for_backup(&raw)
             } else {
                 raw
             };
@@ -448,6 +486,9 @@ pub fn create_backup(
             source_os: std::env::consts::OS.to_string(),
             include_secrets: options.include_secrets,
             include_dicts: options.include_dicts,
+            source_dicts_dir: options
+                .include_dicts
+                .then(|| data_dir.join("dicts").to_string_lossy().into_owned()),
             libraries: read_library_summaries(config_dir),
             files,
         };
@@ -637,8 +678,75 @@ fn backup_existing_file(src: &Path, bak_dst: &Path) -> Result<(), String> {
     if let Some(parent) = bak_dst.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::copy(src, bak_dst).map_err(|e| format!("备份现有文件失败（{}）：{}", src.display(), e))?;
+    let tmp = bak_dst.with_extension("bak.tmp");
+    let _ = fs::remove_file(&tmp);
+    fs::copy(src, &tmp).map_err(|e| format!("备份现有文件失败（{}）：{}", src.display(), e))?;
+    fs::rename(&tmp, bak_dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("提交回滚备份失败（{}）：{}", bak_dst.display(), e)
+    })?;
     Ok(())
+}
+
+/// Snapshot an existing SQLite database (including any uncheckpointed WAL data) into
+/// `bak_dst` atomically before overwriting or removing WAL sidecars.
+fn backup_existing_sqlite(src: &Path, bak_dst: &Path) -> Result<(), String> {
+    if !src.is_file() || bak_dst.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = bak_dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = bak_dst.with_extension("sqlite.tmp");
+    let _ = fs::remove_file(&tmp);
+    match snapshot_sqlite(src, &tmp) {
+        Ok(()) => {
+            fs::rename(&tmp, bak_dst).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("提交数据库回滚快照失败（{}）：{}", bak_dst.display(), e)
+            })?;
+            Ok(())
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp);
+            // Fall back to copying the raw file + WAL/SHM sidecars if the old DB cannot be opened.
+            backup_existing_file(src, bak_dst)?;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut s = src.as_os_str().to_os_string();
+                s.push(suffix);
+                let side_src = PathBuf::from(s);
+                if side_src.is_file() {
+                    let mut b = bak_dst.as_os_str().to_os_string();
+                    b.push(suffix);
+                    let _ = backup_existing_file(&side_src, &PathBuf::from(b));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Copy an existing directory into `bak_dst` via a temporary staging directory and rename
+/// only after the full copy succeeds, so an interrupted copy is never treated as complete.
+fn backup_existing_dir_atomic(src: &Path, bak_dst: &Path) -> Result<(), String> {
+    if !src.is_dir() || bak_dst.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = bak_dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = bak_dst.with_extension("dir.tmp");
+    if tmp.exists() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    if let Err(e) = copy_dir_recursive(src, &tmp) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, bak_dst).map_err(|e| {
+        let _ = fs::remove_dir_all(&tmp);
+        format!("提交目录回滚备份失败（{}）：{}", bak_dst.display(), e)
+    })
 }
 
 fn remove_sqlite_sidecars(db_path: &Path) {
@@ -715,7 +823,7 @@ pub fn apply_pending_restore(
         let src = pending_data.join(db_name);
         if src.is_file() {
             let dst = data_dir.join(db_name);
-            backup_existing_file(&dst, &bak_root.join("data").join(db_name))?;
+            backup_existing_sqlite(&dst, &bak_root.join("data").join(db_name))?;
             remove_sqlite_sidecars(&dst);
             fs::copy(&src, &dst)
                 .map_err(|e| format!("还原数据库失败（{}）：{}", db_name, e))?;
@@ -744,7 +852,7 @@ pub fn apply_pending_restore(
             let src_db = src_repo.join("notes.db");
             if src_db.is_file() {
                 let dst_db = dst_repo.join("notes.db");
-                backup_existing_file(&dst_db, &bak_repo.join("notes.db"))?;
+                backup_existing_sqlite(&dst_db, &bak_repo.join("notes.db"))?;
                 remove_sqlite_sidecars(&dst_db);
                 fs::copy(&src_db, &dst_db)
                     .map_err(|e| format!("还原笔记库失败（{}）：{}", dst_db.display(), e))?;
@@ -758,9 +866,7 @@ pub fn apply_pending_restore(
                 let dst_att = dst_repo.join("attachments");
                 if dst_att.is_dir() {
                     let bak_att = bak_repo.join("attachments");
-                    if !bak_att.exists() {
-                        copy_dir_recursive(&dst_att, &bak_att)?;
-                    }
+                    backup_existing_dir_atomic(&dst_att, &bak_att)?;
                     fs::remove_dir_all(&dst_att)
                         .map_err(|e| format!("清理旧附件目录失败（{}）：{}", dst_att.display(), e))?;
                 }
@@ -775,23 +881,41 @@ pub fn apply_pending_restore(
         let dst_dicts = data_dir.join("dicts");
         if dst_dicts.is_dir() {
             let bak_dicts = bak_root.join("data").join("dicts");
-            if !bak_dicts.exists() {
-                copy_dir_recursive(&dst_dicts, &bak_dicts)?;
-            }
+            backup_existing_dir_atomic(&dst_dicts, &bak_dicts)?;
             fs::remove_dir_all(&dst_dicts)
                 .map_err(|e| format!("清理旧词典目录失败（{}）：{}", dst_dicts.display(), e))?;
         }
         copy_dir_recursive(&pending_dicts, &dst_dicts)?;
-        relocate_managed_dict_paths(config_dir, &dst_dicts);
+        relocate_managed_dict_paths(config_dir, manifest.source_dicts_dir.as_deref(), &dst_dicts);
     }
 
     let _ = fs::remove_dir_all(&pending);
     Ok(Some(manifest))
 }
 
-/// Update app-managed `dicts` directory entries in `dicts.json` after restoring into
-/// a different `data_dir`, while leaving user-configured external dictionary paths intact.
-fn relocate_managed_dict_paths(config_dir: &Path, new_dicts_dir: &Path) {
+fn normalize_path_key(p: &str) -> String {
+    let s = p.trim().replace('\\', "/");
+    let s = s.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s.to_string()
+    }
+}
+
+/// Update only the app-managed `dicts` directory entry recorded in the backup manifest
+/// (`source_dicts_dir`), leaving all user-configured external dictionary paths intact.
+fn relocate_managed_dict_paths(
+    config_dir: &Path,
+    source_dicts_dir: Option<&str>,
+    new_dicts_dir: &Path,
+) {
+    let Some(src_dir) = source_dicts_dir.filter(|s| !s.trim().is_empty()) else {
+        return;
+    };
     let cfg_path = config_dir.join("dicts.json");
     let Ok(text) = fs::read_to_string(&cfg_path) else {
         return;
@@ -802,25 +926,24 @@ fn relocate_managed_dict_paths(config_dir: &Path, new_dicts_dir: &Path) {
     let Some(paths) = val.get_mut("paths").and_then(|v| v.as_array_mut()) else {
         return;
     };
+    let src_key = normalize_path_key(src_dir);
     let new_dir_str = new_dicts_dir.to_string_lossy().into_owned();
+    let new_key = normalize_path_key(&new_dir_str);
+    if src_key == new_key {
+        return;
+    }
     let mut changed = false;
-    let mut has_new_dir = false;
+    let mut has_new_dir = paths
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|p| normalize_path_key(p) == new_key);
     let mut out: Vec<serde_json::Value> = Vec::with_capacity(paths.len() + 1);
     for item in paths.iter() {
         let Some(p) = item.as_str() else {
             out.push(item.clone());
             continue;
         };
-        let norm = p.trim_end_matches(['/', '\\']);
-        let is_managed_dicts_suffix = norm
-            .rsplit(['/', '\\'])
-            .next()
-            .is_some_and(|seg| seg.eq_ignore_ascii_case("dicts"));
-        if p == new_dir_str {
-            has_new_dir = true;
-            out.push(serde_json::Value::String(p.to_string()));
-        } else if is_managed_dicts_suffix && !Path::new(p).is_dir() {
-            // Stale managed `<old_data_dir>/dicts` from source machine: relocate to new `data/dicts`.
+        if normalize_path_key(p) == src_key {
             changed = true;
             if !has_new_dir {
                 has_new_dir = true;
