@@ -794,10 +794,33 @@ impl AppState {
 fn load_registry(config_dir: &Path) -> Vec<Library> {
     if let Ok(s) = std::fs::read_to_string(config_dir.join("libraries.json")) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+            let raw_items = v["libraries"].as_array();
             if let Ok(mut libs) = serde_json::from_value::<Vec<Library>>(v["libraries"].clone()) {
-                for l in &mut libs {
+                for (idx, l) in libs.iter_mut().enumerate() {
                     if !l.source.is_empty() {
                         l.source = folder::strip_win_prefix(&l.source);
+                    }
+                    // Upgrade compatibility: registries saved before `custom_title` existed
+                    // lack that field. If a folder library's title already differs from both
+                    // its default folder/repo name and any `/.meta.json` title, preserve it as
+                    // user-customized so startup identity sync does not overwrite it.
+                    let missing_flag = raw_items
+                        .and_then(|arr| arr.get(idx))
+                        .and_then(|item| item.as_object())
+                        .is_some_and(|obj| !obj.contains_key("custom_title"));
+                    if missing_flag && !l.custom_title && l.kind == "folder" && !l.source.is_empty() {
+                        let default_name = if !l.remote.is_empty() {
+                            git_cmds::repo_name_from_url(&l.remote)
+                        } else {
+                            Path::new(&l.source)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        };
+                        let meta_title = folder::read_library_meta(Path::new(&l.source)).title;
+                        if l.title != default_name && meta_title.as_deref() != Some(l.title.as_str()) {
+                            l.custom_title = true;
+                        }
                     }
                 }
                 return libs;
