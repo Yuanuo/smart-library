@@ -17,6 +17,9 @@ use crate::markup::{self, Element, Node};
 use crate::html_out::{HtmlOut, RenderOptions};
 use crate::volume::{assemble, VolumeText};
 
+/// A copied link target: path, document title, line and label.
+type LinkFields = (Option<String>, Option<String>, Option<String>, Option<String>);
+
 #[derive(Debug, Clone, Default)]
 pub struct ArticleMeta {
     /// `<title>`, else the `name` meta
@@ -986,7 +989,7 @@ pub fn build_kepan_links(docs: &[(&str, &str, &[KepanEntry])], cur_path: &str) -
                     nodes[i].parent = Some(inherited);
                 }
             }
-            let copied: Vec<(Option<String>, Option<String>, Option<String>, Option<String>)> = nodes[first_owner]
+            let copied: Vec<LinkFields> = nodes[first_owner]
                 .items
                 .iter()
                 .map(|it| {

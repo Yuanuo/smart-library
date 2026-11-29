@@ -822,7 +822,9 @@ fn parse_key_blocks(
     delimiter_width: usize,
     count: u64,
 ) -> Result<(Vec<KeyBlockInfo>, usize), String> {
-    let mut blocks = Vec::with_capacity(count as usize);
+    // `count` comes from the file; reserve only a small initial batch so a
+    // bogus value cannot ask for gigabytes before the first bounds check.
+    let mut blocks = Vec::with_capacity(count.min(1024) as usize);
     let mut p = 0usize;
     let mut comp_acc = 0u64;
     for _ in 0..count {
@@ -862,7 +864,9 @@ fn parse_key_blocks(
             decomp_size,
             comp_acc,
         });
-        comp_acc += comp_size;
+        comp_acc = comp_acc
+            .checked_add(comp_size)
+            .ok_or_else(|| "MDX 键块信息越界".to_string())?;
     }
     Ok((blocks, p))
 }
@@ -947,18 +951,24 @@ impl MdxFile {
         } else {
             0
         };
-        let key_info_size = read_number(&mmap, &mut pos)?;
-        let key_block_size = read_number(&mmap, &mut pos)?;
+        let key_info_size = usize::try_from(read_number(&mmap, &mut pos)?)
+            .map_err(|_| "MDX 分区偏移越界".to_string())?;
+        let key_block_size = usize::try_from(read_number(&mmap, &mut pos)?)
+            .map_err(|_| "MDX 分区偏移越界".to_string())?;
         if version >= 2.0 {
             pos += 4; // adler32 of the five numbers
         }
         let key_info_start = pos;
-        let key_block_start = key_info_start + key_info_size as usize;
-        let record_block_start = key_block_start + key_block_size as usize;
+        let key_block_start = key_info_start
+            .checked_add(key_info_size)
+            .ok_or_else(|| "MDX 分区偏移越界".to_string())?;
+        let record_block_start = key_block_start
+            .checked_add(key_block_size)
+            .ok_or_else(|| "MDX 分区偏移越界".to_string())?;
         if record_block_start > mmap.len() {
             return Err("MDX 分区偏移越界".to_string());
         }
-        let key_info_raw = &mmap[key_info_start..key_info_start + key_info_size as usize];
+        let key_info_raw = &mmap[key_info_start..key_block_start];
         let key_info = if encrypted & 2 != 0 {
             mdx_decrypt(key_info_raw)?
         } else {
@@ -999,10 +1009,13 @@ impl MdxFile {
         let mut record_pos = record_block_start;
         let num_record_blocks = read_number(&mmap, &mut record_pos)?;
         let _record_entries = read_number(&mmap, &mut record_pos)?;
-        let record_info_size = read_number(&mmap, &mut record_pos)?;
+        let record_info_size = usize::try_from(read_number(&mmap, &mut record_pos)?)
+            .map_err(|_| "MDX 词条数据偏移越界".to_string())?;
         let _record_block_size = read_number(&mmap, &mut record_pos)?;
         let record_info_start = record_pos;
-        let record_data_start = record_info_start + record_info_size as usize;
+        let record_data_start = record_info_start
+            .checked_add(record_info_size)
+            .ok_or_else(|| "MDX 词条数据偏移越界".to_string())?;
         let mut comp_acc = 0u64;
         let mut decomp_acc = 0u64;
         let mut rp = record_info_start;
@@ -1015,8 +1028,12 @@ impl MdxFile {
                 comp_acc,
                 decomp_acc,
             });
-            comp_acc += c;
-            decomp_acc += d;
+            comp_acc = comp_acc
+                .checked_add(c)
+                .ok_or_else(|| "MDX 词条数据偏移越界".to_string())?;
+            decomp_acc = decomp_acc
+                .checked_add(d)
+                .ok_or_else(|| "MDX 词条数据偏移越界".to_string())?;
         }
         if record_data_start > mmap.len() {
             return Err("MDX 词条数据偏移越界".to_string());
@@ -1064,8 +1081,13 @@ impl MdxFile {
             .key_blocks
             .get(block)
             .ok_or_else(|| "MDX 键块索引越界".to_string())?;
-        let start = self.key_block_start + info.comp_acc as usize;
-        let end = start + info.comp_size as usize;
+        let start = self
+            .key_block_start
+            .checked_add(usize::try_from(info.comp_acc).map_err(|_| "MDX 键块越界".to_string())?)
+            .ok_or_else(|| "MDX 键块越界".to_string())?;
+        let end = start
+            .checked_add(usize::try_from(info.comp_size).map_err(|_| "MDX 键块越界".to_string())?)
+            .ok_or_else(|| "MDX 键块越界".to_string())?;
         if end > self.data.len() {
             return Err("MDX 键块越界".to_string());
         }
@@ -1073,8 +1095,9 @@ impl MdxFile {
         if info.decomp_size != 0 && raw.len() as u64 != info.decomp_size {
             // tolerate it; the record count below stops the loop
         }
-        let mut keys = Vec::with_capacity(info.num_entries as usize);
-        let mut offsets = Vec::with_capacity(info.num_entries as usize);
+        let reserved = info.num_entries.min(4096) as usize;
+        let mut keys = Vec::with_capacity(reserved);
+        let mut offsets = Vec::with_capacity(reserved);
         let mut p = 0usize;
         for _ in 0..info.num_entries {
             let offset = if self.number_width == 4 {
@@ -1116,8 +1139,13 @@ impl MdxFile {
                 .record_blocks
                 .get(block)
                 .ok_or_else(|| "MDX 词条块索引越界".to_string())?;
-            let start = self.record_data_start + info.comp_acc as usize;
-            let end = start + info.comp_size as usize;
+            let start = self
+                .record_data_start
+                .checked_add(usize::try_from(info.comp_acc).map_err(|_| "MDX 词条块越界".to_string())?)
+                .ok_or_else(|| "MDX 词条块越界".to_string())?;
+            let end = start
+                .checked_add(usize::try_from(info.comp_size).map_err(|_| "MDX 词条块越界".to_string())?)
+                .ok_or_else(|| "MDX 词条块越界".to_string())?;
             if end > self.data.len() {
                 return Err("MDX 词条块越界".to_string());
             }
@@ -1849,6 +1877,11 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn key_block_count_from_file_cannot_trigger_a_huge_allocation() {
+        assert!(parse_key_blocks(&[0u8; 8], 2.0, 2, u64::MAX).is_err());
     }
 
     #[test]

@@ -1571,8 +1571,8 @@ mod real {
 
         let used_pic = "5c9907840123456789abcdef01234567.png";
         let unused_pic = "5c9900000123456789abcdef01234567.png";
-        std::fs::write(src.join(".smart-library/attachments/5c/99").join(used_pic), &[1, 2, 3]).unwrap();
-        std::fs::write(src.join(".smart-library/attachments/5c/99").join(unused_pic), &[9, 9]).unwrap();
+        std::fs::write(src.join(".smart-library/attachments/5c/99").join(used_pic), [1, 2, 3]).unwrap();
+        std::fs::write(src.join(".smart-library/attachments/5c/99").join(unused_pic), [9, 9]).unwrap();
 
         std::fs::write(
             src.join("专题/.meta.json"),

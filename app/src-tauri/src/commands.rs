@@ -729,7 +729,7 @@ impl AppState {
     }
 
     fn save_registry(&self) -> Result<(), String> {
-        let libs = self.libraries.write().unwrap();
+        let libs = self.libraries.read().unwrap();
         self.write_registry(&libs)
     }
 
@@ -822,6 +822,24 @@ fn load_registry(config_dir: &Path) -> Vec<Library> {
                             l.custom_title = true;
                         }
                     }
+                }
+                // A registry file can come from a restored backup or from an older
+                // version; `id` is joined into `<data>/repos/<id>` everywhere, so a
+                // value like `..` or `C:\…` must never reach the rest of the app.
+                // Drop such entries (the original file is kept for the user).
+                for l in libs.iter_mut() {
+                    let id = l.id.clone();
+                    l.id_fallbacks.retain(|fb| fb != &id && is_valid_library_id(fb));
+                }
+                let before = libs.len();
+                libs.retain(|l| is_valid_library_id(&l.id));
+                if libs.len() != before {
+                    let original = config_dir.join("libraries.json");
+                    let _ = std::fs::copy(&original, config_dir.join("libraries.json.invalid"));
+                    eprintln!(
+                        "libraries.json: ignored {} entries with an unsafe id; the original file is kept as libraries.json.invalid",
+                        before - libs.len()
+                    );
                 }
                 return libs;
             }
@@ -931,6 +949,16 @@ fn id_taken(libs: &[Library], id: &str, ignore_idx: Option<usize>) -> bool {
     })
 }
 
+/// The directory that holds a library's own data, `<data>/repos/<id>`.
+/// Validating here means a bad id can never make `join` leave `repos` (on
+/// Windows `join` replaces the whole path when the argument is absolute).
+fn repo_dir(data_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    if !is_valid_library_id(id) {
+        return Err(format!("知识库 ID 不合法：{id}"));
+    }
+    Ok(data_dir.join("repos").join(id))
+}
+
 fn is_valid_library_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -970,12 +998,6 @@ pub(super) struct LibraryIdentitySync {
 }
 
 impl AppState {
-    /// Sync a folder library's ID and default title against its root `/.meta.json`:
-    /// - If `/.meta.json` specifies a valid, unused `id` different from `l.id`,
-    ///   adopt it, record the previous ID in `id_fallbacks`, rename `repos/<old>`
-    ///   to `repos/<new>`, and mark the index as needing a full rebuild.
-    /// - If `/.meta.json` specifies a `title` and the user has not customized the
-    ///   library title locally (still matches the default folder/repo name), adopt it.
     /// Expand a set of denied library IDs across every library's current `id` and `id_fallbacks`.
     pub fn expand_denied_libs(&self, denied: &mut HashSet<String>) {
         if denied.is_empty() {
@@ -994,6 +1016,12 @@ impl AppState {
         }
     }
 
+    /// Sync a folder library's ID and default title against its root `/.meta.json`:
+    /// - If `/.meta.json` specifies a valid, unused `id` different from `l.id`,
+    ///   adopt it, record the previous ID in `id_fallbacks`, rename `repos/<old>`
+    ///   to `repos/<new>`, and mark the index as needing a full rebuild.
+    /// - If `/.meta.json` specifies a `title` and the user has not customized the
+    ///   library title locally (still matches the default folder/repo name), adopt it.
     pub(super) fn sync_folder_library_identity(&self, id: &str) -> Result<LibraryIdentitySync, String> {
         let current = self.library(id)?;
         if current.kind != "folder" || !Path::new(&current.source).is_dir() {
@@ -1513,38 +1541,44 @@ pub async fn bind_libraries(
 /// For remote git libraries, `delete_local` can optionally remove the cloned local directory.
 #[tauri::command]
 pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State<'_, AppState>) -> Result<StatusDto, String> {
-    if state.building.lock().unwrap().contains(&id) {
+    // Resolve first: `id` may be an old fallback, and an unknown or unsafe id
+    // must never reach the `repos/<id>` join (see `repo_dir`). Unbinding an
+    // already-gone library stays a no-op, as before.
+    let Ok(removed) = state.library(&id) else { return Ok(status_of(&state)) };
+    let canonical = removed.id.clone();
+    let repo = repo_dir(&state.data_dir, &canonical)?;
+    if state.building.lock().unwrap().contains(&canonical) {
         return Err("正在建立这个知识库的索引，请稍后再解除绑定".into());
     }
-    let removed = state.library(&id).ok();
-    let own_lib = removed.as_ref().map(|l| l.kind == "notes").unwrap_or(false);
-    let remote_dir = if delete_local.unwrap_or(false) {
-        removed
-            .as_ref()
-            .filter(|l| l.kind == "folder" && !l.remote.is_empty() && l.cloned_by_app && !l.source.is_empty())
-            .map(|l| PathBuf::from(&l.source))
+    let own_lib = removed.kind == "notes";
+    let remote_dir = if delete_local.unwrap_or(false)
+        && removed.kind == "folder"
+        && !removed.remote.is_empty()
+        && removed.cloned_by_app
+        && !removed.source.is_empty()
+    {
+        Some(PathBuf::from(&removed.source))
     } else {
         None
     };
-    state.libraries.write().unwrap().retain(|l| l.id != id);
-    state.indexes.write().unwrap().remove(&id);
-    state.html.write().unwrap().remove(&id);
-    state.folders.write().unwrap().remove(&id);
-    state.checked_folder_indexes.lock().unwrap().remove(&id);
-    state.zims.write().unwrap().remove(&id);
-    state.notes.write().unwrap().remove(&id);
-    let _ = state.history.remove_lib(&id);
+    state.libraries.write().unwrap().retain(|l| l.id != canonical);
+    state.indexes.write().unwrap().remove(&canonical);
+    state.html.write().unwrap().remove(&canonical);
+    state.folders.write().unwrap().remove(&canonical);
+    state.checked_folder_indexes.lock().unwrap().remove(&canonical);
+    state.zims.write().unwrap().remove(&canonical);
+    state.notes.write().unwrap().remove(&canonical);
+    let _ = state.history.remove_lib(&canonical);
     if own_lib {
-        let _ = state.props.remove_lib(&id);
-        let _ = state.ai_chat.remove_lib(&id);
+        let _ = state.props.remove_lib(&canonical);
+        let _ = state.ai_chat.remove_lib(&canonical);
         // the notes database goes for good, and with it its deleted snapshots
-        let _ = state.snapshots.remove_lib(&id);
+        let _ = state.snapshots.remove_lib(&canonical);
     }
-    state.titles.write().unwrap().remove(&id);
+    state.titles.write().unwrap().remove(&canonical);
     state.save_registry()?;
-    let dir = state.data_dir.join("repos").join(&id);
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
+    if repo.exists() {
+        let _ = std::fs::remove_dir_all(&repo);
     }
     if let Some(local_dir) = remote_dir {
         if local_dir.is_dir() {
@@ -4848,7 +4882,7 @@ pub async fn resolve_book_refs(
                 .filter_map(|&(entry_idx, _)| {
                     let e = &idx.entries[entry_idx];
                     (e.kind == smart_library_core::titles::TitleKind::Article)
-                        .then(|| e.path.as_deref())
+                        .then_some(e.path.as_deref())
                         .flatten()
                 })
                 .collect();
@@ -4920,7 +4954,7 @@ pub async fn resolve_book_refs(
         }
 
         if !hits.is_empty() {
-            hits.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)));
+            hits.sort_by_key(|h| (h.0, h.1, h.2, h.3, h.4));
             matches.insert(trimmed.to_string(), hits.into_iter().map(|h| h.5).collect());
         }
     }
@@ -5961,6 +5995,31 @@ mod library_id_tests {
         assert!(library_id(Some("ABC"), "zim", &libs).is_err());
         assert_eq!(library_id(None, "wikiquote", &libs).unwrap(), "wikiquote-2");
         assert_eq!(library_id(None, "../坏", &libs).unwrap(), "lib");
+    }
+
+    #[test]
+    fn unsafe_library_ids_never_reach_the_repo_directory() {
+        let tmp = std::env::temp_dir().join(format!("sl_registry_ids_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let good = Library { id: "good-lib".into(), ..Default::default() };
+        let absolute = Library { id: r"C:\Users\victim\Documents".into(), ..Default::default() };
+        let dotdot = Library { id: "..".into(), ..Default::default() };
+        std::fs::write(
+            tmp.join("libraries.json"),
+            serde_json::to_vec(&serde_json::json!({ "libraries": [&good, &absolute, &dotdot] })).unwrap(),
+        )
+        .unwrap();
+
+        let libs = load_registry(&tmp);
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].id, "good-lib");
+        assert!(tmp.join("libraries.json.invalid").is_file(), "the original registry is kept for the user");
+
+        assert!(repo_dir(&tmp, "good-lib").unwrap().ends_with(Path::new("repos").join("good-lib")));
+        assert!(repo_dir(&tmp, "..").is_err());
+        assert!(repo_dir(&tmp, r"C:\Windows").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

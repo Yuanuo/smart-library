@@ -457,6 +457,7 @@ fn parse_git_progress(line: &str) -> Option<(String, usize, usize)> {
 /// Clone a remote Git repository (shallow `--depth 1`) — or bind an already-cloned local
 /// Git repository directly — as a read-only folder library.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn add_git_library(
     url: String,
     dest: String,

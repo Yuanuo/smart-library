@@ -27,6 +27,9 @@ use crate::toc::TocItem;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
+/// Folded title -> (entry index, is alias).
+type ExactMap = HashMap<String, Vec<(usize, bool)>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TitleKind {
     Book,
@@ -101,7 +104,7 @@ pub struct TitleIndex {
     /// lazily built pinyin keys (`full`, `initials`) when pinyin search is enabled
     pinyin: RwLock<Option<Arc<PinyinTitleIndex>>>,
     /// lazily built exact-match map (`folded title` -> `(entry index, is_alias)`) for book-reference linking
-    exact: RwLock<Option<Arc<HashMap<String, Vec<(usize, bool)>>>>>,
+    exact: RwLock<Option<Arc<ExactMap>>>,
 }
 
 /// Quality of a match, smaller is better; ties keep the tree order.
@@ -808,11 +811,11 @@ impl TitleIndex {
         })
     }
 
-    fn exact_map(&self) -> Arc<HashMap<String, Vec<(usize, bool)>>> {
+    fn exact_map(&self) -> Arc<ExactMap> {
         if let Some(m) = self.exact.read().unwrap().as_ref() {
             return m.clone();
         }
-        let mut map: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
+        let mut map: ExactMap = HashMap::new();
         for (i, e) in self.entries.iter().enumerate() {
             if !matches!(e.kind, TitleKind::Book | TitleKind::Article | TitleKind::Folder) {
                 continue;
@@ -1100,7 +1103,7 @@ mod tests {
         // simplified query matches traditional CBETA book title
         let hits = t.exact_matches("妙法莲华经");
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].1, false);
+        assert!(!hits[0].1);
         assert_eq!(t.entries[hits[0].0].kind, TitleKind::Book);
         assert_eq!(t.book_id(&t.entries[hits[0].0]), Some("T0262"));
         // chapters and juan are not returned as book references
@@ -1112,7 +1115,7 @@ mod tests {
         t.add_aliases(&aliases);
         let alias_hits = t.exact_matches("法華經");
         assert_eq!(alias_hits.len(), 1);
-        assert_eq!(alias_hits[0].1, true);
+        assert!(alias_hits[0].1);
         assert_eq!(t.book_id(&t.entries[alias_hits[0].0]), Some("T0262"));
     }
 

@@ -258,7 +258,9 @@ impl Dictionary {
 
         let size = read_i32_be(data, &mut cursor)?.max(0) as usize;
         let pos_len = read_i32_be(data, &mut cursor)?.max(0) as usize;
-        if pos_len < 2 {
+        // Each position is an 8-byte number: never reserve more than the file
+        // can actually hold (a 40-byte header could otherwise ask for GiBs).
+        if pos_len < 2 || pos_len > data.len().saturating_sub(cursor) / 8 {
             return Err(format!("词典内容分片表无效: {}", path.display()));
         }
         let mut positions = Vec::with_capacity(pos_len);
@@ -335,13 +337,20 @@ impl Dictionary {
             if pos + 17 > title_part.len() {
                 break;
             }
-            let entry_size = i16::from_be_bytes([title_part[pos], title_part[pos + 1]]) as usize;
-            if entry_size < 17 || pos + entry_size > title_part.len() {
+            let entry_size = i16::from_be_bytes([title_part[pos], title_part[pos + 1]]);
+            if entry_size < 17 {
+                break;
+            }
+            let entry_size = entry_size as usize;
+            if pos + entry_size > title_part.len() {
                 break;
             }
             let entry_type = title_part[pos + 6];
-            let title_len =
-                i16::from_be_bytes([title_part[pos + 15], title_part[pos + 16]]) as usize;
+            let Ok(title_len) =
+                usize::try_from(i16::from_be_bytes([title_part[pos + 15], title_part[pos + 16]]))
+            else {
+                break;
+            };
 
             let entry_id = pos as u32;
             pos += entry_size;
@@ -408,8 +417,12 @@ impl Dictionary {
         if pos + 17 > title_part.len() {
             return Err("词条偏移越界".to_string());
         }
-        let entry_size = i16::from_be_bytes([title_part[pos], title_part[pos + 1]]) as usize;
-        if entry_size < 17 || pos + entry_size > title_part.len() {
+        let entry_size = i16::from_be_bytes([title_part[pos], title_part[pos + 1]]);
+        if entry_size < 17 {
+            return Err("词条记录损坏".to_string());
+        }
+        let entry_size = entry_size as usize;
+        if pos + entry_size > title_part.len() {
             return Err("词条记录损坏".to_string());
         }
         let entry_type = title_part[pos + 6];
@@ -423,7 +436,8 @@ impl Dictionary {
             title_part[pos + 13],
             title_part[pos + 14],
         ]);
-        let title_len = i16::from_be_bytes([title_part[pos + 15], title_part[pos + 16]]) as usize;
+        let title_len = usize::try_from(i16::from_be_bytes([title_part[pos + 15], title_part[pos + 16]]))
+            .map_err(|_| "词条标题长度越界".to_string())?;
         if title_len > entry_size - 17 {
             return Err("词条标题长度越界".to_string());
         }
@@ -1137,8 +1151,8 @@ fn is_safe_dict_attr(tag: &str, key: &str, val: &str) -> bool {
         ("a", "href") => {
             let v = val.trim();
             v == "#"
-                || v.len() >= 7 && v[..7].eq_ignore_ascii_case("http://")
-                || v.len() >= 8 && v[..8].eq_ignore_ascii_case("https://")
+                || v.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                || v.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
         }
         ("img", "src") => {
             let v = val.trim().to_ascii_lowercase();
@@ -1217,6 +1231,65 @@ mod tests {
         file.write_all(&content_len.to_be_bytes()).unwrap();
         file.write_all(&title_part).unwrap();
         file.write_all(&content_part).unwrap();
+    }
+
+    #[test]
+    fn dict_attr_slicing_never_splits_a_character() {
+        assert!(is_safe_dict_attr("a", "href", "#"));
+        assert!(is_safe_dict_attr("a", "href", "http://example.com"));
+        assert!(is_safe_dict_attr("a", "href", "HTTPS://example.com"));
+        assert!(!is_safe_dict_attr("a", "href", "javascript:alert(1)"));
+        // 7 and 8 bytes fall inside a multi-byte character: must not panic.
+        assert!(!is_safe_dict_attr("a", "href", "四聖諦"));
+        assert!(!is_safe_dict_attr("a", "href", "1234567四"));
+    }
+
+    #[test]
+    fn negative_entry_size_is_reported_instead_of_panicking() {
+        let dir = std::env::temp_dir().join(format!("sl_dict_bad_size_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("坏词典.words");
+        // header (23 bytes) + 2 positions (16) + one 17-byte record whose
+        // size field is -1, then no content.
+        let title_start = 23 + 16;
+        let content_start = title_start + 17;
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&3i64.to_be_bytes()).unwrap(); // version
+        file.write_all(&0i16.to_be_bytes()).unwrap(); // UTF-8
+        file.write_all(&[1u8]).unwrap(); // zlib
+        file.write_all(&0i32.to_be_bytes()).unwrap(); // metadata length
+        file.write_all(&1i32.to_be_bytes()).unwrap(); // entry count
+        file.write_all(&2i32.to_be_bytes()).unwrap(); // position count
+        file.write_all(&(content_start as i64).to_be_bytes()).unwrap();
+        file.write_all(&0i64.to_be_bytes()).unwrap();
+        let mut record = vec![0u8; 17];
+        record[0..2].copy_from_slice(&(-1i16).to_be_bytes());
+        file.write_all(&record).unwrap();
+        drop(file);
+
+        let dict = Dictionary::open(&path).unwrap();
+        assert!(dict.read_entry_detail(0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absurd_position_count_is_rejected_before_allocating() {
+        let dir = std::env::temp_dir().join(format!("sl_dict_bad_pos_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("坏分片表.words");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&3i64.to_be_bytes()).unwrap();
+        file.write_all(&0i16.to_be_bytes()).unwrap();
+        file.write_all(&[1u8]).unwrap();
+        file.write_all(&0i32.to_be_bytes()).unwrap();
+        file.write_all(&0i32.to_be_bytes()).unwrap();
+        file.write_all(&i32::MAX.to_be_bytes()).unwrap();
+        drop(file);
+
+        assert!(Dictionary::open(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

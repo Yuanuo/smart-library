@@ -209,7 +209,7 @@ pub fn sanitize_disk_name(title: &str, fallback: &str) -> String {
     }
     let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.' || c == '_');
     let mut out: String = trimmed.chars().take(80).collect();
-    out = out.trim_end_matches(|c: char| c == ' ' || c == '.').to_string();
+    out = out.trim_end_matches([' ', '.']).to_string();
     if out.is_empty() {
         out = fallback.to_string();
     }
@@ -1576,9 +1576,8 @@ impl FolderLibrary {
             let article = self.article_with_issue(&f.rel, None, |reason| {
                 on_issue(FolderIndexIssue { path: f.rel.clone(), reason, metadata_only: true });
             });
-            let a = article.map_err(|reason| {
+            let a = article.inspect_err(|reason| {
                 on_issue(FolderIndexIssue { path: f.rel.clone(), reason: reason.clone(), metadata_only: false });
-                reason
             })?;
             let folders: Vec<&str> = {
                 let mut v: Vec<&str> = f.rel.split('/').collect();
@@ -1883,7 +1882,7 @@ impl FolderLibrary {
             std::collections::HashMap::new();
 
         let dirs = self.dirs();
-        for rel_dir in std::iter::once(String::new()).chain(dirs.into_iter()) {
+        for rel_dir in std::iter::once(String::new()).chain(dirs) {
             let meta_path = if rel_dir.is_empty() {
                 self.root.join(DIR_META_FILE)
             } else {
