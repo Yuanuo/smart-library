@@ -144,12 +144,13 @@ fn register_tokenizers(index: &Index) {
 }
 
 /// Facet dimensions, in display order: (root, label).
-pub const FACET_DIMENSIONS: [(&str, &str); 5] = [
+pub const FACET_DIMENSIONS: [(&str, &str); 6] = [
     ("/bulei", "部类"),
     ("/period", "时域"),
     ("/person", "人物"),
     ("/canon", "文集"),
     ("/kind", "典类"),
+    ("/tags", "Tags"),
 ];
 
 /// Dimensions whose two levels are listed together (`部類` and `部類/子類`).
@@ -431,9 +432,24 @@ fn make_doc(f: &Fields, d: &IndexDoc, tops: &mut BTreeMap<String, BTreeSet<Strin
     doc.add_text(f.book, &d.book);
     doc.add_u64(f.juan, d.juan as u64);
     doc.add_text(f.title, &d.title);
-    // Titles remain searchable even when the user excludes the body.
+    // Titles and aliases remain searchable even when the user excludes the body.
     doc.add_text(f.body, &d.title);
     doc.add_text(f.body1, &d.title);
+    for alias in &d.aliases {
+        let a = alias.trim();
+        if a.is_empty() {
+            continue;
+        }
+        doc.add_text(f.body, a);
+        doc.add_text(f.body1, a);
+        // For folder/note articles, also index `<parent/alias><title>` so queries
+        // like `楞严经讲解第1课` or `楞严经第1课` match without needing a space.
+        if d.juan == 0 && !d.title.is_empty() && a != d.title && !a.contains(&d.title) {
+            let combined = format!("{}{}", a, d.title);
+            doc.add_text(f.body, &combined);
+            doc.add_text(f.body1, &combined);
+        }
+    }
     // index the punctuated text: punctuation is transparent to `aio`,
     // and whitespace still separates Latin words
     doc.add_text(f.body, &d.text);
@@ -1016,7 +1032,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(book, path, text)| {
-            Ok(IndexDoc { path: path.into(), book: book.into(), juan: 1, title: book.into(), text: text.into(), facets: vec![], keys: vec![] })
+            Ok(IndexDoc { path: path.into(), book: book.into(), juan: 1, title: book.into(), text: text.into(), facets: vec![], keys: vec![], aliases: vec![] })
         });
         build_index(d.path(), serde_json::json!({}), 3, docs, &Overlay::default(), |_, _| {}).unwrap();
         let idx = SearchIndex::open(d.path()).unwrap();
@@ -1038,7 +1054,7 @@ mod tests {
         props.set("lib", None, "allow", &[("index_content".into(), vec!["on".into()])].into_iter().collect()).unwrap();
         let make = |path: &str, key: &str, title: &str| Ok(IndexDoc {
             path: path.into(), book: "book".into(), juan: 0, title: title.into(), text: "秘密正文".into(),
-            facets: vec![], keys: vec![(String::new(), key.into())],
+            facets: vec![], keys: vec![(String::new(), key.into())], aliases: vec![],
         });
         let d = tempdir::Dir::new();
         build_index(d.path(), serde_json::json!({}), 2, vec![make("one", "one", "第一标题"), make("two", "allow", "第二标题")].into_iter(), &props.overlay("lib").unwrap(), |_, _| {}).unwrap();
@@ -1080,7 +1096,7 @@ mod tests {
         assert_eq!(locate(&article_title.search_view(), "语录", MatchMode::Phrase).len(), 1);
         let ordinary_html = crate::article::read_article("<body><h2>语录</h2><p>正文</p></body>", "a/article", None);
         assert_eq!(locate(&ordinary_html.search_view(), "语录", MatchMode::Phrase).len(), 1);
-        let doc = |path: &str, text: String| Ok(IndexDoc { path: path.into(), book: path.into(), juan: 0, title: "测试条目".into(), text, facets: vec![], keys: vec![] });
+        let doc = |path: &str, text: String| Ok(IndexDoc { path: path.into(), book: path.into(), juan: 0, title: "测试条目".into(), text, facets: vec![], keys: vec![], aliases: vec![] });
         let dir = tempdir::Dir::new();
         build_index(dir.path(), serde_json::json!({}), 2, vec![doc("A/音樂", view.plain.clone()), doc("A/other", other.search_view().plain)].into_iter(), &Overlay::default(), |_, _| {}).unwrap();
         let index = SearchIndex::open(dir.path()).unwrap();
@@ -1091,6 +1107,68 @@ mod tests {
         let mut phrase = SearchRequest::new("alpha beta");
         phrase.mode = MatchMode::Phrase;
         assert_eq!(index.search(&phrase).unwrap().total_volumes, 0);
+    }
+
+    #[test]
+    fn aliases_and_parent_titles_are_searchable_in_full_text() {
+        // 1. Folder library: parent folder name + `.meta.json` alias + child title + body
+        let folder_dir = tempdir::Dir::new();
+        std::fs::create_dir_all(folder_dir.path().join("楞严经讲解")).unwrap();
+        std::fs::write(folder_dir.path().join("楞严经讲解/第1课.md"), "七处征心，八还辨见。").unwrap();
+        std::fs::write(
+            folder_dir.path().join("楞严经讲解/.meta.json"),
+            r#"{"." : {"aliases": ["楞严经"]}}"#,
+        )
+        .unwrap();
+        let lib = crate::folder::FolderLibrary::open(folder_dir.path(), crate::folder::FolderFilter::default()).unwrap();
+        let files = lib.files();
+        let idx_dir = tempdir::Dir::new();
+        build_index(
+            idx_dir.path(),
+            serde_json::json!({}),
+            files.len(),
+            lib.docs(&files),
+            &Overlay::default(),
+            |_, _| {},
+        )
+        .unwrap();
+        let idx = SearchIndex::open(idx_dir.path()).unwrap();
+        for q in ["楞严经讲解第1课", "楞严经讲解 第1课", "楞严经第1课", "楞严经 第1课", "楞严经 七处征心"] {
+            let mut req = SearchRequest::new(q);
+            req.mode = MatchMode::Loose;
+            let res = idx.search(&req).unwrap();
+            assert_eq!(res.total_volumes, 1, "folder query failed: {}", q);
+            assert_eq!(res.hits[0].path, "楞严经讲解/第1课.md");
+        }
+        // Phrase match also works for concatenated parent/alias + child title
+        assert_eq!(idx.search(&SearchRequest::new("楞严经讲解第1课")).unwrap().total_volumes, 1);
+        assert_eq!(idx.search(&SearchRequest::new("楞严经第1课")).unwrap().total_volumes, 1);
+
+        // 2. Internal notes library: parent note title + `props.db` alias + child title + body
+        let notes = crate::notes::NotesStore::memory().unwrap();
+        let parent = notes.create(None, "妙法莲华经讲记", "").unwrap();
+        let child = notes.create(Some(parent), "第一讲", "方便品开示实相。").unwrap();
+        let props = crate::props::Props::memory().unwrap();
+        props.set_aliases("notes", None, &parent.to_string(), &["法华经".into()]).unwrap();
+        let rows = notes.rows().unwrap();
+        let docs = crate::notes::docs(&rows, "个人笔记");
+        let n_idx_dir = tempdir::Dir::new();
+        build_index(
+            n_idx_dir.path(),
+            serde_json::json!({}),
+            docs.len(),
+            docs.into_iter().map(Ok),
+            &props.overlay("notes").unwrap(),
+            |_, _| {},
+        )
+        .unwrap();
+        let n_idx = SearchIndex::open(n_idx_dir.path()).unwrap();
+        for q in ["妙法莲华经讲记第一讲", "法华经第一讲", "法华经 方便品"] {
+            let mut req = SearchRequest::new(q);
+            req.mode = MatchMode::Loose;
+            let res = n_idx.search(&req).unwrap();
+            assert!(res.hits.iter().any(|h| h.path == child.to_string()), "notes query failed: {}", q);
+        }
     }
 
     fn filter(root: &str, values: &[&str]) -> Filter {

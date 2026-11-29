@@ -93,6 +93,8 @@ pub struct IndexDoc {
     /// the node and the nodes above it that can carry properties, as
     /// (book id, path), the document itself last (`props::Overlay`)
     pub keys: Vec<(String, String)>,
+    /// extra searchable names (parent folder title, inherited/own aliases)
+    pub aliases: Vec<String>,
 }
 
 /// Every existing volume of every registered CBETA book (LC, Y are not
@@ -122,6 +124,7 @@ pub fn cbeta_docs<'a>(bc: &'a Bookcase, only: Option<&'a HashSet<String>>) -> (u
             text: vt.text,
             facets,
             keys: vec![(book_id.clone(), String::new())],
+            aliases: Vec::new(),
         }))
     });
     (total, iter)
@@ -298,6 +301,7 @@ impl HtmlTree {
                 text: a.text.text,
                 facets,
                 keys: vec![(String::new(), leaf.path.clone())],
+                aliases: Vec::new(),
             })
         });
         (total, iter)

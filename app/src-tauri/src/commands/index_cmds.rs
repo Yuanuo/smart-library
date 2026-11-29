@@ -805,9 +805,28 @@ pub async fn props_set(
         state.props.set(&lib, book_id.as_deref(), &path, &dims)?;
     }
     if let Some(names) = aliases {
-        state
-            .props
-            .set_aliases(&lib, book_id.as_deref(), &path, &names)?;
+        if l.kind == "folder" {
+            let f = state.folder(&l)?;
+            if l.writable {
+                f.set_dir_meta_aliases(&path, &names)?;
+                state
+                    .props
+                    .set_aliases(&lib, book_id.as_deref(), &path, &[])?;
+            } else {
+                let meta_aliases = f.dir_meta_own_aliases(&path);
+                let local_only: Vec<String> = names
+                    .into_iter()
+                    .filter(|a| !meta_aliases.iter().any(|m| m == a.trim()))
+                    .collect();
+                state
+                    .props
+                    .set_aliases(&lib, book_id.as_deref(), &path, &local_only)?;
+            }
+        } else {
+            state
+                .props
+                .set_aliases(&lib, book_id.as_deref(), &path, &names)?;
+        }
         state.titles.write().unwrap().remove(&lib); // the quick search reads them again
     }
     state.sidecar_sync(&lib);

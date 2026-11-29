@@ -1266,6 +1266,8 @@ impl FolderLibrary {
         mut on_issue: impl FnMut(FolderIndexIssue) + 'a,
     ) -> impl Iterator<Item = Result<IndexDoc, String>> + 'a {
         let mut meta_cache: std::collections::HashMap<String, Option<DirMeta>> = std::collections::HashMap::new();
+        let mut alias_cache: std::collections::HashMap<String, Option<std::collections::BTreeMap<String, Vec<String>>>> =
+            std::collections::HashMap::new();
         files.iter().map(move |f| {
             let article = self.article_with_issue(&f.rel, None, |reason| {
                 on_issue(FolderIndexIssue { path: f.rel.clone(), reason, metadata_only: true });
@@ -1303,6 +1305,48 @@ impl FolderLibrary {
                 }
                 apply_dir_meta_facets(&mut facets, &dims);
             }
+            let mut aliases = Vec::new();
+            if let Some(parent_name) = folders.last() {
+                let p = parent_name.trim();
+                if !p.is_empty() {
+                    aliases.push(p.to_string());
+                }
+            }
+            let mut rel_dir = String::new();
+            for depth in 0..=folders.len() {
+                if depth > 0 {
+                    if !rel_dir.is_empty() {
+                        rel_dir.push('/');
+                    }
+                    rel_dir.push_str(folders[depth - 1]);
+                }
+                let entry = alias_cache.entry(rel_dir.clone()).or_insert_with(|| {
+                    let p = if rel_dir.is_empty() {
+                        self.root.join(DIR_META_FILE)
+                    } else {
+                        self.root.join(&rel_dir).join(DIR_META_FILE)
+                    };
+                    read_dir_meta_list_field(&p, "aliases")
+                });
+                if let Some(map) = entry {
+                    if let Some(dir_aliases) = map.get(".") {
+                        for a in dir_aliases {
+                            if !aliases.iter().any(|x| x == a) {
+                                aliases.push(a.clone());
+                            }
+                        }
+                    }
+                    if depth == folders.len() {
+                        if let Some(file_aliases) = map.get(&f.name).or_else(|| map.get(stem_of(&f.name))) {
+                            for a in file_aliases {
+                                if !aliases.iter().any(|x| x == a) {
+                                    aliases.push(a.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut doc = IndexDoc {
                 path: f.rel.clone(),
                 book,
@@ -1311,8 +1355,12 @@ impl FolderLibrary {
                 text,
                 facets,
                 keys: path_keys(&f.rel),
+                aliases,
             };
             crate::props::apply_index_dims(&mut doc, local);
+            if let Some(o) = overlay {
+                o.apply_aliases(&mut doc);
+            }
             Ok(doc)
         })
     }
@@ -1414,8 +1462,96 @@ impl FolderLibrary {
     }
 
     /// Persist a file or folder's own dimensions into its `.meta.json`, preserving
-    /// `"*"`, `"list"` order, and any unrelated fields.
+    /// `"."`, `"list"` order, and any unrelated fields.
     pub fn set_dir_meta_dims(&self, rel: &str, dims: &crate::props::Dims) -> Result<(), String> {
+        let cleaned = crate::props::clean(dims);
+        self.update_dir_meta_entry(rel, !cleaned.is_empty(), |obj| {
+            apply_dims_to_json_obj(obj, &cleaned);
+        })
+    }
+
+    /// Only the `.meta.json` aliases defined directly on `rel` (a folder's `"."`
+    /// / legacy `"*"` or a file's own `"list"` entry).
+    pub fn dir_meta_own_aliases(&self, rel: &str) -> Vec<String> {
+        self.dir_meta_own_list_field(rel, "aliases")
+    }
+
+    /// Persist a file or folder's aliases into its `.meta.json`, preserving all
+    /// other fields and `"list"` order.
+    pub fn set_dir_meta_aliases(&self, rel: &str, aliases: &[String]) -> Result<(), String> {
+        self.set_dir_meta_list_field(rel, "aliases", aliases)
+    }
+
+    /// All non-empty `.meta.json` aliases across all directories and files in the library.
+    pub fn all_dir_meta_aliases(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.all_dir_meta_list_field("aliases")
+    }
+
+    fn dir_meta_own_list_field(&self, rel: &str, key: &str) -> Vec<String> {
+        let Ok(target) = self.abs(rel) else { return Vec::new() };
+        if target.is_dir() {
+            read_dir_meta_list_field(&target.join(DIR_META_FILE), key)
+                .and_then(|mut m| m.remove("."))
+                .unwrap_or_default()
+        } else {
+            let Some(parent) = target.parent() else { return Vec::new() };
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            read_dir_meta_list_field(&parent.join(DIR_META_FILE), key)
+                .and_then(|mut m| m.remove(name).or_else(|| m.remove(stem_of(name))))
+                .unwrap_or_default()
+        }
+    }
+
+    fn set_dir_meta_list_field(&self, rel: &str, key: &str, values: &[String]) -> Result<(), String> {
+        let cleaned = clean_string_list(values);
+        self.update_dir_meta_entry(rel, !cleaned.is_empty(), |obj| {
+            apply_string_list_to_json_obj(obj, key, &cleaned);
+        })
+    }
+
+    fn all_dir_meta_list_field(&self, key: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut dir_cache: std::collections::HashMap<String, std::collections::BTreeMap<String, Vec<String>>> =
+            std::collections::HashMap::new();
+
+        let dirs = self.dirs();
+        for rel_dir in std::iter::once(String::new()).chain(dirs.into_iter()) {
+            let meta_path = if rel_dir.is_empty() {
+                self.root.join(DIR_META_FILE)
+            } else {
+                self.root.join(&rel_dir).join(DIR_META_FILE)
+            };
+            if let Some(mut map) = read_dir_meta_list_field(&meta_path, key) {
+                if let Some(own) = map.remove(".") {
+                    if !own.is_empty() {
+                        out.insert(rel_dir.clone(), own);
+                    }
+                }
+                if !map.is_empty() {
+                    dir_cache.insert(rel_dir, map);
+                }
+            }
+        }
+
+        for f in self.files() {
+            let parent = f.rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            if let Some(map) = dir_cache.get(parent) {
+                if let Some(vals) = map.get(&f.name).or_else(|| map.get(stem_of(&f.name))) {
+                    if !vals.is_empty() {
+                        out.insert(f.rel, vals.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn update_dir_meta_entry(
+        &self,
+        rel: &str,
+        create_if_missing: bool,
+        mut edit: impl FnMut(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Result<(), String> {
         self.need_writable()?;
         let target = self.abs(rel)?;
         let is_dir = target.is_dir();
@@ -1427,8 +1563,7 @@ impl FolderLibrary {
                 .ok_or_else(|| format!("无效路径：{}", rel))?
                 .join(DIR_META_FILE)
         };
-        let cleaned = crate::props::clean(dims);
-        if !meta_path.exists() && cleaned.is_empty() {
+        if !meta_path.exists() && !create_if_missing {
             return Ok(());
         }
         let mut root = if meta_path.exists() {
@@ -1450,7 +1585,7 @@ impl FolderLibrary {
                 .and_then(|v| v.as_object())
                 .cloned()
                 .unwrap_or_default();
-            apply_dims_to_json_obj(&mut dir_obj, &cleaned);
+            edit(&mut dir_obj);
             root.remove("*");
             if dir_obj.is_empty() {
                 root.remove(".");
@@ -1493,12 +1628,12 @@ impl FolderLibrary {
                     );
                     o
                 };
-                apply_dims_to_json_obj(&mut obj, &cleaned);
+                edit(&mut obj);
                 list[idx] = serde_json::Value::Object(obj);
-            } else if !cleaned.is_empty() {
+            } else if create_if_missing {
                 let mut obj = serde_json::Map::new();
                 obj.insert("name".into(), serde_json::Value::String(file_name.to_string()));
-                apply_dims_to_json_obj(&mut obj, &cleaned);
+                edit(&mut obj);
                 list.push(serde_json::Value::Object(obj));
             }
             if !list.is_empty() {
@@ -1755,6 +1890,83 @@ fn parse_dims_obj(fields: &serde_json::Map<String, serde_json::Value>) -> crate:
     crate::props::clean(&raw)
 }
 
+fn clean_string_list(values: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for v in values {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn apply_string_list_to_json_obj(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    values: &[String],
+) {
+    if values.is_empty() {
+        obj.remove(key);
+    } else {
+        obj.insert(
+            key.into(),
+            serde_json::Value::Array(
+                values
+                    .iter()
+                    .map(|s| serde_json::Value::String(s.clone()))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+fn parse_string_list_field(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Vec<String> {
+    let Some(v) = fields.get(key) else {
+        return Vec::new();
+    };
+    let raw: Vec<String> = match v {
+        serde_json::Value::String(s) => vec![s.clone()],
+        serde_json::Value::Array(arr) => {
+            arr.iter().filter_map(|x| x.as_str().map(String::from)).collect()
+        }
+        _ => return Vec::new(),
+    };
+    clean_string_list(&raw)
+}
+
+fn read_dir_meta_list_field(
+    path: &Path,
+    key: &str,
+) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let obj = val.as_object()?;
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(dir_obj) = obj.get(".").or_else(|| obj.get("*")).and_then(|v| v.as_object()) {
+        let vals = parse_string_list_field(dir_obj, key);
+        if !vals.is_empty() {
+            out.insert(".".to_string(), vals);
+        }
+    }
+    if let Some(list) = obj.get("list").and_then(|v| v.as_array()) {
+        for item in list {
+            if let Some(fields) = item.as_object() {
+                if let Some(name) = fields.get("name").and_then(|v| v.as_str()) {
+                    let vals = parse_string_list_field(fields, key);
+                    if !vals.is_empty() {
+                        out.insert(name.to_string(), vals);
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 fn read_dir_meta(path: &Path) -> Option<DirMeta> {
     let text = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -1792,7 +2004,8 @@ fn apply_dir_meta_facets(facets: &mut Vec<Vec<String>>, dims: &crate::props::Dim
             }
         }
         // Fallback to "其他" when a library uses `.meta.json` and a dimension has no value
-        if !facets.iter().any(|f| f.first().map(String::as_str) == Some(dim)) {
+        // (`tags` is optional and never falls back to "其他")
+        if dim != "tags" && !facets.iter().any(|f| f.first().map(String::as_str) == Some(dim)) {
             facets.push(vec![dim.to_string(), "其他".to_string()]);
         }
     }
@@ -2628,6 +2841,84 @@ mod tests {
         assert_eq!(raw3["list"][0]["name"], "b.md");
         assert_eq!(raw3["list"][0]["custom"], "keep-me");
         assert!(raw3["list"][0].get("person").is_none());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dir_meta_aliases_and_tags_round_trip() {
+        let d = tmp("aliases-tags");
+        std::fs::create_dir_all(d.join("专题")).unwrap();
+        std::fs::create_dir_all(d.join("无标签")).unwrap();
+        std::fs::write(d.join("专题/a.md"), "正文 A").unwrap();
+        std::fs::write(d.join("专题/b.md"), "正文 B").unwrap();
+        std::fs::write(d.join("无标签/c.md"), "正文 C").unwrap();
+        std::fs::write(
+            d.join("专题/.meta.json"),
+            r#"{
+  ".": { "canon": "文集", "aliases": "专题简称", "tags": ["公共", "专题"] },
+  "list": [
+    { "name": "a", "aliases": ["甲别名"], "tags": "单标签" },
+    { "name": "b.md", "person": "作者" }
+  ]
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(d.join("无标签/.meta.json"), r#"{"." : {"period": "现代"}}"#).unwrap();
+
+        let lib = FolderLibrary::open(&d, FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+
+        // Aliases are per-node (not inherited)
+        assert_eq!(lib.dir_meta_own_aliases("专题"), vec!["专题简称"]);
+        assert_eq!(lib.dir_meta_own_aliases("专题/a.md"), vec!["甲别名"]);
+        assert!(lib.dir_meta_own_aliases("专题/b.md").is_empty());
+
+        // Tags are inherited dims; a.md overrides, b.md inherits from 专题
+        assert_eq!(
+            lib.dir_meta_own_dims("专题").get("tags"),
+            Some(&vec!["公共".to_string(), "专题".to_string()])
+        );
+        assert_eq!(
+            lib.dir_meta_own_dims("专题/a.md").get("tags"),
+            Some(&vec!["单标签".to_string()])
+        );
+        assert!(!lib.dir_meta_own_dims("专题/b.md").contains_key("tags"));
+        assert_eq!(
+            lib.dir_meta_inherited_dims("专题/b.md").unwrap().get("tags"),
+            Some(&vec!["公共".to_string(), "专题".to_string()])
+        );
+
+        // Facets include `/tags/...` with inheritance, and never fall back to "其他"
+        let files = lib.files();
+        let docs: std::collections::HashMap<String, Vec<Vec<String>>> = lib
+            .docs(&files)
+            .filter_map(|r| r.ok())
+            .map(|doc| (doc.path, doc.facets))
+            .collect();
+        assert!(docs["专题/a.md"].contains(&vec!["tags".into(), "单标签".into()]));
+        assert!(!docs["专题/a.md"].contains(&vec!["tags".into(), "公共".into()]));
+        assert!(docs["专题/b.md"].contains(&vec!["tags".into(), "公共".into()]));
+        assert!(docs["专题/b.md"].contains(&vec!["tags".into(), "专题".into()]));
+        assert!(!docs["无标签/c.md"].iter().any(|f| f.first().map(String::as_str) == Some("tags")));
+
+        // Write aliases on b.md, preserving existing person dim
+        lib.set_dir_meta_aliases("专题/b.md", &[" 乙别名 ".into(), "乙别名".into(), "又名".into()]).unwrap();
+        assert_eq!(lib.dir_meta_own_aliases("专题/b.md"), vec!["乙别名", "又名"]);
+        assert_eq!(lib.dir_meta_own_dims("专题/b.md").get("person"), Some(&vec!["作者".to_string()]));
+
+        // Walk all aliases
+        let all_aliases = lib.all_dir_meta_aliases();
+        assert_eq!(all_aliases.get("专题"), Some(&vec!["专题简称".to_string()]));
+        assert_eq!(all_aliases.get("专题/a.md"), Some(&vec!["甲别名".to_string()]));
+        assert_eq!(all_aliases.get("专题/b.md"), Some(&vec!["乙别名".to_string(), "又名".to_string()]));
+
+        // Clear aliases on b.md removes only aliases key, preserving person
+        lib.set_dir_meta_aliases("专题/b.md", &[]).unwrap();
+        assert!(lib.dir_meta_own_aliases("专题/b.md").is_empty());
+        assert_eq!(lib.dir_meta_own_dims("专题/b.md").get("person"), Some(&vec!["作者".to_string()]));
 
         let _ = std::fs::remove_dir_all(&d);
     }

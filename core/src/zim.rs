@@ -521,6 +521,7 @@ impl Zim {
             text,
             facets: vec![],
             keys: vec![(String::new(), path)],
+            aliases: Vec::new(),
         })
     }
     pub fn read(&mut self, index: usize) -> Result<Vec<u8>, String> {

@@ -870,6 +870,13 @@ pub fn docs(rows: &[NoteRow], library_title: &str) -> Vec<IndexDoc> {
             }
             let book = r.folders.last().cloned().unwrap_or_else(|| library_title.to_string());
             facets.push(vec!["book".to_string(), book.clone()]);
+            let aliases = r
+                .folders
+                .last()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default();
             IndexDoc {
                 path: r.id.to_string(),
                 book,
@@ -878,6 +885,7 @@ pub fn docs(rows: &[NoteRow], library_title: &str) -> Vec<IndexDoc> {
                 text,
                 facets,
                 keys: r.ancestors.iter().chain(std::iter::once(&r.id)).map(|i| (String::new(), i.to_string())).collect(),
+                aliases,
             }
         })
         .collect()

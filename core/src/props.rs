@@ -20,12 +20,13 @@ use std::path::Path;
 use std::sync::Mutex;
 
 /// The dimensions, in display order: (name, label).
-pub const DIMS: [(&str, &str); 5] = [
+pub const DIMS: [(&str, &str); 6] = [
     ("bulei", "部类"),
     ("period", "时域"),
     ("person", "人物"),
     ("canon", "文集"),
     ("kind", "典类"),
+    ("tags", "Tags"),
 ];
 
 /// dimension -> values (an empty list: set to nothing)
@@ -295,7 +296,11 @@ impl Props {
 
     /// The properties of a library, ready to be put into index documents.
     pub fn overlay(&self, lib: &str) -> Result<Overlay, String> {
-        Ok(Overlay { map: self.all(lib)?.into_iter().map(|(b, p, d)| ((b, p), d)).collect(), nav: HashMap::new() })
+        Ok(Overlay {
+            map: self.all(lib)?.into_iter().map(|(b, p, d)| ((b, p), d)).collect(),
+            aliases: self.all_aliases(lib)?,
+            nav: HashMap::new(),
+        })
     }
 }
 
@@ -303,6 +308,7 @@ impl Props {
 #[derive(Debug, Clone, Default)]
 pub struct Overlay {
     map: HashMap<(String, String), Dims>,
+    aliases: HashMap<(String, String), Vec<String>>,
     nav: HashMap<String, Vec<(String, String)>>,
 }
 
@@ -319,7 +325,7 @@ impl Overlay {
     pub fn set_nav_ancestors(&mut self, nav: HashMap<String, Vec<(String, String)>>) { self.nav = nav; }
     pub fn nav_ancestors(&self, id: &str) -> Vec<(String, String)> { self.nav.get(id).cloned().unwrap_or_default() }
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.aliases.is_empty()
     }
 
     pub(crate) fn folder_at(&self, path: &str) -> Option<&Dims> {
@@ -341,8 +347,30 @@ impl Overlay {
         out
     }
 
-    /// Put the properties into the document's facets.
+    /// Append any aliases from `self.aliases` matching the document's ancestor/self keys.
+    pub fn apply_aliases(&self, doc: &mut IndexDoc) {
+        if self.aliases.is_empty() {
+            return;
+        }
+        let lookup = if doc.keys.iter().any(|(book, _)| !book.is_empty()) { &doc.book } else { &doc.path };
+        let mut keys = self.nav.get(lookup).cloned().unwrap_or_default();
+        keys.extend(doc.keys.iter().cloned());
+        let root = (String::new(), String::new());
+        for k in std::iter::once(&root).chain(keys.iter()) {
+            if let Some(names) = self.aliases.get(k) {
+                for name in names {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() && !doc.aliases.iter().any(|x| x == trimmed) {
+                        doc.aliases.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Put the properties into the document's facets and aliases into the document.
     pub fn apply(&self, doc: &mut IndexDoc) {
+        self.apply_aliases(doc);
         if self.map.is_empty() {
             return;
         }
@@ -430,6 +458,7 @@ mod tests {
                 text: "x".into(),
                 facets: vec![vec!["period".into(), "唐".into()], vec!["kind".into(), "txt".into()]],
                 keys,
+                aliases: Vec::new(),
             }
         };
         let mut d = mk("a/x.txt");

@@ -430,7 +430,7 @@ impl AppState {
                 .ok()
                 .and_then(|b| TitleIndex::restore(&b, stamp))
             {
-                t.add_aliases(&self.props.all_aliases(&lib.id).unwrap_or_default());
+                t.add_aliases(&self.library_aliases(lib));
                 let t = Arc::new(t);
                 self.titles.write().unwrap().insert(lib.id.clone(), t.clone());
                 self.titles_version.fetch_add(1, Ordering::Relaxed);
@@ -460,7 +460,7 @@ impl AppState {
                 }
             }
         }
-        built.add_aliases(&self.props.all_aliases(&lib.id).unwrap_or_default());
+        built.add_aliases(&self.library_aliases(lib));
         let t = Arc::new(built);
         self.titles.write().unwrap().insert(lib.id.clone(), t.clone());
         self.titles_version.fetch_add(1, Ordering::Relaxed);
@@ -555,9 +555,48 @@ impl AppState {
         Ok(())
     }
 
-    /// Merge any `props.db` entries of a writable folder library into the
-    /// corresponding `.meta.json` files and clear each migrated entry from
-    /// `props.db` only after its `.meta.json` write succeeds.
+    fn merge_string_lists(primary: Vec<String>, secondary: Vec<String>) -> Vec<String> {
+        let mut out = primary;
+        for v in secondary {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    fn library_aliases(&self, lib: &Library) -> HashMap<(String, String), Vec<String>> {
+        let mut all = self.props.all_aliases(&lib.id).unwrap_or_default();
+        if lib.kind == "folder" {
+            if let Ok(f) = self.folder(lib) {
+                for (rel, meta_aliases) in f.all_dir_meta_aliases() {
+                    let key = (String::new(), rel);
+                    let local = all.remove(&key).unwrap_or_default();
+                    let merged = Self::merge_string_lists(meta_aliases, local);
+                    if !merged.is_empty() {
+                        all.insert(key, merged);
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    fn folder_node_aliases(&self, l: &Library, book_id: Option<&str>, path: &str) -> Vec<String> {
+        let local = self.props.aliases(&l.id, book_id, path).unwrap_or_default();
+        if l.kind == "folder" {
+            let meta = self.folder(l).map(|f| f.dir_meta_own_aliases(path)).unwrap_or_default();
+            Self::merge_string_lists(meta, local)
+        } else {
+            local
+        }
+    }
+
+    /// Merge any `props.db` entries (dims including `tags`, plus `aliases`) of
+    /// a writable folder library into the corresponding `.meta.json` files and
+    /// clear each migrated entry from `props.db` only after its `.meta.json`
+    /// write succeeds. User-level marks (`marks.db`) stay in `marks.db` / sidecar.
     fn migrate_folder_props_to_meta_json(&self, l: &Library) -> Result<usize, String> {
         if self.db_degraded || l.kind != "folder" || !l.writable {
             return Ok(0);
@@ -569,7 +608,14 @@ impl AppState {
             .filter(|(b, _, d)| b.is_empty() && !d.is_empty())
             .map(|(_, p, d)| (p, d))
             .collect();
-        if entries.is_empty() {
+        let alias_entries: Vec<(String, Vec<String>)> = self
+            .props
+            .all_aliases(&l.id)?
+            .into_iter()
+            .filter(|((b, _), names)| b.is_empty() && !names.is_empty())
+            .map(|((_, p), names)| (p, names))
+            .collect();
+        if entries.is_empty() && alias_entries.is_empty() {
             return Ok(0);
         }
         let filter = folder::FolderFilter {
@@ -594,8 +640,27 @@ impl AppState {
             self.props.set(&l.id, None, &path, &Dims::new())?;
             migrated_paths.push(path);
         }
-        if !migrated_paths.is_empty() {
+        let mut migrated_aliases = false;
+        for (path, aliases) in alias_entries {
+            let Ok(target) = f.abs(&path) else {
+                continue;
+            };
+            if !target.exists() {
+                let _ = self.props.set_aliases(&l.id, None, &path, &[]);
+                continue;
+            }
+            let merged = Self::merge_string_lists(f.dir_meta_own_aliases(&path), aliases);
+            f.set_dir_meta_aliases(&path, &merged)?;
+            self.props.set_aliases(&l.id, None, &path, &[])?;
+            migrated_aliases = true;
+        }
+        if !migrated_paths.is_empty() || migrated_aliases {
             let _ = self.sidecar_write(l);
+        }
+        if migrated_aliases {
+            self.titles.write().unwrap().remove(&l.id);
+        }
+        if !migrated_paths.is_empty() {
             let dir = self.index_dir(&l.id);
             if dir.join("smart-library-index.json").exists() {
                 self.mark_dirty(
@@ -5348,7 +5413,7 @@ pub async fn props_get(lib: String, book_id: Option<String>, path: String, state
         own,
         derived,
         tags: state.marks.node_tags(&lib, book_id.as_deref(), &path).unwrap_or_default(),
-        aliases: state.props.aliases(&lib, book_id.as_deref(), &path).unwrap_or_default(),
+        aliases: state.folder_node_aliases(&l, book_id.as_deref(), &path),
     })
 }
 
@@ -5784,7 +5849,7 @@ mod library_id_tests {
         props.set("lib", None, "article", &[("index_content".into(), vec!["on".into()])].into_iter().collect()).unwrap();
         let mut overlay = props.overlay("lib").unwrap();
         overlay.set_nav_ancestors(navigation_ancestors(&nodes));
-        let mut doc = smart_library_core::library::IndexDoc { path: "child".into(), book: "".into(), juan: 0, title: "标题".into(), text: "正文".into(), facets: vec![], keys: vec![(String::new(), "child".into())] };
+        let mut doc = smart_library_core::library::IndexDoc { path: "child".into(), book: "".into(), juan: 0, title: "标题".into(), text: "正文".into(), facets: vec![], keys: vec![(String::new(), "child".into())], aliases: vec![] };
         overlay.apply(&mut doc);
         assert_eq!(doc.text, "正文");
         let mut sibling = doc.clone(); sibling.path = "article".into(); sibling.keys = vec![(String::new(), "article".into())];
@@ -6361,6 +6426,105 @@ mod library_id_tests {
         let parsed = parse_external_action_url(&valid, &token).unwrap();
         assert_eq!(parsed.get("type").and_then(|v| v.as_str()), Some("search"));
         assert_eq!(parsed.get("text").and_then(|v| v.as_str()), Some("四谛"));
+    }
+
+    #[test]
+    fn sidecar_enable_migrates_aliases_and_tags_dim_while_keeping_user_marks() {
+        let tmp = std::env::temp_dir().join(format!("sl_alias_tag_mig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(root.join("专题")).unwrap();
+        std::fs::write(root.join("专题/文章.md"), "内容").unwrap();
+        std::fs::write(
+            root.join("专题/.meta.json"),
+            r#"{"list": [{"name": "文章.md", "aliases": ["旧别名"]}]}"#,
+        )
+        .unwrap();
+
+        let mut lib = Library {
+            id: "folder-meta-at".into(),
+            kind: "folder".into(),
+            title: "别名标签迁移库".into(),
+            source: root.to_string_lossy().into_owned(),
+            tree: String::new(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: false,
+            remote: String::new(),
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        // Document-level props (`tags` dim) and `aliases` set while read-only
+        state.props.set(&lib.id, None, "专题", &Dims::from([("tags".into(), vec!["禅宗".into()])])).unwrap();
+        state.props.set_aliases(&lib.id, None, "专题/文章.md", &["本地别名".into()]).unwrap();
+        // User-level marks (personal node mark + bookmark)
+        state.marks.set_node_tags(&lib.id, None, "专题/文章.md", "文章", &lib.title, &["待读".into()]).unwrap();
+        state.marks.add(
+            &smart_library_core::marks::MarkNew {
+                kind: "bookmark".into(),
+                lib: lib.id.clone(),
+                path: "专题/文章.md".into(),
+                book_id: None,
+                lb: Some("1".into()),
+                quote: String::new(),
+                note: "我的书签".into(),
+                doc_title: "文章".into(),
+                lib_title: lib.title.clone(),
+                author: String::new(),
+            },
+            &["个人书签标签".into()],
+        ).unwrap();
+
+        // Read-only merges `.meta.json` + local DB for aliases
+        assert_eq!(
+            state.folder_node_aliases(&lib, None, "专题/文章.md"),
+            vec!["旧别名".to_string(), "本地别名".to_string()]
+        );
+        assert_eq!(
+            state.library_aliases(&lib).get(&(String::new(), "专题/文章.md".to_string())),
+            Some(&vec!["旧别名".to_string(), "本地别名".to_string()])
+        );
+
+        // Switch read-only -> writable: `tags` dim & `aliases` migrate into `.meta.json`,
+        // while user-level marks (both `node` and `bookmark`) stay in `marks.db` and `.smart-library/meta.json`
+        lib.writable = true;
+        state.sidecar_enable(&lib).unwrap();
+
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("专题/.meta.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["."]["tags"], "禅宗");
+        assert_eq!(meta["list"][0]["aliases"], serde_json::json!(["旧别名", "本地别名"]));
+        assert!(state.props.all(&lib.id).unwrap().is_empty());
+        assert!(state.props.all_aliases(&lib.id).unwrap().is_empty());
+        assert_eq!(state.marks.node_tags(&lib.id, None, "专题/文章.md").unwrap(), vec!["待读"]);
+
+        let sc = smart_library_core::sidecar::read(&root, &lib.id).unwrap().unwrap();
+        assert!(sc.props.is_empty());
+        assert_eq!(sc.marks.len(), 2);
+
+        // Fresh read-only clone sees the synced `aliases` and inherited `tags` dim from `.meta.json`
+        let clone_state = AppState::new(tmp.join("cfg2"), tmp.join("data2"));
+        let clone_lib = Library {
+            id: "clone-lib".into(),
+            writable: false,
+            remote: "https://example.com/org/repo.git".into(),
+            ..lib.clone()
+        };
+        assert_eq!(
+            clone_state.folder_node_aliases(&clone_lib, None, "专题/文章.md"),
+            vec!["旧别名".to_string(), "本地别名".to_string()]
+        );
+        let clone_folder = clone_state.folder(&clone_lib).unwrap();
+        assert_eq!(
+            clone_folder.dir_meta_dims("专题/文章.md").unwrap().get("tags"),
+            Some(&vec!["禅宗".to_string()])
+        );
+
+        drop(clone_state);
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
 
