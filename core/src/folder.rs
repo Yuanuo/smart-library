@@ -182,7 +182,42 @@ impl EditKind {
 }
 
 /// Shown next to every box that names a local file.
-pub const NAME_RULES: &str = "本地文件名限制：不能包含 \\ / : * ? \" < > | 和控制字符；不能以空格或点开头、结尾；不能用 CON、PRN、AUX、NUL、COM1–9、LPT1–9 等系统保留名；最长 100 个字符；同一文件夹里不分大小写重名。";
+pub const NAME_RULES: &str = "支持任意名称；若包含 \\ / : * ? \" < > | 等系统受限字符或过长，程序会自动生成安全的本地文件名，并在 .meta.json 中保留原显示名称。";
+
+fn is_reserved_disk_name(name: &str) -> bool {
+    let head = name.split('.').next().unwrap_or("").trim_end().to_uppercase();
+    let serial = (head.starts_with("COM") || head.starts_with("LPT"))
+        && head.len() == 4
+        && matches!(head.as_bytes()[3], b'1'..=b'9');
+    ["CON", "PRN", "AUX", "NUL"].contains(&head.as_str()) || serial
+}
+
+/// Turn an arbitrary user title into a cross-platform safe disk name stem.
+pub fn sanitize_disk_name(title: &str, fallback: &str) -> String {
+    let mut cleaned = String::with_capacity(title.len());
+    let mut prev_under = false;
+    for c in title.trim().chars() {
+        if "\\/:*?\"<>|".contains(c) || c.is_control() {
+            if !prev_under {
+                cleaned.push('_');
+                prev_under = true;
+            }
+        } else {
+            cleaned.push(c);
+            prev_under = false;
+        }
+    }
+    let trimmed = cleaned.trim_matches(|c: char| c == ' ' || c == '.' || c == '_');
+    let mut out: String = trimmed.chars().take(80).collect();
+    out = out.trim_end_matches(|c: char| c == ' ' || c == '.').to_string();
+    if out.is_empty() {
+        out = fallback.to_string();
+    }
+    if is_reserved_disk_name(&out) {
+        out.push_str("_1");
+    }
+    out
+}
 
 /// Whether `name` (a file name without its suffix) can be used on every
 /// system. The same strict rule applies everywhere, so a library kept in git
@@ -215,6 +250,8 @@ pub fn check_name(name: &str) -> Result<(), String> {
 #[derive(Debug, Clone)]
 pub struct FolderEntry {
     pub name: String,
+    /// display title (`.meta.json` `title` if set, otherwise folder name or file stem)
+    pub title: String,
     /// path below the root, `/` separated
     pub rel: String,
     pub is_dir: bool,
@@ -224,6 +261,8 @@ pub struct FolderEntry {
 pub struct FolderFile {
     pub rel: String,
     pub name: String,
+    /// display title (`.meta.json` `title` if set, otherwise file stem)
+    pub title: String,
     pub size: u64,
 }
 
@@ -309,6 +348,8 @@ impl FolderLibrary {
         let dir = self.abs(rel)?;
         let mut dirs = Vec::new();
         let mut files = Vec::new();
+        let meta_path = dir.join(DIR_META_FILE);
+        let file_titles = read_dir_titles(&meta_path);
         for e in std::fs::read_dir(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
@@ -320,7 +361,8 @@ impl FolderLibrary {
                 if is_assets_dir(&name) {
                     continue; // the pictures of a note, kept next to it
                 }
-                dirs.push(FolderEntry { name, rel: child, is_dir: true });
+                let title = read_dir_own_title(&dir.join(&name)).unwrap_or_else(|| name.clone());
+                dirs.push(FolderEntry { name, title, rel: child, is_dir: true });
             } else if ft.is_file() {
                 let size = e.metadata().map(|m| m.len()).unwrap_or(0);
                 // the files the program edits are always listed, also in read-only mode
@@ -331,11 +373,16 @@ impl FolderLibrary {
                         list.push(FolderIndexIssue { path: child, reason, metadata_only: false });
                     }
                 } else {
-                    files.push(FolderEntry { name, rel: child, is_dir: false });
+                    let title = file_titles
+                        .get(&name)
+                        .or_else(|| file_titles.get(stem_of(&name)))
+                        .cloned()
+                        .unwrap_or_else(|| title_of(&name).to_string());
+                    files.push(FolderEntry { name, title, rel: child, is_dir: false });
                 }
             }
         }
-        let order = read_dir_order(&dir.join(DIR_META_FILE));
+        let order = read_dir_order(&meta_path);
         let sort_entries = |list: &mut Vec<FolderEntry>| {
             list.sort_by(|a, b| {
                 let oa = order.get(&a.name).or_else(|| order.get(stem_of(&a.name)));
@@ -344,7 +391,7 @@ impl FolderLibrary {
                     (Some(ia), Some(ib)) => ia.cmp(ib),
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => natural_cmp(&a.name, &b.name),
+                    (None, None) => natural_cmp(&a.title, &b.title),
                 }
             });
         };
@@ -364,7 +411,7 @@ impl FolderLibrary {
                     walk(lib, &e.rel, out);
                 } else {
                     let size = lib.abs(&e.rel).ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
-                    out.push(FolderFile { rel: e.rel, name: e.name, size });
+                    out.push(FolderFile { rel: e.rel, name: e.name, title: e.title, size });
                 }
             }
         }
@@ -570,28 +617,53 @@ impl FolderLibrary {
 
     /// A new file in the folder `parent`; returns its path below the root.
     /// `main`: the name without the suffix (automatic when `None`).
+    fn free_disk_stem(dir: &Path, stem: &str, suffix: &str) -> Result<String, String> {
+        let first = format!("{}{}", stem, suffix);
+        if !Self::taken(dir, &first) {
+            return Ok(stem.to_string());
+        }
+        for n in 2..10000 {
+            let cand = format!("{}-{}", stem, n);
+            if !Self::taken(dir, &format!("{}{}", cand, suffix)) {
+                return Ok(cand);
+            }
+        }
+        Err("没有可用的文件名".into())
+    }
+
     pub fn create(&self, parent: &str, main: Option<&str>, kind: EditKind) -> Result<String, String> {
         self.need_writable()?;
         let dir = self.abs(parent)?;
         if !dir.is_dir() {
             return Err(format!("文件夹不存在：{}", parent));
         }
-        let main = match main.map(str::trim).filter(|m| !m.is_empty()) {
+        let raw_title = match main.map(str::trim).filter(|m| !m.is_empty()) {
             Some(m) => m.to_string(),
             None => self.free_name(parent, kind)?,
         };
-        check_name(&main)?;
-        let file = format!("{}{}", main, kind.suffix());
-        if Self::taken(&dir, &file) {
-            return Err(format!("这里已经有叫「{}」的文件", file));
-        }
+        let (disk_stem, custom_title) = if check_name(&raw_title).is_ok() {
+            let file = format!("{}{}", raw_title, kind.suffix());
+            if Self::taken(&dir, &file) {
+                return Err(format!("这里已经有叫「{}」的文件", file));
+            }
+            (raw_title.clone(), None)
+        } else {
+            let safe = sanitize_disk_name(&raw_title, kind.base_name());
+            let stem = Self::free_disk_stem(&dir, &safe, kind.suffix())?;
+            (stem, Some(raw_title.clone()))
+        };
+        let file = format!("{}{}", disk_stem, kind.suffix());
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(dir.join(&file))
             .map_err(|e| format!("{}: {}", file, e))?;
-        std::io::Write::write_all(&mut f, kind.initial(&main).as_bytes()).map_err(|e| format!("{}: {}", file, e))?;
-        Ok(if parent.is_empty() { file } else { format!("{}/{}", parent, file) })
+        std::io::Write::write_all(&mut f, kind.initial(&raw_title).as_bytes()).map_err(|e| format!("{}: {}", file, e))?;
+        let rel = if parent.is_empty() { file } else { format!("{}/{}", parent, file) };
+        if let Some(t) = custom_title {
+            self.set_dir_meta_title(&rel, Some(&t))?;
+        }
+        Ok(rel)
     }
 
     /// New folders in the folder `parent`; `path` may name several levels
@@ -599,7 +671,10 @@ impl FolderLibrary {
     /// last one, below the root.
     pub fn create_dir(&self, parent: &str, path: &str) -> Result<String, String> {
         self.need_writable()?;
-        let parts = split_path(path)?;
+        let parts: Vec<String> = path.split(['/', '\\']).map(|p| p.trim().to_string()).collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return Err("名称不能为空".into());
+        }
         let mut rel = parent.to_string();
         let mut made = false;
         for part in parts {
@@ -607,16 +682,33 @@ impl FolderLibrary {
             if !dir.is_dir() {
                 return Err(format!("文件夹不存在：{}", rel));
             }
-            let next = if rel.is_empty() { part.clone() } else { format!("{}/{}", rel, part) };
-            if Self::taken(&dir, &part) {
-                if !self.abs(&next)?.is_dir() {
-                    return Err(format!("这里已经有叫「{}」的文件", part));
+            if check_name(&part).is_ok() {
+                let next = if rel.is_empty() { part.clone() } else { format!("{}/{}", rel, part) };
+                if Self::taken(&dir, &part) {
+                    if !self.abs(&next)?.is_dir() {
+                        return Err(format!("这里已经有叫「{}」的文件", part));
+                    }
+                } else {
+                    std::fs::create_dir(dir.join(&part)).map_err(|e| format!("{}: {}", part, e))?;
+                    made = true;
                 }
+                rel = next;
             } else {
-                std::fs::create_dir(dir.join(&part)).map_err(|e| format!("{}: {}", part, e))?;
+                // Reuse an existing child folder whose display title already matches `part`
+                if let Ok(existing) = self.children(&rel) {
+                    if let Some(found) = existing.into_iter().find(|e| e.is_dir && e.title == part) {
+                        rel = found.rel;
+                        continue;
+                    }
+                }
+                let safe = sanitize_disk_name(&part, "文件夹");
+                let disk_name = Self::free_disk_stem(&dir, &safe, "")?;
+                let next = if rel.is_empty() { disk_name.clone() } else { format!("{}/{}", rel, disk_name) };
+                std::fs::create_dir(dir.join(&disk_name)).map_err(|e| format!("{}: {}", disk_name, e))?;
+                self.set_dir_meta_title(&next, Some(&part))?;
                 made = true;
+                rel = next;
             }
-            rel = next;
         }
         if !made {
             return Err(format!("这里已经有叫「{}」的文件夹", path.trim()));
@@ -625,20 +717,32 @@ impl FolderLibrary {
     }
 
     /// Give a folder another name; returns its new path.
+    /// Valid cross-platform names rename the directory on disk; names with
+    /// restricted characters keep the disk path and persist `title` in `.meta.json`.
     fn rename_dir(&self, rel: &str, name: &str) -> Result<String, String> {
         let name = name.trim();
-        check_name(name)?;
+        if name.is_empty() {
+            return Err("名称不能为空".into());
+        }
         let path = self.abs(rel)?;
         let parent = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let old_name = rel.rsplit('/').next().unwrap_or(rel);
-        if old_name == name {
+        if check_name(name).is_err() {
+            self.set_dir_meta_title(rel, Some(name))?;
             return Ok(rel.to_string());
         }
-        if old_name.to_lowercase() != name.to_lowercase() && Self::taken(path.parent().unwrap_or(&self.root), name) {
+        if old_name == name {
+            self.set_dir_meta_title(rel, None)?;
+            return Ok(rel.to_string());
+        }
+        let parent_dir = path.parent().unwrap_or(&self.root);
+        if old_name.to_lowercase() != name.to_lowercase() && Self::taken(parent_dir, name) {
             return Err(format!("这里已经有叫「{}」的文件或文件夹", name));
         }
         let new_rel = if parent.is_empty() { name.to_string() } else { format!("{}/{}", parent, name) };
         std::fs::rename(&path, self.abs(&new_rel)?).map_err(|e| format!("{}: {}", rel, e))?;
+        let _ = rename_list_meta_entry(&parent_dir.join(DIR_META_FILE), old_name, name, false);
+        let _ = self.set_dir_meta_title(&new_rel, None);
         Ok(new_rel)
     }
 
@@ -650,7 +754,8 @@ impl FolderLibrary {
             return Err("不能移动整个知识库".into());
         }
         let path = self.abs(rel)?;
-        if path.is_dir() {
+        let is_dir = path.is_dir();
+        if is_dir {
             if parent == rel || parent.starts_with(&format!("{}/", rel)) {
                 return Err("不能把文件夹移到它自己里面".into());
             }
@@ -672,10 +777,17 @@ impl FolderLibrary {
         if Self::taken(&dest, name) {
             return Err(format!("目标文件夹里已经有叫「{}」的文件或文件夹", name));
         }
+        let src_dir = path.parent().unwrap_or(&self.root).to_path_buf();
         std::fs::rename(&path, dest.join(name)).map_err(|e| format!("{}: {}", rel, e))?;
+        // Carry any `.meta.json` list entry from the old parent dir to the destination dir
+        if let Some(entry) = remove_list_meta_entry(&src_dir.join(DIR_META_FILE), name) {
+            if entry.keys().any(|k| k != "name") {
+                let _ = upsert_list_meta_entry(&dest.join(DIR_META_FILE), name, entry);
+            }
+        }
         // the links of a note to its pictures are relative: they are written again for the new place
         let new_rel = if parent.is_empty() { name.to_string() } else { format!("{}/{}", parent, name) };
-        if dest.join(name).is_dir() {
+        if is_dir {
             let prefix = format!("{}/", new_rel);
             for f in self.files().into_iter().filter(|f| f.rel.starts_with(&prefix)) {
                 self.relink(&f.rel);
@@ -708,7 +820,8 @@ impl FolderLibrary {
     }
 
     /// Give an editable file or a folder another name (a file keeps its
-    /// suffix); returns its new path.
+    /// suffix); returns its new path. Valid cross-platform names rename on disk;
+    /// names with restricted characters keep the disk path and persist `title` in `.meta.json`.
     pub fn rename(&self, rel: &str, main: &str) -> Result<String, String> {
         self.need_writable()?;
         if !rel.is_empty() && self.abs(rel)?.is_dir() {
@@ -716,19 +829,28 @@ impl FolderLibrary {
         }
         let (path, kind) = self.editable(rel)?;
         let main = main.trim();
-        check_name(main)?;
+        if main.is_empty() {
+            return Err("名称不能为空".into());
+        }
+        if check_name(main).is_err() {
+            self.set_dir_meta_title(rel, Some(main))?;
+            return Ok(rel.to_string());
+        }
         let parent = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
         let file = format!("{}{}", main, kind.suffix());
         let new_rel = if parent.is_empty() { file.clone() } else { format!("{}/{}", parent, file) };
         let old_name = rel.rsplit('/').next().unwrap_or(rel);
+        let parent_dir = path.parent().unwrap_or(&self.root);
         if old_name == file {
+            self.set_dir_meta_title(rel, None)?;
             return Ok(rel.to_string());
         }
         // a change of case only is the same file
-        if old_name.to_lowercase() != file.to_lowercase() && Self::taken(path.parent().unwrap_or(&self.root), &file) {
+        if old_name.to_lowercase() != file.to_lowercase() && Self::taken(parent_dir, &file) {
             return Err(format!("这里已经有叫「{}」的文件", file));
         }
         std::fs::rename(&path, self.abs(&new_rel)?).map_err(|e| format!("{}: {}", rel, e))?;
+        let _ = rename_list_meta_entry(&parent_dir.join(DIR_META_FILE), old_name, &file, true);
         Ok(new_rel)
     }
 
@@ -737,7 +859,10 @@ impl FolderLibrary {
     pub fn delete(&self, rel: &str) -> Result<(), String> {
         let (path, _) = self.editable(rel)?;
         let names = self.referenced_pictures(rel);
+        let parent_dir = path.parent().unwrap_or(&self.root).to_path_buf();
+        let file_name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         self.to_trash(&path, rel, "file")?;
+        let _ = remove_list_meta_entry(&parent_dir.join(DIR_META_FILE), &file_name);
         self.forget_pictures(&names);
         Ok(())
     }
@@ -753,7 +878,10 @@ impl FolderLibrary {
             return Err(format!("文件夹不存在：{}", rel));
         }
         let names = self.referenced_pictures(rel);
+        let parent_dir = path.parent().unwrap_or(&self.root).to_path_buf();
+        let dir_name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         self.to_trash(&path, rel, "dir")?;
+        let _ = remove_list_meta_entry(&parent_dir.join(DIR_META_FILE), &dir_name);
         self.forget_pictures(&names);
         Ok(())
     }
@@ -1268,6 +1396,7 @@ impl FolderLibrary {
         let mut meta_cache: std::collections::HashMap<String, Option<DirMeta>> = std::collections::HashMap::new();
         let mut alias_cache: std::collections::HashMap<String, Option<std::collections::BTreeMap<String, Vec<String>>>> =
             std::collections::HashMap::new();
+        let mut dir_title_cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         files.iter().map(move |f| {
             let article = self.article_with_issue(&f.rel, None, |reason| {
                 on_issue(FolderIndexIssue { path: f.rel.clone(), reason, metadata_only: true });
@@ -1281,14 +1410,32 @@ impl FolderLibrary {
                 v.pop();
                 v
             };
+            let mut folder_titles: Vec<String> = Vec::with_capacity(folders.len());
+            let mut cur_dir = String::new();
+            for part in &folders {
+                if !cur_dir.is_empty() {
+                    cur_dir.push('/');
+                }
+                cur_dir.push_str(part);
+                let title = dir_title_cache
+                    .entry(cur_dir.clone())
+                    .or_insert_with(|| {
+                        read_dir_own_title(&self.root.join(&cur_dir)).unwrap_or_else(|| (*part).to_string())
+                    })
+                    .clone();
+                folder_titles.push(title);
+            }
             let mut facets = Vec::new();
             let mut bulei = vec!["bulei".to_string()];
-            bulei.extend(folders.iter().take(2).map(|s| s.to_string()));
+            bulei.extend(folder_titles.iter().take(2).cloned());
             if bulei.len() > 1 {
                 facets.push(bulei);
             }
-            let book = folders.last().map(|s| s.to_string()).unwrap_or_else(|| {
-                self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            let book = folder_titles.last().cloned().unwrap_or_else(|| {
+                read_library_meta(&self.root)
+                    .title
+                    .or_else(|| self.root.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_default()
             });
             facets.push(vec!["book".to_string(), book.clone()]);
             let ext = ext_of(&f.name);
@@ -1306,8 +1453,8 @@ impl FolderLibrary {
                 apply_dir_meta_facets(&mut facets, &dims);
             }
             let mut aliases = Vec::new();
-            if let Some(parent_name) = folders.last() {
-                let p = parent_name.trim();
+            if let Some(parent_title) = folder_titles.last() {
+                let p = parent_title.trim();
                 if !p.is_empty() {
                     aliases.push(p.to_string());
                 }
@@ -1351,7 +1498,7 @@ impl FolderLibrary {
                 path: f.rel.clone(),
                 book,
                 juan: 0,
-                title: stem_of(&f.name).to_string(),
+                title: f.title.clone(),
                 text,
                 facets,
                 keys: path_keys(&f.rel),
@@ -1485,6 +1632,52 @@ impl FolderLibrary {
     /// All non-empty `.meta.json` aliases across all directories and files in the library.
     pub fn all_dir_meta_aliases(&self) -> std::collections::BTreeMap<String, Vec<String>> {
         self.all_dir_meta_list_field("aliases")
+    }
+
+    /// Display title of a file or folder (prefers `.meta.json` `title` over disk name).
+    pub fn display_title(&self, rel: &str) -> String {
+        if rel.is_empty() {
+            return read_library_meta(&self.root)
+                .title
+                .or_else(|| self.root.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if let Ok(target) = self.abs(rel) {
+            if target.is_dir() {
+                return read_dir_own_title(&target).unwrap_or_else(|| name.to_string());
+            }
+            if let Some(parent) = target.parent() {
+                let titles = read_dir_titles(&parent.join(DIR_META_FILE));
+                if let Some(t) = titles.get(name).or_else(|| titles.get(stem_of(name))) {
+                    return t.clone();
+                }
+            }
+        }
+        title_of(name).to_string()
+    }
+
+    /// Map of `rel_dir -> display_title` for all directories that define a custom `title` in `.meta.json`.
+    pub fn dir_titles(&self) -> std::collections::HashMap<String, String> {
+        let mut out = std::collections::HashMap::new();
+        for d in self.dirs() {
+            if let Some(t) = read_dir_own_title(&self.root.join(&d)) {
+                out.insert(d, t);
+            }
+        }
+        out
+    }
+
+    /// Persist or clear a file or folder's display `title` in `.meta.json`.
+    pub fn set_dir_meta_title(&self, rel: &str, title: Option<&str>) -> Result<(), String> {
+        let cleaned = title.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        self.update_dir_meta_entry(rel, cleaned.is_some(), |obj| {
+            if let Some(ref t) = cleaned {
+                obj.insert("title".into(), serde_json::Value::String(t.clone()));
+            } else {
+                obj.remove("title");
+            }
+        })
     }
 
     fn dir_meta_own_list_field(&self, rel: &str, key: &str) -> Vec<String> {
@@ -1832,6 +2025,148 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             }
         }
     }
+}
+
+fn read_dir_own_title(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(DIR_META_FILE)).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    val.as_object()?
+        .get(".")
+        .or_else(|| val.as_object()?.get("*"))?
+        .as_object()?
+        .get("title")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn read_dir_titles(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return map };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { return map };
+    if let Some(arr) = val.get("list").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                if let (Some(name), Some(title)) = (
+                    obj.get("name").and_then(|v| v.as_str()),
+                    obj.get("title").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()),
+                ) {
+                    map.insert(name.to_string(), title.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn find_list_item_idx(list: &[serde_json::Value], name: &str) -> Option<usize> {
+    let stem = stem_of(name);
+    let mut stem_idx = None;
+    for (idx, item) in list.iter().enumerate() {
+        let item_name = item
+            .as_object()
+            .and_then(|o| o.get("name"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.as_str());
+        if item_name == Some(name) {
+            return Some(idx);
+        }
+        if stem_idx.is_none() && item_name == Some(stem) {
+            stem_idx = Some(idx);
+        }
+    }
+    stem_idx
+}
+
+fn write_or_remove_meta_json(meta_path: &Path, root: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    if root.is_empty() {
+        if meta_path.exists() {
+            let _ = std::fs::remove_file(meta_path);
+        }
+        return Ok(());
+    }
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|e| e.to_string())?
+        + "\n";
+    std::fs::write(meta_path, text.as_bytes()).map_err(|e| format!("{}: {}", meta_path.display(), e))
+}
+
+fn remove_list_meta_entry(
+    meta_path: &Path,
+    name: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    let mut root = serde_json::from_str::<serde_json::Value>(&text).ok()?.as_object()?.clone();
+    let mut list = root.get("list")?.as_array()?.clone();
+    let idx = find_list_item_idx(&list, name)?;
+    let removed = list.remove(idx);
+    if list.is_empty() {
+        root.remove("list");
+    } else {
+        root.insert("list".into(), serde_json::Value::Array(list));
+    }
+    let _ = write_or_remove_meta_json(meta_path, root);
+    removed.as_object().cloned()
+}
+
+fn rename_list_meta_entry(
+    meta_path: &Path,
+    old_name: &str,
+    new_name: &str,
+    clear_title: bool,
+) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(meta_path) else { return Ok(()) };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { return Ok(()) };
+    let Some(mut root) = val.as_object().cloned() else { return Ok(()) };
+    let Some(mut list) = root.get("list").and_then(|v| v.as_array()).cloned() else { return Ok(()) };
+    let Some(idx) = find_list_item_idx(&list, old_name) else { return Ok(()) };
+    match &list[idx] {
+        serde_json::Value::Object(o) => {
+            let mut obj = o.clone();
+            obj.insert("name".into(), serde_json::Value::String(new_name.to_string()));
+            if clear_title {
+                obj.remove("title");
+            }
+            list[idx] = serde_json::Value::Object(obj);
+        }
+        serde_json::Value::String(_) => {
+            list[idx] = serde_json::Value::String(new_name.to_string());
+        }
+        _ => return Ok(()),
+    }
+    root.insert("list".into(), serde_json::Value::Array(list));
+    write_or_remove_meta_json(meta_path, root)
+}
+
+fn upsert_list_meta_entry(
+    meta_path: &Path,
+    name: &str,
+    mut entry: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let mut root = if meta_path.exists() {
+        let text = std::fs::read_to_string(meta_path)
+            .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    let mut list = root
+        .get("list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("name".into(), serde_json::Value::String(name.to_string()));
+    if let Some(idx) = find_list_item_idx(&list, name) {
+        list[idx] = serde_json::Value::Object(entry);
+    } else {
+        list.push(serde_json::Value::Object(entry));
+    }
+    root.insert("list".into(), serde_json::Value::Array(list));
+    write_or_remove_meta_json(meta_path, root)
 }
 
 fn read_dir_order(path: &Path) -> std::collections::HashMap<String, usize> {
@@ -2396,7 +2731,6 @@ mod tests {
         let w = lib.create("", Some("白板甲"), EditKind::Whiteboard).unwrap();
         assert_eq!((m.as_str(), w.as_str()), ("脑图 1.map.json", "白板甲.wbd.json"));
         assert!(lib.create("", Some("白板甲"), EditKind::Whiteboard).is_err());
-        assert!(lib.create("", Some("BAD:name"), EditKind::Markdown).is_err());
         assert!(lib.create("nope", None, EditKind::Markdown).is_err());
         let top: Vec<_> = lib.children("").unwrap().into_iter().map(|e| e.rel).collect();
         assert_eq!(top, vec!["sub", "白板甲.wbd.json", "脑图 1.map.json"]);
@@ -2404,13 +2738,13 @@ mod tests {
         assert_eq!(lib.create_dir("", "资料").unwrap(), "资料");
         assert_eq!(lib.create_dir("资料", "二级").unwrap(), "资料/二级");
         assert!(lib.create_dir("", "资料").is_err());
-        assert!(lib.create_dir("", "ZIDIAO:x").is_err());
+        assert!(lib.create_dir("", " ").is_err());
         // several levels at once, the existing ones are reused
         assert_eq!(lib.create_dir("资料", "三/四\\五").unwrap(), "资料/三/四/五");
         assert_eq!(lib.create_dir("", "资料/三/六").unwrap(), "资料/三/六");
         assert!(lib.create_dir("", "资料/三").is_err()); // nothing new
         assert!(lib.create_dir("", "资料//七").is_err());
-        assert!(lib.create_dir("", "资料/a:b").is_err());
+        assert!(lib.create_dir("", "资料//b").is_err());
         assert!(lib.create_dir("无", "x").is_err());
         assert_eq!(lib.create("资料/二级", None, EditKind::Markdown).unwrap(), "资料/二级/笔记 1.md");
         let t: Vec<_> = lib.children("").unwrap().into_iter().map(|e| e.rel).collect();
@@ -2441,7 +2775,7 @@ mod tests {
         // rename keeps the suffix and refuses a taken name
         assert_eq!(lib.rename(&a, "读书笔记").unwrap(), "sub/读书笔记.md");
         assert!(lib.rename("sub/读书笔记.md", "笔记 2").is_err());
-        assert!(lib.rename("sub/读书笔记.md", "a/b").is_err());
+        assert!(lib.rename("sub/读书笔记.md", "   ").is_err());
         assert_eq!(lib.rename("sub/读书笔记.md", "读书笔记").unwrap(), "sub/读书笔记.md");
         assert!(lib.rename("sub/读书笔记.md", "读书笔记".to_uppercase().as_str()).is_ok());
 
@@ -2466,7 +2800,7 @@ mod tests {
         // rename a folder: what is inside follows
         assert_eq!(lib.rename("甲", "丙").unwrap(), "丙");
         assert!(lib.rename("丙", "乙").is_err());
-        assert!(lib.rename("丙", "a/b").is_err());
+        assert!(lib.rename("丙", "   ").is_err());
         assert!(d.join("丙/内/文.md").is_file());
         assert_eq!(lib.rename("丙", "丙").unwrap(), "丙");
         // move a file and a folder
@@ -2919,6 +3253,65 @@ mod tests {
         lib.set_dir_meta_aliases("专题/b.md", &[]).unwrap();
         assert!(lib.dir_meta_own_aliases("专题/b.md").is_empty());
         assert_eq!(lib.dir_meta_own_dims("专题/b.md").get("person"), Some(&vec!["作者".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn arbitrary_titles_and_meta_json_follow_move_rename_delete() {
+        let d = tmp("arb-title-move");
+        let lib = FolderLibrary::open(&d, FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+
+        // 1. Create folder with restricted chars (`?`, `:`) and nested child
+        let sub = lib.create_dir("", "问答:什么是空性?/子专题").unwrap();
+        let parent_dir = sub.split('/').next().unwrap().to_string();
+        assert!(check_name(&parent_dir).is_ok());
+        assert_eq!(lib.display_title(&parent_dir), "问答:什么是空性?");
+        // Creating another child under the same display title reuses the existing parent dir
+        let sub2 = lib.create_dir("", "问答:什么是空性?/目标夹").unwrap();
+        assert!(sub2.starts_with(&format!("{}/", parent_dir)));
+
+        // 2. Create file with restricted chars (`?`, `"`, `:`)
+        let file_rel = lib.create(&sub, Some("Q1: 为什么会有\"?\""), EditKind::Markdown).unwrap();
+        let file_name = file_rel.rsplit('/').next().unwrap().to_string();
+        assert!(check_name(stem_of(&file_name)).is_ok());
+        assert_eq!(lib.display_title(&file_rel), "Q1: 为什么会有\"?\"");
+        let entries = lib.children(&sub).unwrap();
+        assert_eq!(entries[0].title, "Q1: 为什么会有\"?\"");
+
+        // Attach dims & aliases to the file
+        let mut dims = crate::props::Dims::new();
+        dims.insert("tags".into(), vec!["问答".into()]);
+        lib.set_dir_meta_dims(&file_rel, &dims).unwrap();
+        lib.set_dir_meta_aliases(&file_rel, &["空性问答".into()]).unwrap();
+
+        // 3. Move file from `sub` to `sub2`: `.meta.json` entry moves from `sub` to `sub2`
+        let moved_rel = lib.move_to(&file_rel, &sub2).unwrap();
+        assert!(!d.join(&sub).join(DIR_META_FILE).exists());
+        assert_eq!(lib.display_title(&moved_rel), "Q1: 为什么会有\"?\"");
+        assert_eq!(lib.dir_meta_own_dims(&moved_rel).get("tags"), Some(&vec!["问答".to_string()]));
+        assert_eq!(lib.dir_meta_own_aliases(&moved_rel), vec!["空性问答"]);
+
+        // 4. Rename file to another arbitrary title (with `/`): path stays, `title` updates
+        let same_rel = lib.rename(&moved_rel, "A/B: 最终版?").unwrap();
+        assert_eq!(same_rel, moved_rel);
+        assert_eq!(lib.display_title(&same_rel), "A/B: 最终版?");
+
+        // 5. Rename file to a valid disk name: renames on disk, preserves tags/aliases, clears `title`
+        let clean_rel = lib.rename(&same_rel, "干净名称").unwrap();
+        assert!(clean_rel.ends_with("/干净名称.md"));
+        assert_eq!(lib.display_title(&clean_rel), "干净名称");
+        assert_eq!(lib.dir_meta_own_dims(&clean_rel).get("tags"), Some(&vec!["问答".to_string()]));
+        assert_eq!(lib.dir_meta_own_aliases(&clean_rel), vec!["空性问答"]);
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join(&sub2).join(DIR_META_FILE)).unwrap()).unwrap();
+        assert!(raw["list"][0].get("title").is_none());
+
+        // 6. Delete file: removes its entry from `sub2/.meta.json`
+        lib.delete(&clean_rel).unwrap();
+        assert!(!d.join(&sub2).join(DIR_META_FILE).exists());
 
         let _ = std::fs::remove_dir_all(&d);
     }

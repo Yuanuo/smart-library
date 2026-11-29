@@ -159,7 +159,7 @@ pub async fn ai_doc_text(
         let f = state.folder(&l)?;
         let path = path.ok_or("没有指定文件")?;
         let name = path.rsplit('/').next().unwrap_or(&path);
-        let title = folder::title_of(name).to_string();
+        let title = f.display_title(&path);
         let edit_kind = folder::EditKind::of(name);
         if matches!(edit_kind, Some(folder::EditKind::MindMap) | Some(folder::EditKind::Whiteboard)) {
             let raw = f.read_raw(&path)?;

@@ -444,7 +444,7 @@ impl AppState {
         } else if lib.kind == "folder" {
             let f = self.folder(lib)?;
             let name = Path::new(&lib.source).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            TitleIndex::folder(&f.files(), &f.dirs(), &name)
+            TitleIndex::folder_with_titles(&f.files(), &f.dirs(), &f.dir_titles(), &name)
         } else if lib.kind == "html" {
             TitleIndex::html(&*self.html_tree(lib)?)
         } else {
@@ -488,6 +488,13 @@ impl AppState {
     /// title of a renamed file.
     fn after_move(&self, lib: &str, from: &str, to: &str, before: &[String], title: Option<&str>) {
         if from == to {
+            if let Some(t) = title {
+                let _ = self.marks.rekey(lib, from, to, Some(t));
+                let _ = self.history.rekey(lib, from, to, Some(t));
+                self.sidecar_sync(lib);
+            }
+            self.titles.write().unwrap().remove(lib);
+            self.mark_dirty(lib, before.iter().cloned());
             return;
         }
         let swap = |p: &str| if p == from { to.to_string() } else { format!("{}{}", to, &p[from.len()..]) };
@@ -499,6 +506,7 @@ impl AppState {
             eprintln!("failed to move snapshots for {lib}: {from} -> {to}: {e}");
         }
         self.sidecar_sync(lib);
+        self.titles.write().unwrap().remove(lib);
         {
             let mut stamps = self.stamps.lock().unwrap();
             for b in before {
@@ -2785,7 +2793,7 @@ fn folder_entry_nodes(entries: Vec<folder::FolderEntry>) -> Vec<NodeDto> {
             // in read-write mode a map or board shows with its own icon
             let kind = if !e.is_dir { folder::EditKind::of(&e.name) } else { None };
             NodeDto {
-                title: if e.is_dir { e.name.clone() } else { folder::title_of(&e.name).to_string() },
+                title: e.title,
                 book_id: None,
                 start: None,
                 toc: None,
@@ -3098,7 +3106,7 @@ pub async fn open_node(
                 lib: l.id.clone(),
                 kind: l.kind.clone(),
                 book_id: None,
-                title: folder::title_of(name).to_string(),
+                title: f.display_title(&path),
                 author: path.rsplit_once('/').map(|(d, _)| d.replace('/', " / ")).unwrap_or_default(),
                 path: path.clone(),
                 juan: 0,
@@ -3120,7 +3128,7 @@ pub async fn open_node(
         let plain = f.article(&path, None)?;
         let (ranges, hits, first_hit_lb) = hits_of(&plain.text, query.as_deref(), phrase);
         let a = f.article(&path, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
-        let title = folder::title_of(name).to_string();
+        let title = f.display_title(&path);
         let dir = path.rsplit_once('/').map(|(d, _)| d.replace('/', " / ")).unwrap_or_default();
         return Ok(ReaderDto {
             lib: l.id.clone(),
@@ -3137,7 +3145,7 @@ pub async fn open_node(
                 .enumerate()
                 .map(|(i, s)| VolumeItemDto {
                     idx: i as u16 + 1,
-                    label: folder::title_of(&s.name).to_string(),
+                    label: s.title.clone(),
                     path: s.rel.clone(),
                     exists: true,
                 })
@@ -3802,12 +3810,14 @@ pub async fn resolve_node(
     }
     if l.kind == "folder" {
         let path = path.ok_or("没有指定文件")?;
-        let name = path.rsplit('/').next().unwrap_or(&path);
+        let title = state.folder(&l).map(|f| f.display_title(&path)).unwrap_or_else(|_| {
+            folder::title_of(path.rsplit('/').next().unwrap_or(&path)).to_string()
+        });
         return Ok(NodeIdDto {
             tab: format!("{}|{}", l.id, path),
             lib: l.id.clone(),
             book_id: None,
-            title: folder::title_of(name).to_string(),
+            title,
             path,
         });
     }
@@ -4842,8 +4852,7 @@ pub async fn sibling_kepans(
         "folder" => {
             let f = state.folder(&l)?;
             tauri::async_runtime::spawn_blocking(move || {
-                let cur_name = path.rsplit('/').next().unwrap_or(&path);
-                let cur_title = folder::title_of(cur_name).to_string();
+                let cur_title = f.display_title(&path);
                 let sibs: Vec<(String, String)> = f
                     .siblings(&path)
                     .into_iter()
@@ -4853,10 +4862,7 @@ pub async fn sibling_kepans(
                             Some(folder::EditKind::MindMap) | Some(folder::EditKind::Whiteboard)
                         )
                     })
-                    .map(|s| {
-                        let t = folder::title_of(&s.name).to_string();
-                        (s.rel, t)
-                    })
+                    .map(|s| (s.rel, s.title))
                     .collect();
                 let selected = smart_library_core::article::select_kepan_siblings(&sibs, &path, &cur_title);
                 let opts = RenderOptions::default();
@@ -4930,8 +4936,7 @@ pub async fn ai_doc_structure(
             let f = state.folder(&l)?;
             let p = path.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let name = p.rsplit('/').next().unwrap_or(&p);
-                let title = folder::title_of(name).to_string();
+                let title = f.display_title(&p);
                 let a = f.article(&p, Some(&RenderOptions::default()))?;
                 Ok::<_, String>((title, a.kepans, a.verses))
             })
@@ -5717,7 +5722,7 @@ impl AppState {
 pub(crate) fn read_writable_raw(state: &AppState, lib: &str, id: &str) -> Result<(String, String, String), String> {
     if let Some(f) = rw_folder(state, lib)? {
         let name = id.rsplit('/').next().unwrap_or(id);
-        let title = folder::title_of(name).to_string();
+        let title = f.display_title(id);
         let kind = folder::EditKind::of(name)
             .map(|k| k.content_type().to_string())
             .unwrap_or_else(|| "md".to_string());

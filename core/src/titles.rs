@@ -401,36 +401,64 @@ impl TitleIndex {
 
     /// The files of a folder library, grouped by their folder.
     pub fn folder(files: &[crate::folder::FolderFile], dirs: &[String], root_name: &str) -> TitleIndex {
+        Self::folder_with_titles(files, dirs, &HashMap::new(), root_name)
+    }
+
+    /// The files of a folder library, using `.meta.json` display titles for folders and files.
+    pub fn folder_with_titles(
+        files: &[crate::folder::FolderFile],
+        dirs: &[String],
+        dir_titles: &HashMap<String, String>,
+        root_name: &str,
+    ) -> TitleIndex {
         let mut t = TitleIndex::new();
         let mut group_of: HashMap<String, u32> = HashMap::new();
+        let display_group = |path: &str| -> (String, Vec<String>) {
+            if path.is_empty() {
+                return (root_name.to_string(), Vec::new());
+            }
+            let mut parts = Vec::new();
+            let mut cur = String::new();
+            for seg in path.split('/').filter(|s| !s.is_empty()) {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(seg);
+                let label = dir_titles.get(&cur).map(String::as_str).unwrap_or(seg);
+                parts.push(label.to_string());
+            }
+            (parts.join(" / "), parts)
+        };
         // the folders themselves come first, each under the folder that holds it
         for d in dirs {
-            let (up, name) = d.rsplit_once('/').unwrap_or(("", d));
+            let (up, raw_name) = d.rsplit_once('/').unwrap_or(("", d));
+            let name = dir_titles.get(d).map(String::as_str).unwrap_or(raw_name);
             let g = match group_of.get(up) {
                 Some(&g) => g,
                 None => {
-                    let line = if up.is_empty() { root_name.to_string() } else { up.replace('/', " / ") };
-                    let parts: Vec<&str> = up.split('/').filter(|s| !s.is_empty()).collect();
+                    let (line, owned_parts) = display_group(up);
+                    let parts: Vec<&str> = owned_parts.iter().map(String::as_str).collect();
                     let g = t.add_group(line, "", None, &parts);
                     group_of.insert(up.to_string(), g);
                     g
                 }
             };
-            t.push(TitleEntry { kind: TitleKind::Folder, title: name.to_string(), group: g, path: Some(d.clone()), lb: None }, name, &[]);
+            let extras: &[&str] = if name != raw_name { &[raw_name] } else { &[] };
+            t.push(TitleEntry { kind: TitleKind::Folder, title: name.to_string(), group: g, path: Some(d.clone()), lb: None }, name, extras);
         }
         for f in files {
             let dir = f.rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("").to_string();
             let g = match group_of.get(&dir) {
                 Some(&g) => g,
                 None => {
-                    let line = if dir.is_empty() { root_name.to_string() } else { dir.replace('/', " / ") };
-                    let parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+                    let (line, owned_parts) = display_group(&dir);
+                    let parts: Vec<&str> = owned_parts.iter().map(String::as_str).collect();
                     let g = t.add_group(line, "", None, &parts);
                     group_of.insert(dir, g);
                     g
                 }
             };
-            let title = crate::folder::title_of(&f.name);
+            let title = if f.title.is_empty() { crate::folder::title_of(&f.name) } else { f.title.as_str() };
             t.push(
                 TitleEntry { kind: TitleKind::Article, title: title.to_string(), group: g, path: Some(f.rel.clone()), lb: None },
                 title,
@@ -1014,7 +1042,7 @@ mod tests {
 
     #[test]
     fn lists_the_folders_of_a_folder_library() {
-        let files = vec![crate::folder::FolderFile { rel: "甲/乙/文.md".into(), name: "文.md".into(), size: 1 }];
+        let files = vec![crate::folder::FolderFile { rel: "甲/乙/文.md".into(), name: "文.md".into(), title: "文".into(), size: 1 }];
         let dirs = vec!["甲".to_string(), "甲/乙".to_string()];
         let t = TitleIndex::folder(&files, &dirs, "库");
         let (n, top) = t.top("乙", 5);
@@ -1094,16 +1122,19 @@ mod tests {
             crate::folder::FolderFile {
                 rel: "译作/023 赞戒论浅释·智者走向解脱之教言/赞戒论浅释——智者走向解脱之教言.md".into(),
                 name: "赞戒论浅释——智者走向解脱之教言.md".into(),
+                title: "赞戒论浅释——智者走向解脱之教言".into(),
                 size: 1,
             },
             crate::folder::FolderFile {
                 rel: "译作/046 百业经/00 译序.md".into(),
                 name: "00 译序.md".into(),
+                title: "00 译序".into(),
                 size: 1,
             },
             crate::folder::FolderFile {
                 rel: "译作/046 百业经/01 财天比丘.md".into(),
                 name: "01 财天比丘.md".into(),
+                title: "01 财天比丘".into(),
                 size: 1,
             },
         ];
