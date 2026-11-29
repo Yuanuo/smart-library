@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use zip::ZipArchive;
 
@@ -105,13 +105,26 @@ impl DirSource {
     }
 }
 
+/// Resolve a bookcase-relative path, refusing anything that could leave the root:
+/// absolute paths (`/x`, `C:\x`, `\\server\x`) and `.` / `..` components.
+fn relative(path: &str) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in Path::new(path).components() {
+        match part {
+            Component::Normal(name) => out.push(name),
+            _ => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
 impl Source for DirSource {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        fs::read(self.root.join(path)).ok()
+        fs::read(self.root.join(relative(path)?)).ok()
     }
 
     fn exists(&self, path: &str) -> bool {
-        self.root.join(path).is_file()
+        relative(path).is_some_and(|p| self.root.join(p).is_file())
     }
 
     fn list(&self) -> Vec<String> {
@@ -181,5 +194,40 @@ mod tests {
         assert_eq!(decode_entry_name("a/LZ/經.html".as_bytes()), "a/LZ/經.html");
         // "大乘" in GBK
         assert_eq!(decode_entry_name(&[b'a', b'/', 0xB4, 0xF3, 0xB3, 0xCB]), "a/大乘");
+    }
+
+    #[test]
+    fn dir_source_refuses_paths_outside_the_root() {
+        let d = std::env::temp_dir().join(format!("sl-source-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("index.xml"), b"<x/>").unwrap();
+        fs::write(d.join("ok.txt"), b"ok").unwrap();
+        let outside = d.with_extension("secret");
+        fs::write(&outside, b"secret").unwrap();
+        let secret_name = outside.file_name().unwrap().to_string_lossy().into_owned();
+
+        let src = DirSource::open(&d).unwrap();
+        assert_eq!(src.read("ok.txt").as_deref(), Some(&b"ok"[..]));
+        assert!(src.exists("ok.txt"));
+        let bad = [
+            String::new(),
+            ".".into(),
+            "..".into(),
+            format!("../{secret_name}"),
+            format!("a/../../{secret_name}"),
+            format!("a/../{secret_name}"),
+            outside.to_string_lossy().into_owned(),
+            "/etc/passwd".into(),
+            r"C:\Windows\win.ini".into(),
+            r"\\server\share\x".into(),
+        ];
+        for bad in &bad {
+            assert!(src.read(bad).is_none(), "read({bad:?}) must be refused");
+            assert!(!src.exists(bad), "exists({bad:?}) must be refused");
+        }
+
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_file(&outside);
     }
 }
