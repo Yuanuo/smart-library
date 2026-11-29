@@ -379,7 +379,6 @@ impl FolderLibrary {
                 } else {
                     let title = file_titles
                         .get(&name)
-                        .or_else(|| file_titles.get(stem_of(&name)))
                         .cloned()
                         .unwrap_or_else(|| title_of(&name).to_string());
                     files.push(FolderEntry { name, title, rel: child, is_dir: false });
@@ -389,8 +388,8 @@ impl FolderLibrary {
         let order = read_dir_order(&meta_path);
         let sort_entries = |list: &mut Vec<FolderEntry>| {
             list.sort_by(|a, b| {
-                let oa = order.get(&a.name).or_else(|| order.get(stem_of(&a.name)));
-                let ob = order.get(&b.name).or_else(|| order.get(stem_of(&b.name)));
+                let oa = order.get(&a.name);
+                let ob = order.get(&b.name);
                 match (oa, ob) {
                     (Some(ia), Some(ib)) => ia.cmp(ib),
                     (Some(_), None) => std::cmp::Ordering::Less,
@@ -434,7 +433,7 @@ impl FolderLibrary {
             let t = m
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0);
             for b in f.rel.bytes().chain(f.size.to_le_bytes()).chain(t.to_le_bytes()) {
                 h = (h ^ b as u64).wrapping_mul(1099511628211);
@@ -459,7 +458,7 @@ impl FolderLibrary {
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
+                    .map(|d| d.as_nanos() as u64)
                     .unwrap_or(0);
                 for b in dir.bytes().chain(DIR_META_FILE.bytes()).chain(sz.to_le_bytes()).chain(t.to_le_bytes()) {
                     h = (h ^ b as u64).wrapping_mul(1099511628211);
@@ -1031,7 +1030,10 @@ impl FolderLibrary {
             meta,
             meta_pos,
         });
-        let _ = self.write_trash(&items);
+        if let Err(e) = self.write_trash(&items) {
+            let _ = std::fs::rename(&target, path);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -1428,15 +1430,21 @@ impl FolderLibrary {
     /// Entries from `src/.meta.json` are merged into `dst/.meta.json` under their
     /// final restored filenames instead of creating `.meta 2.json`.
     fn merge_dir(&self, src: &Path, dst: &Path) -> Result<(), String> {
+        let src_meta = src.join(DIR_META_FILE);
+        let dst_meta = dst.join(DIR_META_FILE);
+        let has_src_meta = src_meta.is_file();
+        if has_src_meta && dst_meta.exists() {
+            // Validate destination `.meta.json` before moving any files so corrupt JSON
+            // aborts cleanly without losing source metadata.
+            read_meta_object_strict(&dst_meta)?;
+        }
         let rd = std::fs::read_dir(src).map_err(|e| format!("{}: {}", src.display(), e))?;
         let mut renamed: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        let mut has_src_meta = false;
         for e in rd {
             let e = e.map_err(|err| format!("{}: {}", src.display(), err))?;
             let from = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
             if name == DIR_META_FILE {
-                has_src_meta = true;
                 continue;
             }
             let to = dst.join(&name);
@@ -1456,8 +1464,6 @@ impl FolderLibrary {
             }
         }
         if has_src_meta {
-            let src_meta = src.join(DIR_META_FILE);
-            let dst_meta = dst.join(DIR_META_FILE);
             if !dst_meta.exists() {
                 // Fast path: destination had no `.meta.json`, rename directly if no file names changed.
                 let any_renamed = renamed.iter().any(|(a, b)| a != b);
@@ -1467,21 +1473,47 @@ impl FolderLibrary {
                     return Ok(());
                 }
             }
-            if let Ok(src_root) = read_meta_object_strict(&src_meta) {
-                if let Some(src_list) = src_root.get("list").and_then(|v| v.as_array()) {
-                    for item in src_list {
-                        let old_name = match item {
-                            serde_json::Value::Object(o) => o.get("name").and_then(|v| v.as_str()),
-                            serde_json::Value::String(s) => Some(s.as_str()),
-                            _ => None,
-                        };
-                        let Some(old_name) = old_name else { continue };
-                        let final_name = renamed.get(old_name).map(String::as_str).unwrap_or(old_name);
-                        let _ = insert_list_meta_entry_at(&dst_meta, final_name, item.clone(), None);
+            let src_root = read_meta_object_strict(&src_meta)?;
+            // Merge directory-level `.` (or legacy `*`) properties for keys missing in destination.
+            if let Some(src_dot) = src_root
+                .get(".")
+                .or_else(|| src_root.get("*"))
+                .and_then(|v| v.as_object())
+            {
+                let mut dst_root = read_meta_object_strict(&dst_meta)?;
+                let mut dst_dot = dst_root
+                    .get(".")
+                    .or_else(|| dst_root.get("*"))
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut changed = false;
+                for (k, v) in src_dot {
+                    if !dst_dot.contains_key(k) {
+                        dst_dot.insert(k.clone(), v.clone());
+                        changed = true;
                     }
                 }
+                if changed {
+                    dst_root.remove("*");
+                    dst_root.insert(".".into(), serde_json::Value::Object(dst_dot));
+                    write_or_remove_meta_json(&dst_meta, dst_root)?;
+                }
             }
-            let _ = std::fs::remove_file(&src_meta);
+            if let Some(src_list) = src_root.get("list").and_then(|v| v.as_array()) {
+                for item in src_list {
+                    let old_name = match item {
+                        serde_json::Value::Object(o) => o.get("name").and_then(|v| v.as_str()),
+                        serde_json::Value::String(s) => Some(s.as_str()),
+                        _ => None,
+                    };
+                    let Some(old_name) = old_name else { continue };
+                    let final_name = renamed.get(old_name).map(String::as_str).unwrap_or(old_name);
+                    insert_list_meta_entry_at(&dst_meta, final_name, item.clone(), None)?;
+                }
+            }
+            std::fs::remove_file(&src_meta)
+                .map_err(|e| format!("{}: {}", src_meta.display(), e))?;
         }
         Ok(())
     }
@@ -1627,7 +1659,7 @@ impl FolderLibrary {
                         }
                     }
                     if depth == folders.len() {
-                        if let Some(file_aliases) = map.get(&f.name).or_else(|| map.get(stem_of(&f.name))) {
+                        if let Some(file_aliases) = map.get(&f.name) {
                             for a in file_aliases {
                                 if !aliases.iter().any(|x| x == a) {
                                     aliases.push(a.clone());
@@ -1729,7 +1761,7 @@ impl FolderLibrary {
             let Some(parent) = target.parent() else { return crate::props::Dims::new() };
             let name = rel.rsplit('/').next().unwrap_or(rel);
             read_dir_meta(&parent.join(DIR_META_FILE))
-                .and_then(|dm| dm.get(name).or_else(|| dm.get(stem_of(name))).cloned())
+                .and_then(|dm| dm.get(name).cloned())
                 .unwrap_or_default()
         }
     }
@@ -1792,7 +1824,7 @@ impl FolderLibrary {
             }
             if let Some(parent) = target.parent() {
                 let titles = read_dir_titles(&parent.join(DIR_META_FILE));
-                if let Some(t) = titles.get(name).or_else(|| titles.get(stem_of(name))) {
+                if let Some(t) = titles.get(name) {
                     return t.clone();
                 }
             }
@@ -1833,7 +1865,7 @@ impl FolderLibrary {
             let Some(parent) = target.parent() else { return Vec::new() };
             let name = rel.rsplit('/').next().unwrap_or(rel);
             read_dir_meta_list_field(&parent.join(DIR_META_FILE), key)
-                .and_then(|mut m| m.remove(name).or_else(|| m.remove(stem_of(name))))
+                .and_then(|mut m| m.remove(name))
                 .unwrap_or_default()
         }
     }
@@ -1872,7 +1904,7 @@ impl FolderLibrary {
         for f in self.files() {
             let parent = f.rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             if let Some(map) = dir_cache.get(parent) {
-                if let Some(vals) = map.get(&f.name).or_else(|| map.get(stem_of(&f.name))) {
+                if let Some(vals) = map.get(&f.name) {
                     if !vals.is_empty() {
                         out.insert(f.rel, vals.clone());
                     }
@@ -1930,27 +1962,12 @@ impl FolderLibrary {
             }
         } else {
             let file_name = rel.rsplit('/').next().unwrap_or(rel);
-            let stem = stem_of(file_name);
             let mut list = root
                 .get("list")
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut found_idx = None;
-            for (idx, item) in list.iter().enumerate() {
-                let item_name = item
-                    .as_object()
-                    .and_then(|o| o.get("name"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| item.as_str());
-                if item_name == Some(file_name) {
-                    found_idx = Some(idx);
-                    break;
-                }
-                if found_idx.is_none() && item_name == Some(stem) {
-                    found_idx = Some(idx);
-                }
-            }
+            let found_idx = find_list_item_idx(&list, file_name);
             if let Some(idx) = found_idx {
                 let mut obj = if let Some(o) = list[idx].as_object() {
                     o.clone()
@@ -2079,7 +2096,7 @@ impl FolderLibrary {
                 local.extend(dims.clone());
             }
             if let Some(name) = file_name.filter(|_| depth == folders.len()) {
-                if let Some(own) = entry.as_ref().and_then(|dm| dm.get(name).or_else(|| dm.get(stem_of(name)))) {
+                if let Some(own) = entry.as_ref().and_then(|dm| dm.get(name)) {
                     merge_meta(own, &mut local);
                 }
                 if !rel_dir.is_empty() { rel_dir.push('/'); }
@@ -2204,22 +2221,13 @@ fn read_dir_titles(path: &Path) -> std::collections::HashMap<String, String> {
 }
 
 fn find_list_item_idx(list: &[serde_json::Value], name: &str) -> Option<usize> {
-    let stem = stem_of(name);
-    let mut stem_idx = None;
-    for (idx, item) in list.iter().enumerate() {
-        let item_name = item
-            .as_object()
+    list.iter().position(|item| {
+        item.as_object()
             .and_then(|o| o.get("name"))
             .and_then(|v| v.as_str())
-            .or_else(|| item.as_str());
-        if item_name == Some(name) {
-            return Some(idx);
-        }
-        if stem_idx.is_none() && item_name == Some(stem) {
-            stem_idx = Some(idx);
-        }
-    }
-    stem_idx
+            .or_else(|| item.as_str())
+            == Some(name)
+    })
 }
 
 fn write_or_remove_meta_json(meta_path: &Path, root: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
@@ -2323,41 +2331,19 @@ fn rename_list_meta_entry(
     let mut root = read_meta_object_strict(meta_path)?;
     let Some(mut list) = root.get("list").and_then(|v| v.as_array()).cloned() else { return Ok(()) };
     let Some(idx) = find_list_item_idx(&list, old_name) else { return Ok(()) };
-    let matched_name = match &list[idx] {
-        serde_json::Value::Object(o) => o.get("name").and_then(|v| v.as_str()).unwrap_or(""),
-        serde_json::Value::String(s) => s.as_str(),
-        _ => "",
-    };
-    // If the matched entry is a suffix-less stem shared with another sibling file in the
-    // same directory (e.g. `topic` matching both `topic.md` and `topic.txt`), clone the
-    // entry for `new_name` and keep the shared stem entry for the untouched sibling.
-    let shared_stem_with_sibling = matched_name != old_name
-        && stem_of(old_name) == matched_name
-        && meta_path
-            .parent()
-            .and_then(|dir| std::fs::read_dir(dir).ok())
-            .is_some_and(|rd| {
-                rd.flatten().any(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    n != new_name && n != old_name && stem_of(&n) == matched_name
-                })
-            });
-    let updated = match &list[idx] {
+    match &list[idx] {
         serde_json::Value::Object(o) => {
             let mut obj = o.clone();
             obj.insert("name".into(), serde_json::Value::String(new_name.to_string()));
             if clear_title {
                 obj.remove("title");
             }
-            serde_json::Value::Object(obj)
+            list[idx] = serde_json::Value::Object(obj);
         }
-        serde_json::Value::String(_) => serde_json::Value::String(new_name.to_string()),
+        serde_json::Value::String(_) => {
+            list[idx] = serde_json::Value::String(new_name.to_string());
+        }
         _ => return Ok(()),
-    };
-    if shared_stem_with_sibling {
-        list.insert(idx + 1, updated);
-    } else {
-        list[idx] = updated;
     }
     root.insert("list".into(), serde_json::Value::Array(list));
     write_or_remove_meta_json(meta_path, root)
@@ -3407,7 +3393,7 @@ mod tests {
             r#"{
   ".": { "canon": "文集", "aliases": "专题简称", "tags": ["公共", "专题"] },
   "list": [
-    { "name": "a", "aliases": ["甲别名"], "tags": "单标签" },
+    { "name": "a.md", "aliases": ["甲别名"], "tags": "单标签" },
     { "name": "b.md", "person": "作者" }
   ]
 }

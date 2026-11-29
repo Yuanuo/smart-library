@@ -292,7 +292,7 @@ pub(super) fn folder_snapshot_map(
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         file_map.insert(file.rel.clone(), (file.size, mtime));
         let mut cur = file.rel.as_str();
@@ -315,7 +315,7 @@ pub(super) fn folder_snapshot_map(
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0);
             meta_map.insert(dir, (m.len(), mtime));
         }
@@ -889,7 +889,7 @@ fn meta_file_stamp(root: &Path, meta_dir: &str) -> Option<(u64, u64)> {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
     Some((m.len(), mtime))
 }
