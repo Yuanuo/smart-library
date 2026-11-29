@@ -202,7 +202,7 @@
     {/if}
     {#if libKind === "folder" || libKind === "notes"}
       <button type="button" class="tool-btn" onclick={() => (p.reload = (p.reload ?? 0) + 1)} title="刷新目录" aria-label="刷新目录">
-        <Icon name="snapshot" size={15} />
+        <Icon name="refresh" size={15} />刷新
       </button>
     {/if}
     <span class="grow"></span>

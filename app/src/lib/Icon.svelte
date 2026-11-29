@@ -32,6 +32,9 @@
     <path d="M21 3 3 10.5l7 2.5 2.5 7z" /><path d="M21 3 10 13" />
   {:else if name === "search"}
     <circle cx="10.5" cy="10.5" r="6.5" /><path d="m15.5 15.5 5 5" />
+  {:else if name === "find"}
+    <!-- find in page: a magnifier over text lines -->
+    <circle cx="10.5" cy="10.5" r="6" /><path d="m15 15 4.8 4.8" /><path d="M8 8.5h5M8 11.5h3" />
   {:else if name === "bookmark"}
     <path d="M6.5 3.5h11v17l-5.5-4-5.5 4z" fill="currentColor" fill-opacity="0.2" />
   {:else if name === "tag"}
@@ -85,6 +88,8 @@
     <path d="M17 17h4" stroke-width="1.6" />
   {:else if name === "open-window"}
     <path d="M14 4h6v6" /><path d="M20 4 11 13" /><path d="M18 13v5.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H11" />
+  {:else if name === "refresh"}
+    <path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M8 16H3v5" />
   {:else if name === "snapshot"}
     <path d="M4.2 15.5A8.5 8.5 0 1 0 3.6 10.5" /><path d="M1.8 9.2 3.5 11.4 5.8 9.7" /><path d="M12 7v5.2l2.8 3.2" />
   {/if}

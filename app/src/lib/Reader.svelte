@@ -379,7 +379,6 @@
 
   // ---- context menu: the selected text can be copied, searched or kept
   let menu = $state(null);
-  let hasSelection = $state(false);
   let findFallback = $state(false);
   let findQuery = $state("");
   let findInput = $state();
@@ -440,14 +439,6 @@
   function selectionInReader() {
     const selection = window.getSelection();
     return selection && !selection.isCollapsed && scroller?.contains(selection.anchorNode) && scroller.contains(selection.focusNode) ? selection : null;
-  }
-
-  function extractSelection() {
-    const selection = selectionInReader();
-    const text = selection?.toString().trim();
-    if (!text) return;
-    closeTip();
-    onaction?.({ type: "note", text, lb: lbAt(selection.getRangeAt(0).startContainer), vol, excerpt: clip(text, 40) });
   }
 
   function findNext(backward = false) {
@@ -698,8 +689,6 @@
   }
 </script>
 
-<svelte:document onselectionchange={() => (hasSelection = !!selectionInReader()?.toString().trim())} />
-
 {#if vol}
   <div class="reader">
     <header class="view-bar">
@@ -721,15 +710,12 @@
           </select>
         {/if}
         {#if onaction}
-          <button type="button" class="tool-btn" onclick={() => onaction({ type: "tag", vol })} title={tagTooltip()} aria-label="加标签"><Icon name="tag" size={16} /></button>
-          <button type="button" class="tool-btn" onclick={() => onaction({ type: "props", vol })} title={formatShortcut("props", settings.shortcuts) ? `属性（${formatShortcut("props", settings.shortcuts)}）` : "属性"} aria-label="属性"><Icon name="sliders" size={16} /></button>
+          <button type="button" class="tool-btn" onclick={() => onaction({ type: "tag", vol })} title={tagTooltip()} aria-label="加标签"><Icon name="tag" size={15} />标签</button>
+          <button type="button" class="tool-btn" onclick={() => onaction({ type: "props", vol })} title={formatShortcut("props", settings.shortcuts) ? `属性（${formatShortcut("props", settings.shortcuts)}）` : "属性"} aria-label="属性"><Icon name="sliders" size={15} />属性</button>
         {/if}
-        <button type="button" class="tool-btn read-action" onmousedown={(event) => event.preventDefault()}
-          onclick={() => findInPage(selectionInReader()?.toString().trim() || "")}><Icon name="search" size={15} />页内查找</button>
-        {#if onaction}
-          <button type="button" class="tool-btn read-action" onmousedown={(event) => event.preventDefault()} onclick={extractSelection}
-            disabled={!hasSelection} title="选中正文后加入笔记"><Icon name="file" size={15} />摘录…</button>
-        {/if}
+        <button type="button" class="tool-btn" onmousedown={(event) => event.preventDefault()}
+          onclick={() => findInPage(selectionInReader()?.toString().trim() || "")}
+          title="页内查找" aria-label="页内查找"><Icon name="find" size={15} />查找</button>
         {@render extra?.()}
         <span class="grow"></span>
         {#if vol.hits}<span class="muted">命中 {vol.hits} 处</span>{/if}
@@ -819,7 +805,6 @@
 {/if}
 
 <style>
-  .read-action { gap: 4px; white-space: nowrap; }
   .find-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--line); align-items: center; }
   .tip {
     position: fixed; z-index: 2000; transform: translateX(-50%); max-width: min(32em, calc(100vw - 16px));

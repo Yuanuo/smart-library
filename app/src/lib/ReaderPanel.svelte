@@ -468,7 +468,7 @@
 {#snippet aiBtn()}
   {#if vol?.writable}
     <button type="button" class="tool-btn" onclick={() => (snapshotOpen = true)} title="文档快照（查看、创建或还原历史版本）" aria-label="文档快照">
-      <Icon name="snapshot" size={16} />
+      <Icon name="snapshot" size={15} />快照
     </button>
   {/if}
   {#if settings.aiOn && onai}
@@ -534,8 +534,8 @@
       <div class="view-bar">
         <TitleLink title={p.retitled ?? vol.title} {onlocate} {tabMenuItems} />
         {#if onaction}
-          <button type="button" class="tool-btn" onclick={() => onaction({ type: "tag", vol })} title={tagTooltip()} aria-label="加标签"><Icon name="tag" size={16} /></button>
-          <button type="button" class="tool-btn" onclick={() => onaction({ type: "props", vol })} title={formatShortcut("props", settings.shortcuts) ? `属性（${formatShortcut("props", settings.shortcuts)}）` : "属性"} aria-label="属性"><Icon name="sliders" size={16} /></button>
+          <button type="button" class="tool-btn" onclick={() => onaction({ type: "tag", vol })} title={tagTooltip()} aria-label="加标签"><Icon name="tag" size={15} />标签</button>
+          <button type="button" class="tool-btn" onclick={() => onaction({ type: "props", vol })} title={formatShortcut("props", settings.shortcuts) ? `属性（${formatShortcut("props", settings.shortcuts)}）` : "属性"} aria-label="属性"><Icon name="sliders" size={15} />属性</button>
         {/if}
         {@render aiBtn()}
         <span class="muted status">{status}</span>

@@ -405,8 +405,8 @@
 <div class="board" onkeydown={key}>
   <div class="view-bar">
     <TitleLink {title} {onlocate} {tabMenuItems} />
-    {#if ontag}<button type="button" class="tool-btn" onclick={ontag} title={tagTooltip()} aria-label="加标签"><Icon name="tag" size={16} /></button>{/if}
-    {#if onprops}<button type="button" class="tool-btn" onclick={onprops} title={formatShortcut("props", settings.shortcuts) ? `属性（${formatShortcut("props", settings.shortcuts)}）` : "属性"} aria-label="属性"><Icon name="sliders" size={16} /></button>{/if}
+    {#if ontag}<button type="button" class="tool-btn" onclick={ontag} title={tagTooltip()} aria-label="加标签"><Icon name="tag" size={15} />标签</button>{/if}
+    {#if onprops}<button type="button" class="tool-btn" onclick={onprops} title={formatShortcut("props", settings.shortcuts) ? `属性（${formatShortcut("props", settings.shortcuts)}）` : "属性"} aria-label="属性"><Icon name="sliders" size={15} />属性</button>{/if}
     {@render extra?.()}
     {#if readonly}<span class="muted status">白板（只读）</span>{:else}<span class="muted status">{status}</span>{/if}
     {#if error}<span class="error">{error}</span>{/if}
