@@ -1,4 +1,5 @@
 <script module>
+  import { kv } from "./kv.svelte.js";
   // the note mode is shared by every reader of the window (and kept)
   const NOTE_MODES = [
     ["none", "无", "不显示编注，只读正文"],
@@ -10,12 +11,8 @@
   ];
   const shared = $state({
     noteMode: (() => {
-      try {
-        const m = localStorage.getItem("reader.noteMode");
-        return NOTE_MODES.some(([k]) => k === m) ? m : "color";
-      } catch {
-        return "color";
-      }
+      const m = kv.get("reader.noteMode", "color");
+      return NOTE_MODES.some(([k]) => k === m) ? m : "color";
     })(),
   });
 </script>
@@ -83,18 +80,8 @@
     }),
   );
 
-  const load = (k, d) => {
-    try {
-      return localStorage.getItem(k) ?? d;
-    } catch {
-      return d;
-    }
-  };
-  const save = (k, v) => {
-    try {
-      localStorage.setItem(k, v);
-    } catch {}
-  };
+  const load = (k, d) => kv.get(k, d);
+  const save = (k, v) => kv.set(k, v);
   let showLb = $state(load("reader.showLb", "0") === "1");
   $effect(() => save("reader.showLb", showLb ? "1" : "0"));
   $effect(() => save("reader.noteMode", shared.noteMode));

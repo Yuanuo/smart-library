@@ -3,6 +3,7 @@
   // of a library root or a traditional folder node, with breadcrumbs, quick
   // filtering, and card/list layout toggle.
   import * as api from "./api.js";
+  import { kv } from "./kv.svelte.js";
   import Icon from "./Icon.svelte";
 
   const VIEW_STORAGE_KEY = "sl.folderViewMode";
@@ -16,21 +17,10 @@
   let loading = $state(false);
   let error = $state("");
   let filter = $state("");
-  let viewMode = $state(readViewMode());
-
-  function readViewMode() {
-    try {
-      return localStorage.getItem(VIEW_STORAGE_KEY) === "list" ? "list" : "grid";
-    } catch {
-      return "grid";
-    }
-  }
+  const viewMode = $derived(kv.get(VIEW_STORAGE_KEY, "grid") === "list" ? "list" : "grid");
 
   function setViewMode(mode) {
-    viewMode = mode;
-    try {
-      localStorage.setItem(VIEW_STORAGE_KEY, mode);
-    } catch {}
+    kv.set(VIEW_STORAGE_KEY, mode === "list" ? "list" : "grid");
   }
 
   const isDoc = (n) => Boolean(n.book_id || n.path);

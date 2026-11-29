@@ -1,19 +1,15 @@
 // The note that clippings go to by default: the last one a clipping was
-// added to or that was edited. Kept in local storage.
+// added to or that was edited. Persisted via `kv` (`settings.json`).
+import { kv } from "./kv.svelte.js";
+
 const KEY = "sl.clipTarget";
 
 /** `{ lib, id, title }` or null. */
 export function getLast() {
-  try {
-    const t = JSON.parse(localStorage.getItem(KEY) || "null");
-    return t && t.lib && t.id ? t : null;
-  } catch {
-    return null;
-  }
+  const t = kv.getJson(KEY, null);
+  return t && t.lib && t.id ? t : null;
 }
 
 export function setLast(t) {
-  try {
-    localStorage.setItem(KEY, JSON.stringify({ lib: t.lib, id: String(t.id), title: t.title, mind: !!t.mind }));
-  } catch {}
+  kv.set(KEY, { lib: t.lib, id: String(t.id), title: t.title, mind: !!t.mind });
 }

@@ -4,6 +4,7 @@
   // match). Long lists are cut into a window of rows, can be narrowed by
   // typing, sorted by count or by pinyin, and (by pinyin) jumped to by letter.
   import { onMount } from "svelte";
+  import { kv } from "./kv.svelte.js";
   import * as api from "./api.js";
   import ContextMenu from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
@@ -43,17 +44,13 @@
   // sorted by count or pinyin; the choice is remembered per dimension
   let sort = $state(initialSort());
   function initialSort() {
-    try {
-      const v = localStorage.getItem(`facet.sort${facet.root}`);
-      if (v === "count" || v === "pinyin" || (v === "time" && facet.root === "/period")) return v;
-    } catch {}
+    const v = kv.get(`facet.sort${facet.root}`, null);
+    if (v === "count" || v === "pinyin" || (v === "time" && facet.root === "/period")) return v;
     return facet.root === "/person" ? "pinyin" : facet.root === "/period" ? "time" : "count";
   }
   function setSort(v) {
     sort = v;
-    try {
-      localStorage.setItem(`facet.sort${facet.root}`, v);
-    } catch {}
+    kv.set(`facet.sort${facet.root}`, v);
   }
   const sortOptions = { count: "按命中数量排序", pinyin: "按拼音排序", time: "按年代排序" };
   let sortButton = $state();

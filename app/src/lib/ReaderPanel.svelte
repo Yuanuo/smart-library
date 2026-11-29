@@ -11,6 +11,7 @@
   import * as api from "./api.js";
   import { setLast } from "./clipTarget.js";
   import { settings, update, isAiReady } from "./settings.svelte.js";
+  import { kv } from "./kv.svelte.js";
   import Reader from "./Reader.svelte";
   import TitleLink from "./TitleLink.svelte";
   import ContextMenu from "./ContextMenu.svelte";
@@ -339,16 +340,11 @@
   // ---- the editor: visual (Milkdown) or the Markdown source
   // loaded when first needed: the editor library is big
   const loadEditor = () => import("./NoteEditor.svelte");
-  let visual = $state(true);
-  try {
-    visual = localStorage.getItem("note.editor") !== "source";
-  } catch {}
+  let visual = $state(kv.get("note.editor", "visual") !== "source");
   function setVisual(v) {
     visual = v;
     ver += 1;
-    try {
-      localStorage.setItem("note.editor", v ? "visual" : "source");
-    } catch {}
+    kv.set("note.editor", v ? "visual" : "source");
   }
   const keepPicture = async (file) => api.noteAttach(p.lib, await file.arrayBuffer(), file.type, p.path);
 

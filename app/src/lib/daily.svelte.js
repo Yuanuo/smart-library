@@ -4,25 +4,20 @@
 // `seen` is false until the user has looked at it (the badge on the button).
 import * as api from "./api.js";
 import { settings } from "./settings.svelte.js";
+import { kv } from "./kv.svelte.js";
 import { localDate } from "./diary.js";
 
 const KEY = "sl.daily";
 
 function load() {
-  try {
-    const d = JSON.parse(localStorage.getItem(KEY) || "{}");
-    return { item: d.item ?? null, date: d.date ?? "", seen: d.seen ?? true };
-  } catch {
-    return { item: null, date: "", seen: true };
-  }
+  const d = kv.getJson(KEY, {}) || {};
+  return { item: d.item ?? null, date: d.date ?? "", seen: d.seen ?? true };
 }
 
 export const daily = $state(load());
 
 function save() {
-  try {
-    localStorage.setItem(KEY, JSON.stringify({ item: daily.item, date: daily.date, seen: daily.seen }));
-  } catch {}
+  kv.set(KEY, { item: daily.item, date: daily.date, seen: daily.seen });
 }
 
 async function draw() {

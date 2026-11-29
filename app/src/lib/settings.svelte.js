@@ -155,6 +155,7 @@ const DEFAULTS = {
   aiSnapshotMax: 10, // max temporary AI snapshots per document
   aiSnapshotDays: 7, // retention days for temporary AI snapshots
   shortcuts: {}, // { [actionId]: comboString } overrides
+  ui: {}, // lightweight UI preferences & state (accessed via kv.svelte.js)
 };
 
 function normalize(parsed) {
@@ -165,6 +166,11 @@ function normalize(parsed) {
   }
   if (!["window", "ask", "browser"].includes(raw.externalLink)) {
     raw.externalLink = "window";
+  }
+  if (!raw.ui || typeof raw.ui !== "object" || Array.isArray(raw.ui)) {
+    raw.ui = {};
+  } else {
+    raw.ui = { ...raw.ui };
   }
   if (!WEIGHTS[raw.readerWeight]) {
     raw.readerWeight = "std";
@@ -314,6 +320,9 @@ let pendingSave = null;
 let saving = false;
 let lastSavedJson = "";
 let dirtyBeforeHydrate = false;
+let hydrated = false;
+let uiSaveTimer = null;
+const preHydrateUi = new Map(); // key -> { value, migrate }
 let initialized = false;
 
 function queueDiskSave(snapshot) {
@@ -334,6 +343,32 @@ function queueDiskSave(snapshot) {
   })();
 }
 
+function scheduleUiDiskSave() {
+  clearTimeout(uiSaveTimer);
+  uiSaveTimer = setTimeout(() => {
+    uiSaveTimer = null;
+    queueDiskSave($state.snapshot(settings));
+  }, 150);
+}
+
+/** Update a single key in `settings.ui` (used by `kv.svelte.js`). */
+export function setUi(key, value, { migrate = false } = {}) {
+  if (!settings.ui || typeof settings.ui !== "object") settings.ui = {};
+  if (value === undefined) {
+    if (!Object.prototype.hasOwnProperty.call(settings.ui, key)) return;
+    delete settings.ui[key];
+  } else {
+    if (settings.ui[key] === value) return;
+    settings.ui[key] = value;
+  }
+  if (!hydrated) {
+    const prev = preHydrateUi.get(key);
+    if (!migrate || !prev) preHydrateUi.set(key, { value, migrate });
+  }
+  writeLocalCache($state.snapshot(settings));
+  if (hydrated) scheduleUiDiskSave();
+}
+
 export function update(patch) {
   dirtyBeforeHydrate = true;
   Object.assign(settings, patch);
@@ -344,7 +379,7 @@ export function update(patch) {
 }
 
 export function reset() {
-  update({ ...DEFAULTS, aiPresets: [{ ...DEFAULT_AI_PRESET }] });
+  update({ ...DEFAULTS, aiPresets: [{ ...DEFAULT_AI_PRESET }], ui: { ...(settings.ui || {}) } });
 }
 
 export function initSettings() {
@@ -363,17 +398,30 @@ export function initSettings() {
   }).catch(() => {});
   loadSettings()
     .then((disk) => {
+      hydrated = true;
       if (disk && typeof disk === "object" && !Array.isArray(disk)) {
         if (dirtyBeforeHydrate) return;
         const normalized = normalize(disk);
+        let merged = false;
+        for (const [k, entry] of preHydrateUi) {
+          if (entry.migrate && Object.prototype.hasOwnProperty.call(normalized.ui, k)) continue;
+          if (entry.value === undefined) delete normalized.ui[k];
+          else normalized.ui[k] = entry.value;
+          merged = true;
+        }
+        preHydrateUi.clear();
         lastSavedJson = JSON.stringify(normalized);
         Object.assign(settings, normalized);
         writeLocalCache(normalized);
         apply();
-      } else if (!dirtyBeforeHydrate && readLocalCache() !== null) {
+        if (merged) scheduleUiDiskSave();
+      } else if (!dirtyBeforeHydrate && (readLocalCache() !== null || preHydrateUi.size > 0)) {
         // One-time migration from legacy WebView localStorage to `<config_dir>/settings.json`.
+        preHydrateUi.clear();
         queueDiskSave($state.snapshot(settings));
       }
     })
-    .catch(() => {});
+    .catch(() => {
+      hydrated = true;
+    });
 }

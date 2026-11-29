@@ -12,6 +12,7 @@
   import { save as saveDialog } from "@tauri-apps/plugin-dialog";
   import * as api from "./api.js";
   import { settings } from "./settings.svelte.js";
+  import { kv } from "./kv.svelte.js";
   import FacetPane from "./FacetPane.svelte";
   import SearchScopePane from "./SearchScopePane.svelte";
   import LibraryLocationDialog from "./LibraryLocationDialog.svelte";
@@ -303,10 +304,7 @@
   }
 
   // ---------------------------------------------------------------- side width
-  let sideWidth = $state(300);
-  try {
-    sideWidth = Math.max(220, Number(localStorage.getItem("search.side")) || 300);
-  } catch {}
+  let sideWidth = $state(Math.max(220, Number(kv.get("search.side", 300)) || 300));
   function dragSide(e) {
     e.preventDefault();
     const x0 = e.clientX;
@@ -315,9 +313,7 @@
     const stop = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", stop);
-      try {
-        localStorage.setItem("search.side", String(sideWidth));
-      } catch {}
+      kv.set("search.side", String(sideWidth));
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", stop);

@@ -17,6 +17,7 @@
   import DOMPurify from "dompurify";
   import { emit } from "@tauri-apps/api/event";
   import * as api from "./api.js";
+  import { kv } from "./kv.svelte.js";
   import Icon from "./Icon.svelte";
   import AiHistoryDialog from "./AiHistoryDialog.svelte";
   import AiSaveNoteDialog from "./AiSaveNoteDialog.svelte";
@@ -79,13 +80,11 @@
   try {
     const initialPreset = activeAiPreset();
     const saved = initialPreset?.effortByModel?.[initialPreset?.model || ""];
-    reasoningEffort = typeof saved === "string" ? saved : (localStorage.getItem("ai.reasoningEffort") || "");
+    reasoningEffort = typeof saved === "string" ? saved : (kv.get("ai.reasoningEffort", "") || "");
   } catch {}
   function setEffort(v) {
     reasoningEffort = v;
-    try {
-      localStorage.setItem("ai.reasoningEffort", v);
-    } catch {}
+    kv.set("ai.reasoningEffort", v);
     const m = curPreset?.model?.trim();
     if (m) {
       const list = (settings.aiPresets || []).map((p) =>

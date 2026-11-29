@@ -4,20 +4,15 @@
   // Agent, local MCP service, and creation tools without blocking modal wizards.
   import Icon from "./Icon.svelte";
   import { settings } from "./settings.svelte.js";
+  import { kv } from "./kv.svelte.js";
   import { formatShortcut, formatCombo } from "./shortcuts.js";
 
   let { state: st, actions = {} } = $props();
 
   const HIDE_KEY = "sl.start.hideGuide";
-  let hideGuide = $state(false);
-  try {
-    hideGuide = localStorage.getItem(HIDE_KEY) === "1";
-  } catch {}
+  const hideGuide = $derived(kv.get(HIDE_KEY, "0") === "1");
   function toggleGuide(v) {
-    hideGuide = v;
-    try {
-      localStorage.setItem(HIDE_KEY, v ? "1" : "0");
-    } catch {}
+    kv.set(HIDE_KEY, v ? "1" : "0");
   }
 
   const libraryCount = $derived(st?.libraries?.length ?? 0);
