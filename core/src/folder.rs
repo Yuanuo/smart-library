@@ -300,6 +300,10 @@ pub struct TrashItem {
     pub kind: String,
     /// when it was deleted (UNIX seconds; 0: an entry of an earlier version)
     pub time: i64,
+    /// saved parent `.meta.json` `list` entry (title, aliases, custom props, etc.)
+    pub meta: Option<serde_json::Value>,
+    /// original index in parent `.meta.json` `list` (for restoring sibling order)
+    pub meta_pos: Option<usize>,
 }
 
 /// What [`FolderLibrary::restore`] put back.
@@ -867,7 +871,8 @@ impl FolderLibrary {
         let names = self.referenced_pictures(rel);
         let parent_dir = path.parent().unwrap_or(&self.root).to_path_buf();
         let file_name = rel.rsplit('/').next().unwrap_or(rel).to_string();
-        self.to_trash(&path, rel, "file")?;
+        let saved_meta = peek_list_meta_entry_with_pos(&parent_dir.join(DIR_META_FILE), &file_name);
+        self.to_trash(&path, rel, "file", saved_meta)?;
         let _ = remove_list_meta_entry(&parent_dir.join(DIR_META_FILE), &file_name);
         self.forget_pictures(&names);
         Ok(())
@@ -886,7 +891,8 @@ impl FolderLibrary {
         let names = self.referenced_pictures(rel);
         let parent_dir = path.parent().unwrap_or(&self.root).to_path_buf();
         let dir_name = rel.rsplit('/').next().unwrap_or(rel).to_string();
-        self.to_trash(&path, rel, "dir")?;
+        let saved_meta = peek_list_meta_entry_with_pos(&parent_dir.join(DIR_META_FILE), &dir_name);
+        self.to_trash(&path, rel, "dir", saved_meta)?;
         let _ = remove_list_meta_entry(&parent_dir.join(DIR_META_FILE), &dir_name);
         self.forget_pictures(&names);
         Ok(())
@@ -910,11 +916,15 @@ impl FolderLibrary {
             .map(|a| {
                 a.iter()
                     .filter_map(|i| {
+                        let meta = i.get("meta").filter(|m| !m.is_null()).cloned();
+                        let meta_pos = i.get("meta_pos").and_then(|p| p.as_u64()).map(|p| p as usize);
                         Some(TrashItem {
                             entry: i["entry"].as_str()?.to_string(),
                             rel: i["rel"].as_str().unwrap_or("").to_string(),
                             kind: i["kind"].as_str().unwrap_or("file").to_string(),
                             time: i["time"].as_i64().unwrap_or(0),
+                            meta,
+                            meta_pos,
                         })
                     })
                     .collect()
@@ -928,9 +938,20 @@ impl FolderLibrary {
         let out = serde_json::json!({
             "format": "smart-library-trash",
             "version": 1,
-            "items": items.iter().map(|t| serde_json::json!({
-                "entry": t.entry, "rel": t.rel, "kind": t.kind, "time": t.time,
-            })).collect::<Vec<_>>(),
+            "items": items.iter().map(|t| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("entry".into(), serde_json::Value::String(t.entry.clone()));
+                obj.insert("rel".into(), serde_json::Value::String(t.rel.clone()));
+                obj.insert("kind".into(), serde_json::Value::String(t.kind.clone()));
+                obj.insert("time".into(), serde_json::Value::Number(t.time.into()));
+                if let Some(meta) = &t.meta {
+                    obj.insert("meta".into(), meta.clone());
+                }
+                if let Some(pos) = t.meta_pos {
+                    obj.insert("meta_pos".into(), serde_json::Value::Number((pos as u64).into()));
+                }
+                serde_json::Value::Object(obj)
+            }).collect::<Vec<_>>(),
         });
         let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
         let path = self.trash_file();
@@ -943,7 +964,13 @@ impl FolderLibrary {
     }
 
     /// Move something into the trash and remember where it came from.
-    fn to_trash(&self, path: &Path, rel: &str, kind: &str) -> Result<(), String> {
+    fn to_trash(
+        &self,
+        path: &Path,
+        rel: &str,
+        kind: &str,
+        saved_meta: Option<(serde_json::Value, usize)>,
+    ) -> Result<(), String> {
         let trash = self.trash_dir();
         std::fs::create_dir_all(&trash).map_err(|e| format!("{}: {}", trash.display(), e))?;
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -957,8 +984,19 @@ impl FolderLibrary {
         std::fs::rename(path, &target).map_err(|e| format!("{}: {}", path.display(), e))?;
         // the index is only a help for restoring: a failure must not undo the move
         let entry = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (meta, meta_pos) = match saved_meta {
+            Some((m, p)) => (Some(m), Some(p)),
+            None => (None, None),
+        };
         let mut items = self.read_trash();
-        items.push(TrashItem { entry, rel: rel.to_string(), kind: kind.to_string(), time: secs as i64 });
+        items.push(TrashItem {
+            entry,
+            rel: rel.to_string(),
+            kind: kind.to_string(),
+            time: secs as i64,
+            meta,
+            meta_pos,
+        });
         let _ = self.write_trash(&items);
         Ok(())
     }
@@ -969,7 +1007,7 @@ impl FolderLibrary {
             .strip_prefix(&self.root)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| format!("{}/attachments/{}", SIDECAR_DIR, name));
-        self.to_trash(path, &rel, "picture")
+        self.to_trash(path, &rel, "picture", None)
     }
 
     // ------------------------------------------------------------ pictures
@@ -1199,23 +1237,23 @@ impl FolderLibrary {
             present.insert(entry.clone());
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let rec = index.iter().find(|t| t.entry == entry);
-            let (rel, kind, time) = match rec {
-                Some(t) => (t.rel.clone(), t.kind.clone(), t.time),
+            let (rel, kind, time, meta, meta_pos) = match rec {
+                Some(t) => (t.rel.clone(), t.kind.clone(), t.time, t.meta.clone(), t.meta_pos),
                 None => {
                     let name = original_name(&entry).to_string();
                     if is_dir {
-                        (name, "dir".to_string(), entry_time(&entry))
+                        (name, "dir".to_string(), entry_time(&entry), None, None)
                     } else if crate::attach::is_name(&name) {
-                        (String::new(), "picture".to_string(), entry_time(&entry))
+                        (String::new(), "picture".to_string(), entry_time(&entry), None, None)
                     } else {
-                        (name, "file".to_string(), entry_time(&entry))
+                        (name, "file".to_string(), entry_time(&entry), None, None)
                     }
                 }
             };
             if kind == "picture" {
                 continue;
             }
-            out.push(TrashItem { entry, rel, kind, time });
+            out.push(TrashItem { entry, rel, kind, time, meta, meta_pos });
         }
         let before = index.len();
         index.retain(|t| present.contains(&t.entry));
@@ -1273,6 +1311,18 @@ impl FolderLibrary {
             dst
         };
         let rel = dst.strip_prefix(&self.root).unwrap_or(&dst).to_string_lossy().replace('\\', "/");
+        if let Some(meta_entry) = rec.as_ref().and_then(|r| r.meta.clone()) {
+            let parent_dir = dst.parent().unwrap_or(&self.root);
+            if let Some(restored_name) = dst.file_name().and_then(|n| n.to_str()) {
+                let meta_pos = rec.as_ref().and_then(|r| r.meta_pos);
+                let _ = insert_list_meta_entry_at(
+                    &parent_dir.join(DIR_META_FILE),
+                    restored_name,
+                    meta_entry,
+                    meta_pos,
+                );
+            }
+        }
         index.retain(|t| t.entry != entry);
         let mut pictures = 0;
         for name in self.refs_at(&dst) {
@@ -2096,6 +2146,58 @@ fn write_or_remove_meta_json(meta_path: &Path, root: serde_json::Map<String, ser
         .map_err(|e| e.to_string())?
         + "\n";
     std::fs::write(meta_path, text.as_bytes()).map_err(|e| format!("{}: {}", meta_path.display(), e))
+}
+
+fn peek_list_meta_entry_with_pos(
+    meta_path: &Path,
+    name: &str,
+) -> Option<(serde_json::Value, usize)> {
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    let root = serde_json::from_str::<serde_json::Value>(&text).ok()?.as_object()?.clone();
+    let list = root.get("list")?.as_array()?;
+    let idx = find_list_item_idx(list, name)?;
+    Some((list[idx].clone(), idx))
+}
+
+fn insert_list_meta_entry_at(
+    meta_path: &Path,
+    name: &str,
+    entry: serde_json::Value,
+    pos: Option<usize>,
+) -> Result<(), String> {
+    let mut root = if meta_path.exists() {
+        let text = std::fs::read_to_string(meta_path)
+            .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        serde_json::Map::new()
+    };
+    let mut list = root
+        .get("list")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let normalized = match entry {
+        serde_json::Value::Object(mut obj) => {
+            obj.insert("name".into(), serde_json::Value::String(name.to_string()));
+            serde_json::Value::Object(obj)
+        }
+        serde_json::Value::String(_) => serde_json::Value::String(name.to_string()),
+        other => other,
+    };
+    if let Some(idx) = find_list_item_idx(&list, name) {
+        list[idx] = normalized;
+    } else if let Some(p) = pos {
+        let idx = p.min(list.len());
+        list.insert(idx, normalized);
+    } else {
+        list.push(normalized);
+    }
+    root.insert("list".into(), serde_json::Value::Array(list));
+    write_or_remove_meta_json(meta_path, root)
 }
 
 fn remove_list_meta_entry(
@@ -3319,6 +3421,74 @@ mod tests {
         // 6. Delete file: removes its entry from `sub2/.meta.json`
         lib.delete(&clean_rel).unwrap();
         assert!(!d.join(&sub2).join(DIR_META_FILE).exists());
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn trash_restore_preserves_meta_title_aliases_dims_and_order() {
+        let d = tmp("trash-meta-restore");
+        std::fs::write(d.join("a.md"), "hello a\n").unwrap();
+        std::fs::write(d.join("b.md"), "hello b\n").unwrap();
+        std::fs::write(d.join("c.md"), "hello c\n").unwrap();
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("sub").join("inner.md"), "inside\n").unwrap();
+
+        let lib = FolderLibrary::open(&d, FolderFilter::default()).unwrap().with_writable(true);
+        // Set explicit order: b.md, a.md, sub, c.md
+        std::fs::write(
+            d.join(DIR_META_FILE),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "list": [
+                    { "name": "b.md" },
+                    { "name": "a.md" },
+                    { "name": "sub" },
+                    { "name": "c.md" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        lib.set_dir_meta_title("a.md", Some("Display title")).unwrap();
+        lib.set_dir_meta_aliases("a.md", &["别名一".into(), "Alias A".into()]).unwrap();
+        let mut dims = crate::props::Dims::new();
+        dims.insert("tags".into(), vec!["精选".into()]);
+        lib.set_dir_meta_dims("a.md", &dims).unwrap();
+        lib.set_dir_meta_title("sub", Some("子目录标题")).unwrap();
+
+        // Delete a.md and sub
+        lib.delete("a.md").unwrap();
+        lib.delete_dir("sub").unwrap();
+        assert_eq!(lib.display_title("a.md"), "a");
+
+        // Restore a.md and sub
+        let items = lib.trash().unwrap();
+        let a_entry = items.iter().find(|t| t.rel == "a.md").unwrap().entry.clone();
+        let sub_entry = items.iter().find(|t| t.rel == "sub").unwrap().entry.clone();
+
+        let r_a = lib.restore(&a_entry).unwrap();
+        assert_eq!(r_a.rel, "a.md");
+        assert_eq!(std::fs::read_to_string(d.join("a.md")).unwrap(), "hello a\n");
+        assert_eq!(lib.display_title("a.md"), "Display title");
+        assert_eq!(lib.dir_meta_own_aliases("a.md"), vec!["别名一", "Alias A"]);
+        assert_eq!(lib.dir_meta_own_dims("a.md").get("tags"), Some(&vec!["精选".to_string()]));
+
+        let r_sub = lib.restore(&sub_entry).unwrap();
+        assert_eq!(r_sub.rel, "sub");
+        assert_eq!(lib.display_title("sub"), "子目录标题");
+
+        // Check sibling order restored (folders first, then b.md -> a.md -> c.md)
+        let children: Vec<String> = lib.children("").unwrap().into_iter().map(|c| c.rel).collect();
+        assert_eq!(children, vec!["sub", "b.md", "a.md", "c.md"]);
+
+        // Also test conflict restore (re-delete a.md, create new a.md, restore old a.md -> `a 2.md`)
+        lib.delete("a.md").unwrap();
+        std::fs::write(d.join("a.md"), "new a\n").unwrap();
+        let a_entry2 = lib.trash().unwrap().into_iter().find(|t| t.rel == "a.md").unwrap().entry;
+        let r_a2 = lib.restore(&a_entry2).unwrap();
+        assert_eq!(r_a2.rel, "a 2.md");
+        assert_eq!(lib.display_title("a 2.md"), "Display title");
+        assert_eq!(lib.dir_meta_own_aliases("a 2.md"), vec!["别名一", "Alias A"]);
 
         let _ = std::fs::remove_dir_all(&d);
     }
