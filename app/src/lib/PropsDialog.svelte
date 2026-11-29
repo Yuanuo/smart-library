@@ -98,16 +98,42 @@
     }
   });
 
-  // The values already used in this library are only read when one of the
-  // search fields is actually touched: opening the dialog to edit an alias
-  // should not scan every `.meta.json`.
+  // Optional values are read only when one of the search fields is actually
+  // used: opening the dialog to edit an alias must not scan the index or every
+  // `.meta.json`. The index facets give the data's own values (部类、时域、
+  // 人物…); props.db and `.meta.json` add values the user has just set.
+  const suggestionCache = new Map(); // lib id -> { dim: values }
   let suggestionsLoaded = false;
   let suggestionsLoading = false;
   async function loadSuggestions() {
     if (suggestionsLoaded || suggestionsLoading) return;
+    const cached = suggestionCache.get(lib);
+    if (cached) {
+      suggestions = cached;
+      suggestionsLoaded = true;
+      return;
+    }
     suggestionsLoading = true;
     try {
-      suggestions = await api.propsValues(lib);
+      const [found, own] = await Promise.allSettled([
+        api.search({ query: "", phrase: false, lib, limit: 1 }),
+        api.propsValues(lib),
+      ]);
+      const merged = {};
+      const add = (dim, list) => {
+        if (!dim || !list?.length) return;
+        const set = merged[dim] ?? (merged[dim] = new Set());
+        for (const v of list) if (v) set.add(v);
+      };
+      if (found.status === "fulfilled") {
+        for (const f of found.value.facets) add(f.root.slice(1), f.values.map((v) => v.name));
+      }
+      if (own.status === "fulfilled") {
+        for (const [dim, list] of Object.entries(own.value)) add(dim, list);
+      }
+      const out = Object.fromEntries(Object.entries(merged).map(([dim, set]) => [dim, [...set]]));
+      suggestionCache.set(lib, out);
+      suggestions = out;
       suggestionsLoaded = true;
     } catch {}
     suggestionsLoading = false;
@@ -133,6 +159,7 @@
       }
       if (indexContent !== "inherit") dims.index_content = [indexContent];
       const res = await api.propsSet(lib, bookId, path, dims, aliases.join("\u0001") !== aliases0 ? aliases : null);
+      suggestionCache.delete(lib);
       onsaved?.(res);
       onclose();
     } catch (e) {
@@ -205,6 +232,7 @@
                 placeholder={TAGS_DIM[2]}
                 onchange={() => touched("tags")}
               />
+              {#if suggestionsLoading}<p class="muted hint">正在读取可选值…</p>{/if}
               {#if rows.tags.own || rows.tags.values.length}
                 <div class="state muted">
                   {#if rows.tags.own}
@@ -242,6 +270,7 @@
 
         <fieldset onfocusin={loadSuggestions}>
           <legend>搜索过滤</legend>
+          {#if suggestionsLoading}<p class="muted hint">正在读取可选值…</p>{/if}
           {#each FILTER_DIMS as [d, label, hint]}
             <div class="row">
               <span class="lab">{label}</span>
