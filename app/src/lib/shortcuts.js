@@ -12,10 +12,10 @@ export const SHORTCUT_DEFS = [
   { id: "settings", label: "打开设置", defaultKey: "Ctrl+," },
   { id: "diary", label: "今日日记", defaultKey: "Ctrl+J" },
   { id: "ai", label: "AI 助手", defaultKey: "F1" },
-  { id: "tag", label: "当前文档标签", defaultKey: "Ctrl+T", docOnly: true },
-  { id: "bookmark", label: "当前文档书签", defaultKey: "Ctrl+D", docOnly: true },
-  { id: "props", label: "当前文档属性", defaultKey: "Ctrl+P", docOnly: true },
-  { id: "locate", label: "在目录树中定位", defaultKey: "Ctrl+L", docOnly: true },
+  { id: "tag", label: "当前文档标签", defaultKey: "Ctrl+T", docOnly: true, inEditor: true },
+  { id: "bookmark", label: "当前文档书签", defaultKey: "Ctrl+D", docOnly: true, inEditor: true },
+  { id: "props", label: "当前文档属性", defaultKey: "Ctrl+P", docOnly: true, inEditor: true },
+  { id: "locate", label: "在目录树中定位", defaultKey: "Ctrl+L", docOnly: true, inEditor: true },
   { id: "new", label: "新建笔记", defaultKey: "Ctrl+N", docOnly: true },
   { id: "new-mindmap", label: "新建脑图", defaultKey: "Ctrl+Shift+2" },
   { id: "new-whiteboard", label: "新建白板", defaultKey: "Ctrl+Shift+3" },
@@ -86,6 +86,12 @@ export function formatCombo(combo) {
 /** Format the active shortcut for `id` on the current platform (may be `""` if cleared). */
 export function formatShortcut(id, overrides = settings.shortcuts) {
   return formatCombo(getShortcut(id, overrides));
+}
+
+/** Tooltip of the document-level tag button: the personal 标签 are text-level. */
+export function tagTooltip() {
+  const key = formatShortcut("tag");
+  return `${key ? `为本篇加标签（${key}）` : "为本篇加标签"}；文字级标签选中文字后用「添加收藏」`;
 }
 
 function normalizeEventKey(e) {
@@ -171,9 +177,15 @@ export function installShortcuts(fire) {
   const globalDefs = SHORTCUT_DEFS.filter((d) => !d.local);
 
   function down(e) {
-    if (recording || isTypingTarget(e)) return;
+    if (recording) return;
+    const typing = isTypingTarget(e);
+    // The note editor is a contenteditable: its toolbar advertises the
+    // document shortcuts, so those still fire there (but not in dialogs/inputs).
+    const el = e.target?.nodeType === 1 ? e.target : e.target?.parentElement;
+    const inNoteEditor = typing && !!el?.closest?.(".note-editor");
 
     for (const def of globalDefs) {
+      if (typing && !(inNoteEditor && def.inEditor)) continue;
       const combo = getShortcut(def.id);
       if (!combo || !matchesCombo(e, combo)) continue;
       if (def.docOnly && e.target?.closest?.(ownKeys)) continue;
@@ -182,6 +194,8 @@ export function installShortcuts(fire) {
       fire(def.id);
       return;
     }
+
+    if (typing) return;
 
     // Legacy secondary shortcut: Ctrl+Shift+1 -> new note when `new` is not overridden.
     const overrides = settings.shortcuts || {};
