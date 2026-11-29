@@ -501,7 +501,13 @@
         await workspace.closeUnder(lib, node.rel); // the editors of what is inside save first
         await api.deleteFolderDir(lib, node.rel);
       } else {
-        await workspace.closeDocument(lib, node.rel);
+        const rels = [];
+        const walk = (n) => {
+          if (n?.rel) rels.push(n.rel);
+          for (const ch of n?.children || []) walk(ch);
+        };
+        walk(node);
+        await workspace.closeDocuments(lib, rels);
         await api.deleteNote(lib, node.rel);
       }
       if (selected?.lib === lib && selected.key.startsWith(key)) selected = null;

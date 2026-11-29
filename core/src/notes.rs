@@ -428,16 +428,27 @@ impl NotesStore {
             if t.trim().is_empty() {
                 return Err("标题不能为空".into());
             }
-            tx.execute("UPDATE notes SET title = ?1, updated = ?2 WHERE id = ?3", params![t.trim(), now(), id]).map_err(err)?;
+            let n = tx
+                .execute("UPDATE notes SET title = ?1, updated = ?2 WHERE id = ?3", params![t.trim(), now(), id])
+                .map_err(err)?;
+            if n == 0 {
+                return Err("笔记不存在或已被删除，无法保存".into());
+            }
         }
         if let Some(t) = content {
             let old: Option<String> = tx.query_row("SELECT content FROM notes WHERE id = ?1", params![id], |r| r.get(0)).ok();
-            if let Some(old) = old {
-                let (before, after) = (crate::attach::refs(&old), crate::attach::refs(t));
-                bump(&tx, &after.iter().filter(|n| !before.contains(n)).cloned().collect::<Vec<_>>(), 1)?;
-                bump(&tx, &before.iter().filter(|n| !after.contains(n)).cloned().collect::<Vec<_>>(), -1)?;
+            let Some(old) = old else {
+                return Err("笔记不存在或已被删除，无法保存".into());
+            };
+            let (before, after) = (crate::attach::refs(&old), crate::attach::refs(t));
+            bump(&tx, &after.iter().filter(|n| !before.contains(n)).cloned().collect::<Vec<_>>(), 1)?;
+            bump(&tx, &before.iter().filter(|n| !after.contains(n)).cloned().collect::<Vec<_>>(), -1)?;
+            let n = tx
+                .execute("UPDATE notes SET content = ?1, updated = ?2 WHERE id = ?3", params![t, now(), id])
+                .map_err(err)?;
+            if n == 0 {
+                return Err("笔记不存在或已被删除，无法保存".into());
             }
-            tx.execute("UPDATE notes SET content = ?1, updated = ?2 WHERE id = ?3", params![t, now(), id]).map_err(err)?;
         }
         tx.commit().map_err(err)
     }

@@ -981,11 +981,33 @@ export async function init(element, h) {
     progress = Object.fromEntries(Object.entries(saved.progress || {}).map(([k, v]) => [`cbeta|${k}`, v]));
     defaultMode = saved.defaultMode || "para";
   } else if (saved && saved.version === WORKSPACE_VERSION) {
-    progress = saved.progress || {};
+    const libs = h.libraries || [];
+    const known = new Set(libs.map((l) => l.id));
+    const fallbackMap = new Map();
+    for (const l of libs) {
+      for (const fb of l.id_fallbacks || []) {
+        if (fb && !known.has(fb)) fallbackMap.set(fb, l.id);
+      }
+    }
+    const resolveLib = (id) => (typeof id === "string" ? fallbackMap.get(id) ?? id : id);
+    const remapTabId = (tabId) => {
+      if (typeof tabId !== "string") return tabId;
+      const sep = tabId.indexOf("|");
+      if (sep <= 0) return tabId;
+      const oldLib = tabId.slice(0, sep);
+      const nextLib = resolveLib(oldLib);
+      return nextLib !== oldLib ? `${nextLib}${tabId.slice(sep)}` : tabId;
+    };
+
+    const rawProgress = saved.progress || {};
+    progress = {};
+    for (const [k, v] of Object.entries(rawProgress)) {
+      progress[remapTabId(k)] = v;
+    }
     defaultMode = saved.defaultMode || "para";
-    const known = new Set((h.libraries || []).map((l) => l.id));
     if (Array.isArray(saved.viewHistory)) {
       viewHistory = saved.viewHistory
+        .map((x) => (x && typeof x.lib === "string" ? { ...x, lib: resolveLib(x.lib) } : x))
         .filter((x) => x && typeof x.lib === "string" && known.has(x.lib) && (x.kind === "folder" || x.path != null))
         .map((x) =>
           x.kind === "folder"
@@ -1005,7 +1027,17 @@ export async function init(element, h) {
     }
     restoring = true;
     try {
-      if (saved.layout) dv.fromJSON(saved.layout);
+      if (saved.layout) {
+        let layoutToRestore = saved.layout;
+        if (fallbackMap.size > 0 && layoutToRestore?.panels && typeof layoutToRestore.panels === "object") {
+          const cloned = JSON.parse(JSON.stringify(layoutToRestore));
+          for (const p of Object.values(cloned.panels)) {
+            if (p?.params?.lib) p.params.lib = resolveLib(p.params.lib);
+          }
+          layoutToRestore = cloned;
+        }
+        dv.fromJSON(layoutToRestore);
+      }
     } catch (e) {
       console.warn("restore layout", e);
       dv.clear();
@@ -1023,7 +1055,8 @@ export async function init(element, h) {
     }
     restoring = false;
     for (const [tab, w] of Object.entries(saved.popouts || {})) {
-      if (known.has(w.lib)) await createPopout({ tab, ...w });
+      const nextLib = resolveLib(w.lib);
+      if (known.has(nextLib)) await createPopout({ tab: remapTabId(tab), ...w, lib: nextLib });
     }
   }
   refreshEmpty();
@@ -1361,13 +1394,30 @@ export async function flushDrafts() {
   for (const [tab, info] of Object.entries(popouts)) await preparePopout(tab, info);
 }
 
-/** Close one document before its source is removed. */
+/** Close one document (main tab and any pop-out window) after flushing drafts. */
 export async function closeDocument(lib, path) {
-  const panel = dv?.getPanel(`${lib}|${path}`);
-  if (!panel) return;
-  await prepareClose([panel.id]);
-  closePrepared(panel);
-  scheduleSave();
+  await closeDocuments(lib, [path]);
+}
+
+/** Close a set of documents (main tabs and pop-out windows) after flushing drafts. */
+export async function closeDocuments(lib, paths) {
+  const pathSet = new Set((paths || []).filter(Boolean));
+  if (!pathSet.size) return;
+  const open = (dv?.panels || []).filter(
+    (p) => !isFolderTab(p.id) && p.params?.lib === lib && pathSet.has(p.params.path),
+  );
+  await prepareClose(open.map((p) => p.id));
+  open.forEach(closePrepared);
+  const matchedPopouts = Object.entries(popouts).filter(
+    ([, info]) => info?.lib === lib && pathSet.has(info.path),
+  );
+  for (const [tab, info] of matchedPopouts) {
+    await preparePopout(tab, info);
+    try {
+      await info.win?.close?.();
+    } catch {}
+  }
+  if (open.length || matchedPopouts.length) scheduleSave();
 }
 
 /**
@@ -1382,12 +1432,21 @@ export async function closeUnder(lib, path) {
     const st = folderStates[p.id] || p.params;
     return st?.lib === lib && (st.rel === path || st.rel?.startsWith(path + "/"));
   });
+  const matchedPopouts = Object.entries(popouts).filter(
+    ([, info]) => info?.lib === lib && (info.path === path || info.path?.startsWith(path + "/")),
+  );
   const active = ws.current?.lib === lib ? ws.current.path : null;
   const paths = open.map((p) => p.params.path);
   await prepareClose(open.map((p) => p.id));
   open.forEach(closePrepared);
   openFolders.forEach((p) => p.api.close());
-  if (open.length || openFolders.length) scheduleSave();
+  for (const [tab, info] of matchedPopouts) {
+    await preparePopout(tab, info);
+    try {
+      await info.win?.close?.();
+    } catch {}
+  }
+  if (open.length || openFolders.length || matchedPopouts.length) scheduleSave();
   return { paths, active: active && paths.includes(active) ? active : null };
 }
 
