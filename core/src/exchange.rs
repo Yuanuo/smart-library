@@ -24,6 +24,29 @@ use std::io::{Read, Write};
 use std::path::Path;
 use crate::props::Dims;
 
+/// A package is untrusted input: bound the manifest, each entry read into
+/// memory, and the total extracted size so a zip bomb fails instead of
+/// exhausting memory or disk.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PACKAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn read_limited(mut reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("读取 {what} 失败：{e}"))?;
+    if out.len() as u64 > limit {
+        return Err(format!(
+            "{what} 超过大小上限（{} MB）",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(out)
+}
+
 pub const FORMAT: &str = "smart-library-export";
 pub const DIR_FORMAT: &str = "smart-library-dir";
 
@@ -654,10 +677,9 @@ impl Package {
         let f = std::fs::File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
         let mut archive = zip::ZipArchive::new(f).map_err(|_| "这不是知识库数据包（不是 ZIP 文件）".to_string())?;
         let text = match archive.by_name("manifest.json") {
-            Ok(mut m) => {
-                let mut s = String::new();
-                m.read_to_string(&mut s).map_err(zerr)?;
-                Some(s)
+            Ok(m) => {
+                let bytes = read_limited(m, MAX_MANIFEST_BYTES, "manifest.json")?;
+                Some(String::from_utf8(bytes).map_err(|e| format!("manifest.json 不是 UTF-8：{e}"))?)
             }
             Err(_) => None,
         };
@@ -720,17 +742,13 @@ impl Package {
     }
 
     pub fn read_bytes(&mut self, name: &str) -> Result<Vec<u8>, String> {
-        let mut f = self.archive.by_name(name).map_err(|_| format!("数据包里缺少 {}", name))?;
-        let mut v = Vec::new();
-        f.read_to_end(&mut v).map_err(zerr)?;
-        Ok(v)
+        let f = self.archive.by_name(name).map_err(|_| format!("数据包里缺少 {}", name))?;
+        read_limited(f, MAX_ENTRY_BYTES, name)
     }
 
     pub fn read_text(&mut self, name: &str) -> Result<String, String> {
-        let mut f = self.archive.by_name(name).map_err(|_| format!("数据包里缺少 {}", name))?;
-        let mut s = String::new();
-        f.read_to_string(&mut s).map_err(zerr)?;
-        Ok(s)
+        let bytes = self.read_bytes(name)?;
+        String::from_utf8(bytes).map_err(|e| format!("{name} 不是 UTF-8：{e}"))
     }
 }
 
@@ -1203,6 +1221,7 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
     let names = pkg.names();
     let res = (|| -> Result<usize, String> {
         let mut count = 0usize;
+        let mut total: u64 = 0;
         for name in names {
             let Some(rel) = name.strip_prefix("data/") else { continue };
             if rel.is_empty() {
@@ -1225,6 +1244,13 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
                 std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
             }
             let bytes = pkg.read_bytes(&name)?;
+            total = total.saturating_add(bytes.len() as u64);
+            if total > MAX_PACKAGE_BYTES {
+                return Err(format!(
+                    "数据包解压后超过大小上限（{} GB）",
+                    MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
+                ));
+            }
             std::fs::write(&target, &bytes).map_err(|e| format!("{}: {}", target.display(), e))?;
             if !clean_rel.starts_with(&format!("{}/", crate::folder::SIDECAR_DIR)) && !clean_rel.ends_with(crate::folder::DIR_META_FILE) {
                 count += 1;

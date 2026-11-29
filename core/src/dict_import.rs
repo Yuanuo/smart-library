@@ -632,6 +632,7 @@ fn locate_stardict(base: &Path) -> Option<(Option<PathBuf>, PathBuf, PathBuf)> {
 }
 
 fn read_maybe_gz(path: &Path) -> Result<Vec<u8>, String> {
+    const MAX_DICT_FILE_BYTES: u64 = 512 * 1024 * 1024;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -641,11 +642,21 @@ fn read_maybe_gz(path: &Path) -> Result<Vec<u8>, String> {
             File::open(path).map_err(|e| format!("打开压缩词典失败 {}: {e}", path.display()))?;
         let mut decoder = GzDecoder::new(file);
         let mut out = Vec::new();
-        decoder
+        std::io::Read::by_ref(&mut decoder)
+            .take(MAX_DICT_FILE_BYTES + 1)
             .read_to_end(&mut out)
             .map_err(|e| format!("解压词典失败 {}: {e}", path.display()))?;
+        if out.len() as u64 > MAX_DICT_FILE_BYTES {
+            return Err(format!("解压后的词典超过大小上限：{}", path.display()));
+        }
         Ok(out)
     } else {
+        let len = fs::metadata(path)
+            .map_err(|e| format!("读取词典失败 {}: {e}", path.display()))?
+            .len();
+        if len > MAX_DICT_FILE_BYTES {
+            return Err(format!("词典文件超过大小上限：{}", path.display()));
+        }
         fs::read(path).map_err(|e| format!("读取词典失败 {}: {e}", path.display()))
     }
 }
@@ -1820,19 +1831,29 @@ fn be_u64(data: &[u8], pos: usize) -> Result<u64, String> {
 }
 
 fn decompress_block(block: &[u8]) -> Result<Vec<u8>, String> {
+    const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
     if block.len() < 8 {
         return Err("MDX 压缩块过短".to_string());
     }
     let kind = u32::from_le_bytes(block[0..4].try_into().unwrap());
     let payload = &block[8..];
     match kind {
-        0 => Ok(payload.to_vec()),
+        0 => {
+            if payload.len() as u64 > MAX_BLOCK_BYTES {
+                return Err("MDX 数据块超过大小上限".to_string());
+            }
+            Ok(payload.to_vec())
+        }
         2 => {
             let mut decoder = flate2::read::ZlibDecoder::new(payload);
             let mut out = Vec::new();
-            decoder
+            std::io::Read::by_ref(&mut decoder)
+                .take(MAX_BLOCK_BYTES + 1)
                 .read_to_end(&mut out)
                 .map_err(|e| format!("MDX 解压失败: {e}"))?;
+            if out.len() as u64 > MAX_BLOCK_BYTES {
+                return Err("MDX 解压块超过大小上限".to_string());
+            }
             Ok(out)
         }
         1 => Err("这个 MDX 使用 LZO 压缩，暂不支持".to_string()),

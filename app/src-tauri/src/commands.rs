@@ -814,9 +814,18 @@ impl AppState {
 fn load_registry(config_dir: &Path) -> Vec<Library> {
     if let Ok(s) = std::fs::read_to_string(config_dir.join("libraries.json")) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-            let raw_items = v["libraries"].as_array();
-            if let Ok(mut libs) = serde_json::from_value::<Vec<Library>>(v["libraries"].clone()) {
-                for (idx, l) in libs.iter_mut().enumerate() {
+            if let Some(items) = v["libraries"].as_array() {
+                // One damaged entry must not discard every other binding, so
+                // deserialize each item on its own.
+                let mut parsed: Vec<(serde_json::Value, Library)> = Vec::new();
+                let mut rejected = 0usize;
+                for item in items {
+                    match serde_json::from_value::<Library>(item.clone()) {
+                        Ok(l) => parsed.push((item.clone(), l)),
+                        Err(_) => rejected += 1,
+                    }
+                }
+                for (raw, l) in parsed.iter_mut() {
                     if !l.source.is_empty() {
                         l.source = folder::strip_win_prefix(&l.source);
                     }
@@ -824,9 +833,8 @@ fn load_registry(config_dir: &Path) -> Vec<Library> {
                     // lack that field. If a folder library's title already differs from both
                     // its default folder/repo name and any `/.meta.json` title, preserve it as
                     // user-customized so startup identity sync does not overwrite it.
-                    let missing_flag = raw_items
-                        .and_then(|arr| arr.get(idx))
-                        .and_then(|item| item.as_object())
+                    let missing_flag = raw
+                        .as_object()
                         .is_some_and(|obj| !obj.contains_key("custom_title"));
                     if missing_flag && !l.custom_title && l.kind == "folder" && !l.source.is_empty() {
                         let default_name = if !l.remote.is_empty() {
@@ -843,6 +851,7 @@ fn load_registry(config_dir: &Path) -> Vec<Library> {
                         }
                     }
                 }
+                let mut libs: Vec<Library> = parsed.into_iter().map(|(_, l)| l).collect();
                 // A registry file can come from a restored backup or from an older
                 // version; `id` is joined into `<data>/repos/<id>` everywhere, so a
                 // value like `..` or `C:\…` must never reach the rest of the app.
@@ -853,12 +862,13 @@ fn load_registry(config_dir: &Path) -> Vec<Library> {
                 }
                 let before = libs.len();
                 libs.retain(|l| is_valid_library_id(&l.id));
-                if libs.len() != before {
+                let dropped = rejected + (before - libs.len());
+                if dropped > 0 {
                     let original = config_dir.join("libraries.json");
                     let _ = std::fs::copy(&original, config_dir.join("libraries.json.invalid"));
                     eprintln!(
-                        "libraries.json: ignored {} entries with an unsafe id; the original file is kept as libraries.json.invalid",
-                        before - libs.len()
+                        "libraries.json: ignored {} entries (invalid format or unsafe id); the original file is kept as libraries.json.invalid",
+                        dropped
                     );
                 }
                 return libs;
@@ -1647,6 +1657,12 @@ pub async fn add_folder(
     state: State<'_, AppState>,
 ) -> Result<StatusDto, String> {
     let canon = folder::canonical(&path)?;
+    if writable.unwrap_or(false) {
+        // Read-write mode can create, move and delete files: verify the folder
+        // is actually writable before storing the flag (set_folder_writable
+        // already does this when switching later).
+        check_dir_writable(Path::new(&canon))?;
+    }
     let exts = FolderFilter::parse_exts(&exts);
     if exts.is_empty() {
         return Err("请至少填写一种文件后缀".into());
@@ -2258,9 +2274,40 @@ pub async fn t2s_pairs() -> String {
     smart_library_core::analyzer::simplified_pairs().into_iter().flat_map(|(a, b)| [a, b]).collect()
 }
 
+/// Extensions the renderer may read/write through the generic file helpers.
+/// These commands only exist for files the user picked in a system dialog;
+/// keeping them to text/export formats means a compromised renderer cannot
+/// overwrite executables or read private key files.
+const TEXT_READ_EXTS: &[&str] = &[
+    "txt", "tsv", "csv", "md", "markdown", "json", "html", "htm", "xhtml", "xml",
+];
+const SAVE_BYTES_EXTS: &[&str] = &[
+    "txt", "csv", "md", "markdown", "json", "html", "htm", "xhtml", "xml", "xmind",
+    "zip", "smartbak", "smartdir", "smartlib",
+];
+
+fn check_file_ext(path: &str, allowed: &[&str], what: &str) -> Result<(), String> {
+    let ext = Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed.contains(&ext.as_str()) {
+        return Err(format!(
+            "{what}只支持 {} 文件",
+            allowed.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(" / ")
+        ));
+    }
+    Ok(())
+}
+
 /// The text of a file the user chose to import a table from.
 #[tauri::command]
 pub async fn read_text_file(path: String) -> Result<String, String> {
+    check_file_ext(&path, TEXT_READ_EXTS, "读取文本")?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {}", path, e))?;
+    if meta.len() > 32 * 1024 * 1024 {
+        return Err(format!("{}: 文件超过 32 MB", path));
+    }
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {}", path, e))?;
     Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
 }
@@ -2488,6 +2535,13 @@ pub async fn save_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> 
     let path = percent_decode(request.headers().get("path").and_then(|v| v.to_str().ok()).unwrap_or(""));
     if path.is_empty() {
         return Err("没有文件路径".into());
+    }
+    if !Path::new(&path).is_absolute() {
+        return Err("保存路径必须是绝对路径".into());
+    }
+    check_file_ext(&path, SAVE_BYTES_EXTS, "保存")?;
+    if data.len() > 512 * 1024 * 1024 {
+        return Err("保存的内容超过 512 MB".into());
     }
     std::fs::write(&path, data).map_err(|e| format!("{}: {}", path, e))
 }
@@ -6039,6 +6093,27 @@ mod library_id_tests {
         assert!(repo_dir(&tmp, "good-lib").unwrap().ends_with(Path::new("repos").join("good-lib")));
         assert!(repo_dir(&tmp, "..").is_err());
         assert!(repo_dir(&tmp, r"C:\Windows").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn one_damaged_registry_entry_keeps_the_other_bindings() {
+        let tmp = std::env::temp_dir().join(format!("sl_registry_damaged_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("libraries.json"),
+            r#"{"libraries":[
+                {"id":"good-lib","kind":"notes","title":"好的","source":"","tree":""},
+                {"id":"broken-lib"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let libs = load_registry(&tmp);
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0].id, "good-lib");
+        assert!(tmp.join("libraries.json.invalid").is_file());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

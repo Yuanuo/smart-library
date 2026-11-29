@@ -617,6 +617,14 @@ pub async fn import_dir_as_folder(
     let created = !dest_path.exists();
     if created {
         std::fs::create_dir_all(dest_path).map_err(|e| format!("无法创建目标文件夹 {}：{}", dest_trimmed, e))?;
+    } else {
+        // The dialog and the export format promise an empty folder; extracting
+        // into an existing one could overwrite unrelated files.
+        let mut entries = std::fs::read_dir(dest_path)
+            .map_err(|e| format!("无法读取目标文件夹 {}：{}", dest_trimmed, e))?;
+        if entries.next().is_some() {
+            return Err(format!("目标文件夹不是空的：{}", dest_trimmed));
+        }
     }
     let canon = match folder::canonical(dest_trimmed) {
         Ok(c) => c,

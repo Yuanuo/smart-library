@@ -99,24 +99,24 @@ impl DictCompression {
     }
 
     fn decompress(self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        // A dictionary entry is normally tiny; stop a crafted .words from
+        // decompressing gigabytes into memory.
+        const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+        let read = |decoder: &mut dyn Read| -> Result<Vec<u8>, String> {
+            let mut out = Vec::new();
+            decoder
+                .take(MAX_BLOCK_BYTES + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("词典解压失败: {e}"))?;
+            if out.len() as u64 > MAX_BLOCK_BYTES {
+                return Err("词典内容块超过大小上限".to_string());
+            }
+            Ok(out)
+        };
         match self {
             Self::None => Ok(bytes.to_vec()),
-            Self::Zlib => {
-                let mut decoder = ZlibDecoder::new(bytes);
-                let mut out = Vec::new();
-                decoder
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("zlib 解压失败: {e}"))?;
-                Ok(out)
-            }
-            Self::Gzip => {
-                let mut decoder = GzDecoder::new(bytes);
-                let mut out = Vec::new();
-                decoder
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("gzip 解压失败: {e}"))?;
-                Ok(out)
-            }
+            Self::Zlib => read(&mut ZlibDecoder::new(bytes)),
+            Self::Gzip => read(&mut GzDecoder::new(bytes)),
         }
     }
 }

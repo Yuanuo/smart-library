@@ -22,6 +22,28 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 pub const BACKUP_FORMAT: &str = "smart-library-backup";
 pub const BACKUP_VERSION: u32 = 1;
 
+/// A backup archive is untrusted input: bound the manifest and the staged
+/// extraction so a crafted archive cannot fill memory or disk.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_RESTORE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+fn read_limited(mut reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("读取 {what} 失败：{e}"))?;
+    if out.len() as u64 > limit {
+        return Err(format!(
+            "{what} 超过大小上限（{} MB）",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(out)
+}
+
 const PENDING_DIR: &str = ".pending_restore";
 const BACKUP_OLD_DIR: &str = ".restore_bak";
 const READY_FILE: &str = "ready.json";
@@ -562,12 +584,11 @@ pub fn inspect_backup(archive_path: &Path) -> Result<BackupInspection, String> {
         ZipArchive::new(f).map_err(|_| "这不是有效的 Smart Library 备份包（非 ZIP 格式）".to_string())?;
 
     let manifest: BackupManifest = {
-        let mut mf = zip
+        let mf = zip
             .by_name("manifest.json")
             .map_err(|_| "备份包缺少 manifest.json，不是有效的迁移备份包".to_string())?;
-        let mut s = String::new();
-        mf.read_to_string(&mut s)
-            .map_err(|e| format!("读取备份清单失败：{}", e))?;
+        let bytes = read_limited(mf, MAX_MANIFEST_BYTES, "备份清单")?;
+        let s = String::from_utf8(bytes).map_err(|e| format!("备份清单不是 UTF-8：{}", e))?;
         serde_json::from_str(&s).map_err(|e| format!("解析备份清单失败：{}", e))?
     };
 
@@ -646,6 +667,7 @@ pub fn stage_restore(archive_path: &Path, data_dir: &Path) -> Result<BackupManif
     let res = (|| -> Result<BackupManifest, String> {
         let f = File::open(archive_path).map_err(|e| format!("无法打开备份文件：{}", e))?;
         let mut zip = ZipArchive::new(f).map_err(|e| format!("打开备份压缩包失败：{}", e))?;
+        let mut total: u64 = 0;
 
         for fe in &inspection.manifest.files {
             if let Some(cfg_rel) = fe.path.strip_prefix("config/") {
@@ -664,6 +686,14 @@ pub fn stage_restore(archive_path: &Path, data_dir: &Path) -> Result<BackupManif
             let mut entry = zip
                 .by_name(&fe.path)
                 .map_err(|e| format!("读取备份条目失败（{}）：{}", fe.path, e))?;
+            let size = entry.size();
+            if size > MAX_ENTRY_BYTES {
+                return Err(format!("备份条目过大（{}）：{}", fe.path, size));
+            }
+            total = total.saturating_add(size);
+            if total > MAX_RESTORE_BYTES {
+                return Err("备份解压后超过大小上限".to_string());
+            }
             let mut out = File::create(&out_path)
                 .map_err(|e| format!("写入暂存文件失败（{}）：{}", out_path.display(), e))?;
             std::io::copy(&mut entry, &mut out)
@@ -882,10 +912,12 @@ pub fn apply_pending_restore(
         return Ok(None);
     }
 
-    let manifest: BackupManifest = serde_json::from_str(
-        &fs::read_to_string(&ready).map_err(|e| format!("读取待还原清单失败：{}", e))?,
-    )
-    .map_err(|e| format!("解析待还原清单失败：{}", e))?;
+    let manifest: BackupManifest = {
+        let file = File::open(&ready).map_err(|e| format!("读取待还原清单失败：{}", e))?;
+        let bytes = read_limited(file, MAX_MANIFEST_BYTES, "待还原清单")?;
+        let s = String::from_utf8(bytes).map_err(|e| format!("待还原清单不是 UTF-8：{}", e))?;
+        serde_json::from_str(&s).map_err(|e| format!("解析待还原清单失败：{}", e))?
+    };
 
     let bak_root = data_dir.join(BACKUP_OLD_DIR);
     let in_progress = pending.join("in_progress");

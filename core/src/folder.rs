@@ -1204,7 +1204,15 @@ impl FolderLibrary {
         if !text.contains(".smart-library/attachments/") && !text.contains(".assets/") {
             return;
         }
-        let new = attach_to_links(&to_editor(&text), rel);
+        // Rewrite the links *and* move old `.assets/` or flat pictures into the
+        // sharded attachment store, so the file on disk stays valid in git and
+        // other editors (not only through `find_picture`'s fallback).
+        let editor = to_editor(&text);
+        let names = crate::attach::refs(&editor);
+        let new = match self.prepare_save(rel, &editor, &names) {
+            Ok(next) => next,
+            Err(_) => attach_to_links(&editor, rel),
+        };
         if new != text {
             let _ = std::fs::write(&path, new.as_bytes());
         }
@@ -3354,6 +3362,26 @@ mod tests {
         let fp2 = lib.fingerprint(&files);
         assert_ne!(fp1, fp2);
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn moving_a_note_copies_old_pictures_into_the_sharded_store() {
+        let d = tmp("relink-pictures");
+        let name = "5c9907840123456789abcdef01234567.png";
+        std::fs::create_dir_all(d.join("旧.md.assets")).unwrap();
+        std::fs::write(d.join(format!("旧.md.assets/{}", name)), [1, 2, 3]).unwrap();
+        std::fs::write(d.join("旧.md"), format!("![](旧.md.assets/{})", name)).unwrap();
+        let lib = FolderLibrary::open(&d, FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+
+        lib.create_dir("", "目录").unwrap();
+        let rel = lib.move_to("旧.md", "目录").unwrap();
+        let (text, _) = lib.read_edit(&rel).unwrap();
+        let sharded = format!(".smart-library/attachments/{}/{}/{}", &name[..2], &name[2..4], name);
+        assert!(text.contains(&sharded), "{text}");
+        assert!(d.join(&sharded).is_file(), "the picture is copied into the sharded store");
         let _ = std::fs::remove_dir_all(&d);
     }
 
