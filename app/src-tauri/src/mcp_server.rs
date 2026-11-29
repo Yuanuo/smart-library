@@ -338,6 +338,50 @@ impl ParsedHttpRequest {
     }
 }
 
+fn is_loopback_name(name: &str) -> bool {
+    let name = name.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    name == "127.0.0.1" || name == "localhost" || name == "::1"
+}
+
+/// The `Host` header a browser sends. A DNS-rebinding page resolves its own
+/// domain to 127.0.0.1 but keeps `Host: evil.example`, so require a loopback
+/// name. Clients without a Host header (HTTP/1.0, tests) are allowed.
+fn host_header_is_local(req: &ParsedHttpRequest) -> bool {
+    match req.header("host") {
+        None => true,
+        Some(host) => {
+            let authority = host.trim();
+            let name = authority
+                .rsplit_once(':')
+                .map(|(host, _)| host)
+                .unwrap_or(authority);
+            is_loopback_name(name)
+        }
+    }
+}
+
+/// Browsers always send `Origin` on cross-origin POSTs (and `Origin: null`
+/// from file/sandboxed pages). Only loopback pages may call the server, which
+/// blocks any web page from reaching it; command-line agents send no Origin.
+fn origin_is_local(req: &ParsedHttpRequest) -> bool {
+    let Some(origin) = req.header("origin") else {
+        return true;
+    };
+    let lower = origin.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let name = authority
+        .rsplit_once(':')
+        .map(|(host, _)| host)
+        .unwrap_or(authority);
+    is_loopback_name(name)
+}
+
 async fn read_http_request(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
@@ -545,9 +589,6 @@ async fn write_response(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Mcp-Session-Id, MCP-Protocol-Version\r\n\
          {conn_line}\r\n\r\n",
         body.len()
     );
@@ -623,6 +664,16 @@ async fn dispatch_request(
     shared: &SharedAuth,
     ka: bool,
 ) -> bool {
+    if !host_header_is_local(&req) || !origin_is_local(&req) {
+        return write_json(
+            stream,
+            403,
+            &json!({ "error": "只接受本机来源：Host/Origin 必须是 127.0.0.1 或 localhost" }),
+            ka,
+        )
+        .await;
+    }
+
     if req.method.eq_ignore_ascii_case("OPTIONS") {
         return write_response(stream, 204, "text/plain", b"", ka).await;
     }
@@ -944,6 +995,28 @@ mod tests {
             keep_alive: true,
         };
         assert!(check_auth(&req2, "secret-key"));
+    }
+
+    #[test]
+    fn rejects_cross_site_and_dns_rebinding_requests() {
+        let req = |headers: &[(&str, &str)]| ParsedHttpRequest {
+            method: "POST".into(),
+            path: "/mcp".into(),
+            headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: vec![],
+            keep_alive: true,
+        };
+        assert!(host_header_is_local(&req(&[])));
+        assert!(host_header_is_local(&req(&[("Host", "127.0.0.1:27123")])));
+        assert!(host_header_is_local(&req(&[("Host", "localhost:27123")])));
+        assert!(!host_header_is_local(&req(&[("Host", "evil.example:27123")])));
+        assert!(!host_header_is_local(&req(&[("Host", "127.0.0.1.evil.example")])));
+
+        assert!(origin_is_local(&req(&[])));
+        assert!(origin_is_local(&req(&[("Origin", "http://127.0.0.1:3000")])));
+        assert!(origin_is_local(&req(&[("Origin", "https://localhost:8443")])));
+        assert!(!origin_is_local(&req(&[("Origin", "https://evil.example")])));
+        assert!(!origin_is_local(&req(&[("Origin", "null")])));
     }
 
     #[test]

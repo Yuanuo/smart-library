@@ -265,6 +265,7 @@ fn main() {
             commands::ai_stream,
             commands::ai_abort,
             commands::ai_tool_definitions,
+            commands::ai_tool_is_write,
             commands::ai_exec_tool,
             commands::ai_test,
             commands::ai_fetch_models,

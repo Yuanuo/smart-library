@@ -152,6 +152,7 @@ export const aiStream = (reqId, config, system, messages, reasoningEffort = null
   invoke("ai_stream", { reqId, config, system, messages, reasoningEffort, tools });
 export const aiAbort = (reqId) => invoke("ai_abort", { reqId });
 export const aiToolDefinitions = () => invoke("ai_tool_definitions");
+export const aiToolIsWrite = (name) => invoke("ai_tool_is_write", { name });
 export const aiExecTool = (name, argumentsJson) =>
   invoke("ai_exec_tool", { name, arguments: argumentsJson });
 export const aiTest = (config) => invoke("ai_test", { config });

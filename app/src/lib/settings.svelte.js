@@ -148,6 +148,7 @@ const DEFAULTS = {
   dailyOn: true, // the sentence of the day
   dailySources: [], // its sources (search range items); none = every library
   aiOn: true, // AI assistant master switch (visible by default for discoverability)
+  aiConfirmTools: true, // ask before the AI runs a tool that modifies a library
   aiActiveId: "default-openai", // currently selected model preset id
   aiPresets: [{ ...DEFAULT_AI_PRESET }],
   aiSaveMode: "ask", // ask | default

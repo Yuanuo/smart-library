@@ -384,6 +384,16 @@ impl AppState {
     }
 
     /// The notes of an internal library (kind `notes`).
+    /// The notes library named by the first `/`-separated segment of `position`
+    /// (the same rule `create_note_at` uses to pick a library by title), if any.
+    pub fn notes_library_for_position(&self, position: &str) -> Option<Library> {
+        let first = position.split('/').map(str::trim).find(|part| !part.is_empty())?;
+        let libs = self.libraries.read().unwrap();
+        libs.iter()
+            .find(|l| l.kind == "notes" && l.title.to_lowercase() == first.to_lowercase())
+            .cloned()
+    }
+
     fn notes(&self, lib: &Library) -> Result<Arc<NotesStore>, String> {
         if let Some(n) = self.notes.read().unwrap().get(&lib.id) {
             return Ok(n.clone());

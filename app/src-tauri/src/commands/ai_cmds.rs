@@ -65,6 +65,12 @@ pub async fn ai_exec_tool(
     Ok(crate::ai_tools::exec_tool(&name, &arguments, &app, state).await)
 }
 
+/// Whether a tool modifies a library (the UI asks the user before running one).
+#[tauri::command]
+pub fn ai_tool_is_write(name: String) -> bool {
+    crate::ai_tools::is_write_tool(&name)
+}
+
 #[tauri::command]
 pub fn ai_abort(req_id: String) {
     crate::ai::abort(&req_id);

@@ -1091,6 +1091,10 @@
               <input type="checkbox" checked={settings.aiOn} onchange={(e) => update({ aiOn: e.currentTarget.checked })} />
               <span class="wide">在界面中显示 AI 助手入口（左侧栏、阅读器、编辑器与搜索页）</span>
             </label>
+            <label class="row">
+              <input type="checkbox" checked={settings.aiConfirmTools !== false} onchange={(e) => update({ aiConfirmTools: e.currentTarget.checked })} />
+              <span class="wide">AI 新建 / 编辑 / 移动 / 删除笔记前先弹出确认</span>
+            </label>
             <div class="row">
               <span>当前预设</span>
               <select value={curPreset.id} onchange={(e) => { update({ aiActiveId: e.currentTarget.value }); aiTestMsg = ""; }}>
@@ -1257,7 +1261,7 @@
             </label>
             <div class="row">
               <span>访问令牌</span>
-              <input type="text" class="wide" placeholder="留空表示不校验令牌（仅依赖本机 127.0.0.1 限制）"
+              <input type="text" class="wide" placeholder="留空表示不校验令牌（服务只接受 127.0.0.1 / localhost 来源）"
                 value={mcpConfig.token} disabled={mcpSaving}
                 onchange={(e) => {
                   mcpConfig = { ...mcpConfig, token: e.currentTarget.value.trim() };

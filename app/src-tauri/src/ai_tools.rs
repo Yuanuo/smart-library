@@ -907,6 +907,16 @@ pub async fn exec_tool_with_policy(
             let kind = arg_nonempty(&args, "kind").unwrap_or_else(|| "md".to_string());
             let content = arg_str(&args, "content").unwrap_or("").to_string();
 
+            // `parent` may start with another notes library's title; check the
+            // library that will actually receive the note, not just `lib`.
+            if lib_info.kind == "notes" {
+                if let Some(target) = state.notes_library_for_position(&parent) {
+                    if let Err(e) = check_lib_allowed(policy, &target.id) {
+                        return err_res(e);
+                    }
+                }
+            }
+
             let created = if lib_info.kind == "notes" {
                 commands::create_note_at(
                     Some(lib_id.clone()),

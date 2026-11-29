@@ -284,6 +284,32 @@ pub struct FolderLibrary {
 /// What the program keeps inside a library folder itself (hidden from the tree and the index).
 pub const SIDECAR_DIR: &str = ".smart-library";
 
+/// Serializes read-modify-write of `.meta.json` inside this process: commands
+/// run on several threads and each one rewrites the whole file.
+static META_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn meta_io_lock() -> std::sync::MutexGuard<'static, ()> {
+    // A panic while editing metadata must not poison every later write.
+    META_IO_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write a metadata file through a temporary file so a crash or a full disk
+/// cannot leave a truncated `.meta.json` behind.
+fn write_meta_text(meta_path: &Path, text: &str) -> Result<(), String> {
+    let file_name = meta_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| DIR_META_FILE.to_string());
+    let tmp = meta_path.with_file_name(format!(".{}.{}.tmp", file_name, std::process::id()));
+    std::fs::write(&tmp, text.as_bytes()).map_err(|e| format!("{}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, meta_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {}", meta_path.display(), e)
+    })
+}
+
 /// Deepest folder nesting the walkers follow. Guards recursive walks against
 /// hostile or damaged trees (and long junction chains) overflowing the stack.
 pub const MAX_DIR_DEPTH: usize = 128;
@@ -911,7 +937,7 @@ impl FolderLibrary {
     /// `.smart-library/trash/` (not deleted for good). The pictures only it used go too.
     pub fn delete(&self, rel: &str) -> Result<(), String> {
         let (path, _) = self.editable(rel)?;
-        let names = self.referenced_pictures(rel);
+        let names = self.referenced_pictures(rel)?;
         let parent_dir = path.parent().unwrap_or(&self.root).to_path_buf();
         let file_name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let saved_meta = peek_list_meta_entry_with_pos(&parent_dir.join(DIR_META_FILE), &file_name);
@@ -931,7 +957,7 @@ impl FolderLibrary {
         if !path.is_dir() {
             return Err(format!("文件夹不存在：{}", rel));
         }
-        let names = self.referenced_pictures(rel);
+        let names = self.referenced_pictures(rel)?;
         let parent_dir = path.parent().unwrap_or(&self.root).to_path_buf();
         let dir_name = rel.rsplit('/').next().unwrap_or(rel).to_string();
         let saved_meta = peek_list_meta_entry_with_pos(&parent_dir.join(DIR_META_FILE), &dir_name);
@@ -1185,17 +1211,42 @@ impl FolderLibrary {
     }
 
     /// The pictures the editable files below `rel` ("" for all) refer to.
-    fn referenced_pictures(&self, rel: &str) -> std::collections::HashSet<String> {
-        let prefix = if rel.is_empty() { String::new() } else { format!("{}/", rel) };
-        let mut out = std::collections::HashSet::new();
-        for f in self.files() {
-            if (rel.is_empty() || f.rel == rel || f.rel.starts_with(&prefix)) && EditKind::of(&f.name).is_some() {
-                if let Ok(bytes) = self.abs(&f.rel).and_then(|p| std::fs::read(p).map_err(|e| e.to_string())) {
+    /// Any unreadable file or folder is an error: treating it as "no pictures"
+    /// would let the cleanup delete pictures that are still referenced.
+    fn referenced_pictures(&self, rel: &str) -> Result<std::collections::HashSet<String>, String> {
+        fn walk(
+            lib: &FolderLibrary,
+            rel: &str,
+            depth: usize,
+            out: &mut std::collections::HashSet<String>,
+        ) -> Result<(), String> {
+            if depth > MAX_DIR_DEPTH {
+                return Err(format!("目录层级超过 {} 层：{}", MAX_DIR_DEPTH, rel));
+            }
+            let path = lib.abs(rel)?;
+            if !rel.is_empty() && path.is_file() {
+                if EditKind::of(rel.rsplit('/').next().unwrap_or(rel)).is_some() {
+                    let bytes = std::fs::read(&path)
+                        .map_err(|e| format!("{}: {}", path.display(), e))?;
+                    out.extend(crate::attach::refs(&to_editor(&decode_auto(&bytes))));
+                }
+                return Ok(());
+            }
+            for e in lib.children(rel)? {
+                if e.is_dir {
+                    walk(lib, &e.rel, depth + 1, out)?;
+                } else if EditKind::of(&e.name).is_some() {
+                    let path = lib.abs(&e.rel)?;
+                    let bytes = std::fs::read(&path)
+                        .map_err(|err| format!("{}: {}", path.display(), err))?;
                     out.extend(crate::attach::refs(&to_editor(&decode_auto(&bytes))));
                 }
             }
+            Ok(())
         }
-        out
+        let mut out = std::collections::HashSet::new();
+        walk(self, rel, 0, &mut out)?;
+        Ok(out)
     }
 
     /// After a note or folder has been taken out: the pictures it used that no other note uses go to the trash too.
@@ -1203,7 +1254,8 @@ impl FolderLibrary {
         if names.is_empty() {
             return;
         }
-        let still = self.referenced_pictures("");
+        // A failed scan must not delete anything: keep every picture.
+        let Ok(still) = self.referenced_pictures("") else { return };
         for n in names.iter().filter(|n| !still.contains(*n)) {
             if let Some(p) = self.picture_path(n).filter(|p| p.is_file()) {
                 let _ = self.trash_picture(&p, n);
@@ -1215,7 +1267,7 @@ impl FolderLibrary {
     pub fn clean_pictures(&self) -> Result<(usize, u64), String> {
         self.need_writable()?;
         let mut removed = (0, 0);
-        let still = self.referenced_pictures("");
+        let still = self.referenced_pictures("")?;
         let recent = std::time::Duration::from_secs(60);
         fn walk(dir: &Path, still: &std::collections::HashSet<String>, recent: std::time::Duration, removed: &mut (usize, u64)) -> Result<(), String> {
             let rd = match std::fs::read_dir(dir) {
@@ -1440,6 +1492,11 @@ impl FolderLibrary {
     /// Entries from `src/.meta.json` are merged into `dst/.meta.json` under their
     /// final restored filenames instead of creating `.meta 2.json`.
     fn merge_dir(&self, src: &Path, dst: &Path) -> Result<(), String> {
+        let _guard = meta_io_lock();
+        self.merge_dir_inner(src, dst)
+    }
+
+    fn merge_dir_inner(&self, src: &Path, dst: &Path) -> Result<(), String> {
         let src_meta = src.join(DIR_META_FILE);
         let dst_meta = dst.join(DIR_META_FILE);
         let has_src_meta = src_meta.is_file();
@@ -1460,7 +1517,7 @@ impl FolderLibrary {
             let to = dst.join(&name);
             let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
             if is_dir && to.is_dir() {
-                self.merge_dir(&from, &to)?;
+                self.merge_dir_inner(&from, &to)?;
                 let _ = std::fs::remove_dir(&from); // empty now
                 renamed.insert(name.clone(), name);
             } else {
@@ -1519,7 +1576,7 @@ impl FolderLibrary {
                     };
                     let Some(old_name) = old_name else { continue };
                     let final_name = renamed.get(old_name).map(String::as_str).unwrap_or(old_name);
-                    insert_list_meta_entry_at(&dst_meta, final_name, item.clone(), None)?;
+                    insert_list_meta_entry_at_unlocked(&dst_meta, final_name, item.clone(), None)?;
                 }
             }
             std::fs::remove_file(&src_meta)
@@ -1700,13 +1757,10 @@ impl FolderLibrary {
     /// `"*"` and every item's existing metadata fields.
     pub fn set_dir_order(&self, rel_dir: &str, order: &[String]) -> Result<(), String> {
         self.need_writable()?;
+        let _guard = meta_io_lock();
         let dir = self.abs(rel_dir)?;
         let meta_path = dir.join(DIR_META_FILE);
-        let mut root = std::fs::read_to_string(&meta_path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
+        let mut root = read_meta_object_strict(&meta_path)?;
 
         // Index existing item objects from `"list"` by their `"name"`
         let mut existing: std::collections::HashMap<String, serde_json::Map<String, serde_json::Value>> =
@@ -1750,7 +1804,7 @@ impl FolderLibrary {
         let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
             .map_err(|e| e.to_string())?
             + "\n";
-        std::fs::write(&meta_path, text.as_bytes()).map_err(|e| format!("{}: {}", meta_path.display(), e))
+        write_meta_text(&meta_path, &text)
     }
 
     /// Resolved `.meta.json` dimensions (including `index_content`) for a file or folder path.
@@ -1930,6 +1984,7 @@ impl FolderLibrary {
         mut edit: impl FnMut(&mut serde_json::Map<String, serde_json::Value>),
     ) -> Result<(), String> {
         self.need_writable()?;
+        let _guard = meta_io_lock();
         let target = self.abs(rel)?;
         let is_dir = target.is_dir();
         let meta_path = if is_dir {
@@ -2006,8 +2061,7 @@ impl FolderLibrary {
         let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
             .map_err(|e| e.to_string())?
             + "\n";
-        std::fs::write(&meta_path, text.as_bytes())
-            .map_err(|e| format!("{}: {}", meta_path.display(), e))
+        write_meta_text(&meta_path, &text)
     }
 
     /// Persist the library display title under `"."` in the root `.meta.json`,
@@ -2018,18 +2072,9 @@ impl FolderLibrary {
         if title.is_empty() {
             return Ok(());
         }
+        let _guard = meta_io_lock();
         let meta_path = self.root.join(DIR_META_FILE);
-        let mut root = if meta_path.exists() {
-            let text = std::fs::read_to_string(&meta_path)
-                .map_err(|e| format!("{}: {}", meta_path.display(), e))?;
-            let val: serde_json::Value = serde_json::from_str(&text)
-                .map_err(|e| format!("解析 {} 失败：{}", meta_path.display(), e))?;
-            val.as_object()
-                .cloned()
-                .ok_or_else(|| format!("{} 顶层必须是 JSON 对象", meta_path.display()))?
-        } else {
-            serde_json::Map::new()
-        };
+        let mut root = read_meta_object_strict(&meta_path)?;
         let mut dir_obj = root
             .get(".")
             .or_else(|| root.get("*"))
@@ -2042,8 +2087,7 @@ impl FolderLibrary {
         let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
             .map_err(|e| e.to_string())?
             + "\n";
-        std::fs::write(&meta_path, text.as_bytes())
-            .map_err(|e| format!("{}: {}", meta_path.display(), e))
+        write_meta_text(&meta_path, &text)
     }
 
     /// The local properties that still apply after reading the source metadata,
@@ -2249,7 +2293,7 @@ fn write_or_remove_meta_json(meta_path: &Path, root: serde_json::Map<String, ser
     let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
         .map_err(|e| e.to_string())?
         + "\n";
-    std::fs::write(meta_path, text.as_bytes()).map_err(|e| format!("{}: {}", meta_path.display(), e))
+    write_meta_text(meta_path, &text)
 }
 
 fn peek_list_meta_entry_with_pos(
@@ -2279,6 +2323,18 @@ fn read_meta_object_strict(
 }
 
 fn insert_list_meta_entry_at(
+    meta_path: &Path,
+    name: &str,
+    entry: serde_json::Value,
+    pos: Option<usize>,
+) -> Result<(), String> {
+    let _guard = meta_io_lock();
+    insert_list_meta_entry_at_unlocked(meta_path, name, entry, pos)
+}
+
+/// Like [`insert_list_meta_entry_at`] for callers that already hold the lock
+/// (trash restore merges many entries under one guard).
+fn insert_list_meta_entry_at_unlocked(
     meta_path: &Path,
     name: &str,
     entry: serde_json::Value,
@@ -2314,6 +2370,7 @@ fn remove_list_meta_entry(
     meta_path: &Path,
     name: &str,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let _guard = meta_io_lock();
     let text = std::fs::read_to_string(meta_path).ok()?;
     let mut root = serde_json::from_str::<serde_json::Value>(&text).ok()?.as_object()?.clone();
     let mut list = root.get("list")?.as_array()?.clone();
@@ -2337,6 +2394,7 @@ fn rename_list_meta_entry(
     if !meta_path.exists() {
         return Ok(());
     }
+    let _guard = meta_io_lock();
     let mut root = read_meta_object_strict(meta_path)?;
     let Some(mut list) = root.get("list").and_then(|v| v.as_array()).cloned() else { return Ok(()) };
     let Some(idx) = find_list_item_idx(&list, old_name) else { return Ok(()) };
@@ -2363,6 +2421,7 @@ fn upsert_list_meta_entry(
     name: &str,
     mut entry: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
+    let _guard = meta_io_lock();
     let mut root = read_meta_object_strict(meta_path)?;
     let mut list = root
         .get("list")

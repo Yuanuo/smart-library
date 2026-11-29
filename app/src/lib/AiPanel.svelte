@@ -16,6 +16,7 @@
   import { marked } from "marked";
   import DOMPurify from "dompurify";
   import { emit } from "@tauri-apps/api/event";
+  import { ask } from "@tauri-apps/plugin-dialog";
   import * as api from "./api.js";
   import { kv } from "./kv.svelte.js";
   import Icon from "./Icon.svelte";
@@ -351,6 +352,19 @@
   }
 
   // ---- Incoming selection / quick command from Reader or Editor
+  // Write-tool names never change during a run; one IPC per name is enough.
+  const writeToolCache = new Map();
+  async function isWriteTool(name) {
+    if (!writeToolCache.has(name)) {
+      try {
+        writeToolCache.set(name, await api.aiToolIsWrite(name));
+      } catch {
+        writeToolCache.set(name, true); // unknown means ask
+      }
+    }
+    return writeToolCache.get(name);
+  }
+
   let seenIncoming = 0;
   $effect(() => {
     const inc = incoming;
@@ -739,7 +753,20 @@
 
           let res;
           try {
-            res = await api.aiExecTool(tc.name, tc.arguments || "{}");
+            if (settings.aiConfirmTools !== false && (await isWriteTool(tc.name))) {
+              const allowed = await ask(
+                `AI 请求执行「${tc.name}」：\n\n${(tc.arguments || "{}").slice(0, 800)}\n\n允许它修改知识库吗？`,
+                { title: "AI 修改确认", kind: "warning", okLabel: "允许", cancelLabel: "拒绝" },
+              );
+              if (!allowed) {
+                res = {
+                  ok: false,
+                  output: "用户拒绝了这次工具调用，请不要重试，改用文字说明。",
+                  mutated: false,
+                };
+              }
+            }
+            if (!res) res = await api.aiExecTool(tc.name, tc.arguments || "{}");
           } catch (e) {
             res = { ok: false, output: String(e), mutated: false };
           }
