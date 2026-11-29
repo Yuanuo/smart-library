@@ -152,10 +152,13 @@ fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn strip_settings_secrets(bytes: &[u8]) -> Vec<u8> {
-    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return bytes.to_vec();
-    };
+fn strip_settings_secrets(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut val = serde_json::from_slice::<serde_json::Value>(bytes).map_err(|e| {
+        format!(
+            "settings.json 格式无效，无法安全脱敏（已中止导出以防泄露 API Key）：{}",
+            e
+        )
+    })?;
     if let Some(presets) = val.get_mut("aiPresets").and_then(|v| v.as_array_mut()) {
         for p in presets {
             if let Some(obj) = p.as_object_mut() {
@@ -163,17 +166,20 @@ fn strip_settings_secrets(bytes: &[u8]) -> Vec<u8> {
             }
         }
     }
-    serde_json::to_vec_pretty(&val).unwrap_or_else(|_| bytes.to_vec())
+    serde_json::to_vec_pretty(&val).map_err(|e| format!("序列化脱敏后的 settings.json 失败：{}", e))
 }
 
-fn strip_mcp_secrets(bytes: &[u8]) -> Vec<u8> {
-    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-        return bytes.to_vec();
-    };
+fn strip_mcp_secrets(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut val = serde_json::from_slice::<serde_json::Value>(bytes).map_err(|e| {
+        format!(
+            "mcp.json 格式无效，无法安全脱敏（已中止导出以防泄露 Token）：{}",
+            e
+        )
+    })?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("token".to_string(), serde_json::Value::String(String::new()));
     }
-    serde_json::to_vec_pretty(&val).unwrap_or_else(|_| bytes.to_vec())
+    serde_json::to_vec_pretty(&val).map_err(|e| format!("序列化脱敏后的 mcp.json 失败：{}", e))
 }
 
 fn read_library_summaries(config_dir: &Path) -> Vec<BackupLibrarySummary> {
@@ -183,7 +189,11 @@ fn read_library_summaries(config_dir: &Path) -> Vec<BackupLibrarySummary> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Vec::new();
     };
-    let Some(arr) = val.as_array() else {
+    let Some(arr) = val
+        .get("libraries")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+    else {
         return Vec::new();
     };
     arr.iter()
@@ -321,9 +331,9 @@ pub fn create_backup(
             let raw = fs::read(&p)
                 .map_err(|e| format!("读取配置文件失败（{}）：{}", p.display(), e))?;
             let bytes = if !options.include_secrets && *name == "settings.json" {
-                strip_settings_secrets(&raw)
+                strip_settings_secrets(&raw)?
             } else if !options.include_secrets && *name == "mcp.json" {
-                strip_mcp_secrets(&raw)
+                strip_mcp_secrets(&raw)?
             } else {
                 raw
             };
@@ -620,7 +630,8 @@ pub fn stage_restore(archive_path: &Path, data_dir: &Path) -> Result<BackupManif
 }
 
 fn backup_existing_file(src: &Path, bak_dst: &Path) -> Result<(), String> {
-    if !src.is_file() {
+    // Keep the original pre-restore copy intact across retries if a prior restore failed mid-way.
+    if !src.is_file() || bak_dst.exists() {
         return Ok(());
     }
     if let Some(parent) = bak_dst.parent() {
@@ -672,10 +683,12 @@ pub fn apply_pending_restore(
     .map_err(|e| format!("解析待还原清单失败：{}", e))?;
 
     let bak_root = data_dir.join(BACKUP_OLD_DIR);
-    if bak_root.exists() {
+    let in_progress = pending.join("in_progress");
+    if !in_progress.exists() && bak_root.exists() {
         let _ = fs::remove_dir_all(&bak_root);
     }
     fs::create_dir_all(&bak_root).map_err(|e| format!("创建回滚备份目录失败：{}", e))?;
+    fs::write(&in_progress, b"1").map_err(|e| format!("写入还原状态标记失败：{}", e))?;
     fs::create_dir_all(config_dir).map_err(|e| format!("创建配置目录失败：{}", e))?;
     fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{}", e))?;
 
@@ -744,8 +757,12 @@ pub fn apply_pending_restore(
             if src_att.is_dir() {
                 let dst_att = dst_repo.join("attachments");
                 if dst_att.is_dir() {
-                    let _ = copy_dir_recursive(&dst_att, &bak_repo.join("attachments"));
-                    let _ = fs::remove_dir_all(&dst_att);
+                    let bak_att = bak_repo.join("attachments");
+                    if !bak_att.exists() {
+                        copy_dir_recursive(&dst_att, &bak_att)?;
+                    }
+                    fs::remove_dir_all(&dst_att)
+                        .map_err(|e| format!("清理旧附件目录失败（{}）：{}", dst_att.display(), e))?;
                 }
                 copy_dir_recursive(&src_att, &dst_att)?;
             }
@@ -757,14 +774,68 @@ pub fn apply_pending_restore(
     if manifest.include_dicts && pending_dicts.is_dir() {
         let dst_dicts = data_dir.join("dicts");
         if dst_dicts.is_dir() {
-            let _ = copy_dir_recursive(&dst_dicts, &bak_root.join("data").join("dicts"));
-            let _ = fs::remove_dir_all(&dst_dicts);
+            let bak_dicts = bak_root.join("data").join("dicts");
+            if !bak_dicts.exists() {
+                copy_dir_recursive(&dst_dicts, &bak_dicts)?;
+            }
+            fs::remove_dir_all(&dst_dicts)
+                .map_err(|e| format!("清理旧词典目录失败（{}）：{}", dst_dicts.display(), e))?;
         }
         copy_dir_recursive(&pending_dicts, &dst_dicts)?;
+        relocate_managed_dict_paths(config_dir, &dst_dicts);
     }
 
     let _ = fs::remove_dir_all(&pending);
     Ok(Some(manifest))
+}
+
+/// Update app-managed `dicts` directory entries in `dicts.json` after restoring into
+/// a different `data_dir`, while leaving user-configured external dictionary paths intact.
+fn relocate_managed_dict_paths(config_dir: &Path, new_dicts_dir: &Path) {
+    let cfg_path = config_dir.join("dicts.json");
+    let Ok(text) = fs::read_to_string(&cfg_path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return;
+    };
+    let Some(paths) = val.get_mut("paths").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    let new_dir_str = new_dicts_dir.to_string_lossy().into_owned();
+    let mut changed = false;
+    let mut has_new_dir = false;
+    let mut out: Vec<serde_json::Value> = Vec::with_capacity(paths.len() + 1);
+    for item in paths.iter() {
+        let Some(p) = item.as_str() else {
+            out.push(item.clone());
+            continue;
+        };
+        let norm = p.trim_end_matches(['/', '\\']);
+        let is_managed_dicts_suffix = norm
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|seg| seg.eq_ignore_ascii_case("dicts"));
+        if p == new_dir_str {
+            has_new_dir = true;
+            out.push(serde_json::Value::String(p.to_string()));
+        } else if is_managed_dicts_suffix && !Path::new(p).is_dir() {
+            // Stale managed `<old_data_dir>/dicts` from source machine: relocate to new `data/dicts`.
+            changed = true;
+            if !has_new_dir {
+                has_new_dir = true;
+                out.push(serde_json::Value::String(new_dir_str.clone()));
+            }
+        } else {
+            out.push(serde_json::Value::String(p.to_string()));
+        }
+    }
+    if changed {
+        *paths = out;
+        if let Ok(updated) = serde_json::to_string_pretty(&val) {
+            let _ = fs::write(&cfg_path, updated);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -867,5 +938,95 @@ mod tests {
 
         // Old settings were backed up to .restore_bak.
         assert!(dst_data.join(BACKUP_OLD_DIR).join("config/settings.json").is_file());
+    }
+
+    #[test]
+    fn backup_rejects_corrupt_secret_config_and_counts_object_registry_and_relocates_dicts() {
+        let src_root = make_temp_dir("sl-bak-edge-src").unwrap();
+        let src_cfg = src_root.0.join("config");
+        let src_data = src_root.0.join("data");
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("dicts")).unwrap();
+        fs::write(src_data.join("dicts/test.dict"), b"DICT").unwrap();
+        fs::write(
+            src_cfg.join("libraries.json"),
+            r#"{"libraries":[{"id":"ext-1","title":"外部库","kind":"folder"},{"id":"notes-1","title":"笔记","kind":"notes"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            src_cfg.join("dicts.json"),
+            serde_json::json!({
+                "paths": [
+                    src_data.join("dicts").to_string_lossy().to_string(),
+                    "C:/custom-external-dicts"
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. Corrupt settings.json must fail export when include_secrets is false.
+        fs::write(src_cfg.join("settings.json"), r#"{"apiKey":"LEAK-ME""#).unwrap();
+        let archive = src_root.0.join("out.smartbak");
+        let err = create_backup(
+            &src_cfg,
+            &src_data,
+            &archive,
+            "26.11.28",
+            &BackupOptions { include_secrets: false, include_dicts: true },
+        )
+        .expect_err("corrupt settings.json must abort sanitized backup");
+        assert!(err.contains("settings.json"), "unexpected err: {}", err);
+
+        // 2. Fix settings.json -> export succeeds, object-format libraries.json counts external library.
+        fs::write(src_cfg.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        create_backup(
+            &src_cfg,
+            &src_data,
+            &archive,
+            "26.11.28",
+            &BackupOptions { include_secrets: false, include_dicts: true },
+        )
+        .unwrap();
+        let info = inspect_backup(&archive).unwrap();
+        assert_eq!(info.manifest.libraries.len(), 2);
+        assert_eq!(info.manifest.libraries.iter().filter(|l| !l.internal).count(), 1);
+
+        // 3. Stage restore to a new directory and simulate a failed first attempt followed by retry.
+        let dst_root = make_temp_dir("sl-bak-edge-dst").unwrap();
+        let dst_cfg = dst_root.0.join("config");
+        let dst_data = dst_root.0.join("data");
+        fs::create_dir_all(&dst_cfg).unwrap();
+        fs::create_dir_all(&dst_data).unwrap();
+        fs::write(dst_cfg.join("settings.json"), r#"{"theme":"light"}"#).unwrap();
+        stage_restore(&archive, &dst_data).unwrap();
+
+        // Make destination workspace.json a directory so first restore fails after restoring settings.json.
+        fs::write(dst_data.join(PENDING_DIR).join("data/workspace.json"), b"{}").unwrap();
+        fs::create_dir_all(dst_data.join("workspace.json")).unwrap();
+        assert!(apply_pending_restore(&dst_cfg, &dst_data).is_err());
+        let first_bak = fs::read_to_string(dst_data.join(BACKUP_OLD_DIR).join("config/settings.json")).unwrap();
+        assert!(first_bak.contains("light"));
+
+        // Second attempt fails again: original .restore_bak must STILL hold "light", not "dark".
+        assert!(apply_pending_restore(&dst_cfg, &dst_data).is_err());
+        let second_bak = fs::read_to_string(dst_data.join(BACKUP_OLD_DIR).join("config/settings.json")).unwrap();
+        assert!(second_bak.contains("light"));
+
+        // Remove the blocker and remove source dicts dir so relocation triggers cleanly.
+        fs::remove_dir_all(dst_data.join("workspace.json")).unwrap();
+        fs::remove_dir_all(src_data.join("dicts")).unwrap();
+        apply_pending_restore(&dst_cfg, &dst_data).unwrap();
+
+        let dicts_cfg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(dst_cfg.join("dicts.json")).unwrap()).unwrap();
+        let paths: Vec<&str> = dicts_cfg["paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(paths.contains(&dst_data.join("dicts").to_string_lossy().as_ref()));
+        assert!(paths.contains(&"C:/custom-external-dicts"));
     }
 }
