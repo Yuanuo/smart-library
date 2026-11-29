@@ -4,6 +4,7 @@
   // panel to bind a library.
   import { tick, untrack } from "svelte";
   import * as api from "./api.js";
+  import { kv } from "./kv.svelte.js";
   import Tree from "./Tree.svelte";
   import ContextMenu from "./ContextMenu.svelte";
   import NameDialog from "./NameDialog.svelte";
@@ -1112,15 +1113,13 @@
   // ---- persist and restore tree expansion state
   const TREE_STATE_KEY = "tree.state";
   function readTreeState() {
-    try {
-      const raw = JSON.parse(localStorage.getItem(TREE_STATE_KEY) || "null");
-      if (raw && typeof raw === "object") {
-        return {
-          open: Array.isArray(raw.open) ? raw.open : [],
-          expanded: raw.expanded && typeof raw.expanded === "object" ? raw.expanded : {},
-        };
-      }
-    } catch {}
+    const raw = kv.getJson(TREE_STATE_KEY, null);
+    if (raw && typeof raw === "object") {
+      return {
+        open: Array.isArray(raw.open) ? raw.open : [],
+        expanded: raw.expanded && typeof raw.expanded === "object" ? raw.expanded : {},
+      };
+    }
     return { open: [], expanded: {} };
   }
 
@@ -1185,9 +1184,7 @@
         nextExpanded[l.id] = { mode: "key", tree: l.tree ?? "", items: keys };
       }
     }
-    try {
-      localStorage.setItem(TREE_STATE_KEY, JSON.stringify({ open: openIds, expanded: nextExpanded }));
-    } catch {}
+    kv.set(TREE_STATE_KEY, { open: openIds, expanded: nextExpanded });
   }
 
   $effect(() => {
@@ -1451,7 +1448,6 @@
       x: e.clientX,
       y: e.clientY,
       items: sections(
-        [{ label: open[l.id] ? "收起" : "展开", action: () => toggle(l) }],
         notes || (l.kind === "folder" && l.writable)
           ? [
               { label: "新建笔记", action: () => createNote(l.id, null, "md") },
@@ -1469,7 +1465,6 @@
         [
           ...(l.kind === "folder" ? [{ label: openFolderLabel, action: () => openInFileManager(l.id, null) }] : []),
           ...(notes ? [] : [{ label: "复制原文件路径", action: () => oncopy(l.source) }]),
-          ...(notes ? [] : [{ label: "重新定位资料源…", action: () => onrelink(l), disabled: building || !!gitUpdating[l.id] }]),
           { label: "复制目录树路径", action: () => oncopy(l.title) },
         ],
         [
@@ -1477,9 +1472,7 @@
           { label: "从这里搜索全文…", action: () => onsearchfrom("full", { scopes: [scopeOf(l, null)] }) },
           { label: "加入搜索范围", action: () => onsearchfrom("scope-add", { scopes: [scopeOf(l, null)] }), disabled: !l.index_ready },
           { label: "加入每日一句来源", action: () => onsearchfrom("daily-add", { lib: l.id, label: l.title, within: null }), disabled: !l.index_ready },
-          { label: l.index_ready ? "重建索引" : "建立索引", action: () => onindex(l.id), disabled: building || !!l.error },
           ...(l.index_issues > 0 ? [{ label: "索引报告…", action: () => onindexdialog(l.id, "report") }] : []),
-          ...(l.kind === "folder" ? [{ label: "收录规则…", action: () => onindexdialog(l.id, "rules"), disabled: building || !!l.error }] : []),
         ],
         [
           ...(l.kind === "folder" || l.kind === "zim" ? [] : [{ label: "添加知识库…", action: () => onrebind(l) }]),

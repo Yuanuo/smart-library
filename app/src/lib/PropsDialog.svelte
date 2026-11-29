@@ -1,24 +1,41 @@
 <script>
-  // Properties of a node: the values of the search filters (部类, 时域, 人物,
-  // 藏经, 典类) and its tags. What the data gives is shown and can be
-  // replaced; a replaced value goes back with "恢复默认". Nothing is written
-  // into the source data. For a folder or a note the properties also apply to
-  // everything below it. More properties can join this dialog later.
+  // Properties of a node or library: basic metadata (ID, Tags, aliases),
+  // search/indexing settings (body indexing, search filter dimensions,
+  // library index rebuild & folder rules), and source management (relink).
+  // Supports both TabPane and single-page List layouts.
   import { onMount, tick } from "svelte";
   import * as api from "./api.js";
+  import { kv } from "./kv.svelte.js";
   import ChipInput from "./ChipInput.svelte";
   import DialogHeader from "./DialogHeader.svelte";
 
-  let { lib, libTitle = "", bookId = null, path = "", title = "", nodePath = "", onsaved, onclose } = $props();
+  let {
+    lib,
+    libTitle = "",
+    library = null,
+    isRoot = false,
+    bookId = null,
+    path = "",
+    title = "",
+    nodePath = "",
+    building = false,
+    gitUpdating = false,
+    onindex = null,
+    onrules = null,
+    onrelink = null,
+    onsaved,
+    onclose,
+  } = $props();
 
-  const DIMS = [
+  const FILTER_DIMS = [
     ["bulei", "部类", "用 / 分层，如 文学/现代诗"],
     ["period", "时域", "朝代或时期，如 现代、唐"],
     ["person", "人物", "作者、译者，可多个"],
     ["canon", "文集", "如 丛书或文集名称"],
     ["kind", "典类", "用 / 分层，如 论文/综述"],
-    ["tags", "Tags", "主题或分类，可多个"],
   ];
+  const TAGS_DIM = ["tags", "Tags", "主题或分类，可多个"];
+  const ALL_DIMS = [...FILTER_DIMS, TAGS_DIM];
 
   // common values to pick with a click (names only: what is chosen is what the index gets)
   const PRESETS = {
@@ -26,7 +43,30 @@
     kind: ["经", "律", "论", "论/经释", "论/律释", "论/论释", "仪轨、念诵法", "传记", "史", "记录、纪事", "山志、寺志", "语录", "序", "目录", "文献", "音译", "其他"],
   };
 
-  let rows = $state(Object.fromEntries(DIMS.map(([d]) => [d, { values: [], own: false }])));
+  const viewMode = $derived(kv.get("props.viewMode", "tab") === "list" ? "list" : "tab");
+  let activeTab = $state("basic");
+
+  function setViewMode(mode) {
+    kv.set("props.viewMode", mode === "list" ? "list" : "tab");
+  }
+
+  const showOther = $derived(isRoot && !!library && library.kind !== "notes");
+  const tabs = $derived([
+    { id: "basic", label: "基本" },
+    { id: "search", label: "搜索" },
+    ...(showOther ? [{ id: "other", label: "其他" }] : []),
+  ]);
+  const nodeIdText = $derived(isRoot ? (library?.id || lib) : (bookId || path || ""));
+  const indexStatusText = $derived.by(() => {
+    if (!library) return "";
+    if (building) return "正在建立全文索引…";
+    if (library.error) return "资料源不可用";
+    if (!library.index_ready) return "未建立全文索引";
+    if (library.index_data_version && library.data_version && library.index_data_version !== library.data_version) return "索引已过期";
+    return "索引已就绪";
+  });
+
+  let rows = $state(Object.fromEntries(ALL_DIMS.map(([d]) => [d, { values: [], own: false }])));
   let derived = $state({});
   let suggestions = $state({});
   let aliases = $state([]);
@@ -44,7 +84,7 @@
       const r = await api.propsGet(lib, bookId, path);
       derived = r.derived;
       indexContent = r.own.index_content?.[0] ?? "inherit";
-      for (const [d] of DIMS) {
+      for (const [d] of ALL_DIMS) {
         const own = r.own[d];
         rows[d] = own ? { values: [...own], own: true } : { values: [...(r.derived[d] ?? [])], own: false };
       }
@@ -54,7 +94,7 @@
       error = String(e);
     } finally {
       loading = false;
-      tick().then(() => contentEl?.querySelector('input:not([type="hidden"]):not([disabled])')?.focus());
+      tick().then(() => contentEl?.querySelector('input:not([type="hidden"]):not([disabled]):not([readonly])')?.focus());
     }
     // values already in use in this library (when it has an index)
     try {
@@ -76,7 +116,7 @@
     error = "";
     try {
       const dims = {};
-      for (const [d] of DIMS) {
+      for (const [d] of ALL_DIMS) {
         const r = rows[d];
         // only what differs from the data is kept as the user's own
         if (r.own && norm(r.values) !== norm(derived[d] ?? [])) dims[d] = r.values;
@@ -97,53 +137,177 @@
     onkeydown={(e) => e.key === "Escape" && onclose()}>
     <form style="display:contents" onsubmit={(e) => (e.preventDefault(), save())}>
     <DialogHeader title={`属性：${title}`} path={nodePath || libTitle} />
-    <div class="dialog-content" bind:this={contentEl}>
 
+    <div class="props-bar">
+      {#if viewMode === "tab"}
+        <div class="tabs" role="tablist" aria-label="属性分组">
+          {#each tabs as t (t.id)}
+            <button
+              type="button"
+              role="tab"
+              class="tab-btn"
+              class:on={activeTab === t.id}
+              aria-selected={activeTab === t.id}
+              onclick={() => (activeTab = t.id)}
+            >{t.label}</button>
+          {/each}
+        </div>
+      {:else}
+        <span class="muted bar-label">全部属性</span>
+      {/if}
+      <div class="mode-switch" role="group" aria-label="视图模式">
+        <button type="button" class:on={viewMode === "tab"} onclick={() => setViewMode("tab")} title="分页视图">Tab</button>
+        <button type="button" class:on={viewMode === "list"} onclick={() => setViewMode("list")} title="单页列表视图">列表</button>
+      </div>
+    </div>
+
+    <div class="dialog-content" bind:this={contentEl}>
     {#if loading}
       <p class="muted">载入中…</p>
     {:else}
-      <fieldset>
-        <legend>正文索引</legend>
-        <label>正文是否加入全文索引
-          <select bind:value={indexContent}>
-            <option value="inherit">{#if derived.index_content?.[0] === "off"}继承上级/数据（当前：不索引正文）{:else if derived.index_content?.[0] === "on"}继承上级/数据（当前：索引正文）{:else}继承上级（根节点默认索引）{/if}</option>
-            <option value="on">索引正文</option>
-            <option value="off">不索引正文</option>
-          </select>
-        </label>
-        <p class="muted hint">标题和搜索过滤属性仍会索引；下级节点可以覆盖此设置。</p>
-      </fieldset>
-
-      <fieldset>
-        <legend>搜索过滤</legend>
-        {#each DIMS as [d, label, hint]}
+      {#if viewMode === "list" || activeTab === "basic"}
+        <fieldset>
+          <legend>基本信息</legend>
+          {#if nodeIdText}
+            <div class="row">
+              <span class="lab">ID</span>
+              <div class="field">
+                <input
+                  type="text"
+                  class="ro-input"
+                  readonly
+                  value={nodeIdText}
+                  title={nodeIdText}
+                  onclick={(e) => e.currentTarget.select()}
+                />
+              </div>
+            </div>
+          {/if}
           <div class="row">
-            <span class="lab">{label}</span>
+            <span class="lab">{TAGS_DIM[1]}</span>
             <div class="field">
-              <ChipInput bind:values={rows[d].values} suggestions={suggestions[d] ?? []} presets={PRESETS[d] ?? []} placeholder={hint} onchange={() => touched(d)} />
-              <div class="state muted">
-                {#if rows[d].own}
-                  已修改{#if (derived[d] ?? []).length}（默认：{derived[d].join("、")}）{:else}（默认：无）{/if}
-                  <button type="button" class="link" onclick={() => restore(d)}>恢复默认</button>
-                {:else if rows[d].values.length}
-                  来自上级或数据
+              <ChipInput
+                bind:values={rows.tags.values}
+                suggestions={suggestions.tags ?? []}
+                placeholder={TAGS_DIM[2]}
+                onchange={() => touched("tags")}
+              />
+              {#if rows.tags.own || rows.tags.values.length}
+                <div class="state muted">
+                  {#if rows.tags.own}
+                    已修改{#if (derived.tags ?? []).length}（默认：{derived.tags.join("、")}）{:else}（默认：无）{/if}
+                    <button type="button" class="link" onclick={() => restore("tags")}>恢复默认</button>
+                  {:else}
+                    来自上级或数据
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          </div>
+          <div class="row">
+            <span class="lab">别名</span>
+            <div class="field">
+              <ChipInput bind:values={aliases} placeholder="这个节点的其他名字，可多个，如 简称、旧称" />
+              <p class="muted hint">标题快搜和全文搜索里输入别名都能找到这个节点（在全文搜索中也会作用于子节点）。</p>
+            </div>
+          </div>
+        </fieldset>
+      {/if}
+
+      {#if viewMode === "list" || activeTab === "search"}
+        <fieldset>
+          <legend>正文索引</legend>
+          <label>正文是否加入全文索引
+            <select bind:value={indexContent}>
+              <option value="inherit">{#if derived.index_content?.[0] === "off"}继承上级/数据（当前：不索引正文）{:else if derived.index_content?.[0] === "on"}继承上级/数据（当前：索引正文）{:else}继承上级（根节点默认索引）{/if}</option>
+              <option value="on">索引正文</option>
+              <option value="off">不索引正文</option>
+            </select>
+          </label>
+          <p class="muted hint">标题和搜索过滤属性仍会索引；下级节点可以覆盖此设置。</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>搜索过滤</legend>
+          {#each FILTER_DIMS as [d, label, hint]}
+            <div class="row">
+              <span class="lab">{label}</span>
+              <div class="field">
+                <ChipInput bind:values={rows[d].values} suggestions={suggestions[d] ?? []} presets={PRESETS[d] ?? []} placeholder={hint} onchange={() => touched(d)} />
+                {#if rows[d].own || rows[d].values.length}
+                  <div class="state muted">
+                    {#if rows[d].own}
+                      已修改{#if (derived[d] ?? []).length}（默认：{derived[d].join("、")}）{:else}（默认：无）{/if}
+                      <button type="button" class="link" onclick={() => restore(d)}>恢复默认</button>
+                    {:else}
+                      来自上级或数据
+                    {/if}
+                  </div>
                 {/if}
               </div>
             </div>
-          </div>
-        {/each}
-        <p class="muted hint">
-          这些值用在全文搜索的过滤里（改动后会更新索引），不会改动原文件。对文件夹或笔记设置时，它下面的内容都适用；下层另有设置时以下层为准。
-        </p>
-      </fieldset>
+          {/each}
+          <p class="muted hint">
+            这些值用在全文搜索的过滤里（改动后会更新索引），不会改动原文件。对文件夹或笔记设置时，它下面的内容都适用；下层另有设置时以下层为准。
+          </p>
+        </fieldset>
 
-      <fieldset>
-        <legend>别名</legend>
-        <div class="row">
-          <div class="field"><ChipInput bind:values={aliases} placeholder="这个节点的其他名字，可多个，如 简称、旧称" /></div>
-        </div>
-        <p class="muted hint">标题快搜和全文搜索里输入别名都能找到这个节点（在全文搜索中也会作用于子节点）。</p>
-      </fieldset>
+        {#if isRoot && library}
+          <fieldset>
+            <legend>索引管理</legend>
+            <div class="action-row">
+              <div class="action-info">
+                <strong>全文索引</strong>
+                <span class="muted">{indexStatusText}</span>
+              </div>
+              {#if onindex}
+                <button type="button" onclick={onindex} disabled={building || !!library.error}>
+                  {building ? "建索引中…" : library.index_ready ? "重建索引" : "建立索引"}
+                </button>
+              {/if}
+            </div>
+            {#if library.kind === "folder" && onrules}
+              <div class="action-row">
+                <div class="action-info">
+                  <strong>收录规则</strong>
+                  <span class="muted">
+                    后缀：{(library.exts ?? []).join(", ") || "默认"} · 单文件上限：{library.max_mb ? `${library.max_mb} MB` : "不限"}
+                  </span>
+                </div>
+                <button type="button" onclick={onrules} disabled={building || !!library.error}>收录规则…</button>
+              </div>
+            {/if}
+          </fieldset>
+        {/if}
+      {/if}
+
+      {#if showOther && (viewMode === "list" || activeTab === "other")}
+        <fieldset>
+          <legend>资料源</legend>
+          <div class="row">
+            <span class="lab">位置</span>
+            <div class="field">
+              <input
+                type="text"
+                class="ro-input"
+                readonly
+                value={library.source || ""}
+                title={library.source || ""}
+                onclick={(e) => e.currentTarget.select()}
+              />
+            </div>
+          </div>
+          {#if onrelink}
+            <div class="action-row">
+              <div class="action-info">
+                <strong>重新定位资料源</strong>
+                <span class="muted">资料移动位置后，重新指向新路径并保留知识库 ID 与关联记录。</span>
+              </div>
+              <button type="button" onclick={onrelink} disabled={building || gitUpdating}>重新定位资料源…</button>
+            </div>
+          {/if}
+        </fieldset>
+      {/if}
     {/if}
 
     {#if error}<p class="err">{error}</p>{/if}
@@ -161,14 +325,79 @@
     position: fixed; inset: 0; z-index: 950; background: rgba(0, 0, 0, 0.3);
     display: flex; align-items: center; justify-content: center;
   }
-  .dialog { width: min(620px, calc(100vw - 32px)); }
-  fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; padding: 4px 14px 10px; }
+  .dialog { width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px); }
+  .props-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 20px 0;
+    border-bottom: 1px solid var(--line);
+    flex: none;
+  }
+  .tabs { display: flex; gap: 4px; }
+  .tab-btn {
+    border: none;
+    background: transparent;
+    padding: 6px 12px 8px;
+    border-radius: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    font-weight: 500;
+    margin-bottom: -1px;
+  }
+  .tab-btn:hover { color: var(--ink); background: transparent; }
+  .tab-btn.on { color: var(--accent); border-bottom-color: var(--accent); }
+  .bar-label { font-size: 13px; padding: 6px 0 8px; }
+  .mode-switch {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
+    margin-bottom: 6px;
+  }
+  .mode-switch button {
+    border: none;
+    border-radius: 0;
+    padding: 2px 9px;
+    font-size: 12px;
+    background: transparent;
+    color: var(--muted);
+  }
+  .mode-switch button + button { border-left: 1px solid var(--line); }
+  .mode-switch button.on { background: var(--accent); color: var(--paper); }
+  fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; padding: 6px 14px 12px; }
   legend { padding: 0 6px; font-weight: 600; }
-  .row { display: flex; gap: 12px; align-items: flex-start; margin: 8px 0; }
-  .lab { width: 44px; flex: none; padding-top: 6px; }
+  .row { display: flex; gap: 12px; align-items: flex-start; margin: 12px 0; }
+  .row:first-of-type { margin-top: 6px; }
+  .row:last-of-type { margin-bottom: 4px; }
+  .lab { width: 44px; flex: none; padding-top: 7px; font-size: 14px; line-height: 1.4; }
   .field { flex: 1; min-width: 0; }
-  .state { font-size: 12px; min-height: 16px; padding: 2px 2px 0; }
-  .hint { font-size: 13px; margin: 4px 0 0; }
+  .ro-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--muted);
+    background: var(--bg);
+  }
+  .action-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+  }
+  .action-row + .action-row { border-top: 1px solid var(--line); }
+  .action-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13px; }
+  .action-info strong { font-weight: 600; }
+  .action-row button { flex: none; }
+  .state { font-size: 12px; line-height: 1.4; margin-top: 4px; padding: 0 2px; }
+  .hint { font-size: 12.5px; line-height: 1.5; margin: 6px 0 0; }
   .err { color: var(--hl); white-space: pre-wrap; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 </style>

@@ -23,6 +23,7 @@
   import { installShortcuts, readerSelection, formatShortcut } from "./lib/shortcuts.js";
   import { localDate, localTime } from "./lib/diary.js";
   import { settings, update as updateSettings, activeAiPreset, isAiConfigured } from "./lib/settings.svelte.js";
+  import { kv } from "./lib/kv.svelte.js";
   import { daily, check as checkDaily, again as dailyAgain, markSeen as dailySeen } from "./lib/daily.svelte.js";
   import { status } from "./lib/status.svelte.js";
   import { openPanelWindow } from "./lib/panels.js";
@@ -565,20 +566,12 @@
 
   // ---- unified right AI assistant sidebar
   const AI_MIN = 280;
-  let aiOpen = $state(false);
-  try {
-    aiOpen = localStorage.getItem("ai.open") === "1";
-  } catch {}
+  let aiOpen = $state(kv.get("ai.open", "0") === "1");
   function setAiOpen(v) {
     aiOpen = !!v;
-    try {
-      localStorage.setItem("ai.open", aiOpen ? "1" : "0");
-    } catch {}
+    kv.set("ai.open", aiOpen ? "1" : "0");
   }
-  let aiWidth = $state(380);
-  try {
-    aiWidth = Math.max(AI_MIN, Number(localStorage.getItem("ai.width")) || 380);
-  } catch {}
+  let aiWidth = $state(Math.max(AI_MIN, Number(kv.get("ai.width", 380)) || 380));
   let aiDragging = $state(false);
   let aiSeq = 0;
   let aiIncoming = $state(null);
@@ -617,9 +610,7 @@
       aiDragging = false;
       window.removeEventListener("pointermove", moveTo);
       window.removeEventListener("pointerup", stop);
-      try {
-        localStorage.setItem("ai.width", String(aiWidth));
-      } catch {}
+      kv.set("ai.width", String(aiWidth));
     };
     window.addEventListener("pointermove", moveTo);
     window.addEventListener("pointerup", stop);
@@ -629,29 +620,25 @@
     if (!d) return;
     e.preventDefault();
     aiWidth = Math.max(AI_MIN, aiWidth + d);
-    try {
-      localStorage.setItem("ai.width", String(aiWidth));
-    } catch {}
+    kv.set("ai.width", String(aiWidth));
   }
 
-  // width and visibility of the tree panel: kept in local storage
-  let sideOpen = $state(true);
-  try {
-    sideOpen = localStorage.getItem("side.open") !== "0";
-  } catch {}
+  // width and visibility of the tree panel
+  let sideOpen = $state(kv.get("side.open", "1") !== "0");
   function setSideOpen(v) {
     sideOpen = !!v;
-    try {
-      localStorage.setItem("side.open", sideOpen ? "1" : "0");
-    } catch {}
+    kv.set("side.open", sideOpen ? "1" : "0");
   }
 
   const SIDE_MIN = 180;
-  let sideWidth = $state(300);
-  try {
-    sideWidth = Math.max(SIDE_MIN, Number(localStorage.getItem("side.width")) || 300);
-  } catch {}
+  let sideWidth = $state(Math.max(SIDE_MIN, Number(kv.get("side.width", 300)) || 300));
   let dragging = $state(false);
+  $effect(() => {
+    aiOpen = kv.get("ai.open", "0") === "1";
+    sideOpen = kv.get("side.open", "1") !== "0";
+    if (!aiDragging) aiWidth = Math.max(AI_MIN, Number(kv.get("ai.width", 380)) || 380);
+    if (!dragging) sideWidth = Math.max(SIDE_MIN, Number(kv.get("side.width", 300)) || 300);
+  });
   function startDrag(e) {
     e.preventDefault();
     dragging = true;
@@ -664,9 +651,7 @@
       dragging = false;
       window.removeEventListener("pointermove", moveTo);
       window.removeEventListener("pointerup", stop);
-      try {
-        localStorage.setItem("side.width", String(sideWidth));
-      } catch {}
+      kv.set("side.width", String(sideWidth));
     };
     window.addEventListener("pointermove", moveTo);
     window.addEventListener("pointerup", stop);
@@ -676,9 +661,7 @@
     if (!d) return;
     e.preventDefault();
     sideWidth = Math.max(SIDE_MIN, sideWidth + d);
-    try {
-      localStorage.setItem("side.width", String(sideWidth));
-    } catch {}
+    kv.set("side.width", String(sideWidth));
   }
 
   async function locate(doc) {
@@ -1497,8 +1480,19 @@
 {/if}
 
 {#if propsDlg}
-  <PropsDialog {...propsDlg} onclose={() => (propsDlg = null)}
-    onsaved={(r) => (notice = r.updating ? "属性已保存，正在更新索引…" : "属性已保存。建立索引后才能用在搜索过滤里。")} />
+  {@const propsLib = libraries.find((l) => l.id === propsDlg.lib) ?? null}
+  <PropsDialog
+    {...propsDlg}
+    library={propsLib}
+    isRoot={!propsDlg.bookId && !propsDlg.path}
+    building={!!progress[propsDlg.lib] || !!propsLib?.building}
+    gitUpdating={!!gitUpdating[propsDlg.lib]}
+    onindex={propsLib ? () => startIndex(propsLib.id) : null}
+    onrules={propsLib?.kind === "folder" ? () => { const id = propsLib.id; propsDlg = null; openIndexDialog(id, "rules"); } : null}
+    onrelink={propsLib && propsLib.kind !== "notes" ? () => { const lib = propsLib; propsDlg = null; relinkDialog = lib; } : null}
+    onclose={() => (propsDlg = null)}
+    onsaved={(r) => (notice = r.updating ? "属性已保存，正在更新索引…" : "属性已保存。建立索引后才能用在搜索过滤里。")}
+  />
 {/if}
 
 {#if tagDlg}
