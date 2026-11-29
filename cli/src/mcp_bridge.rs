@@ -283,6 +283,27 @@ mod tests {
                         break;
                     }
                 }
+                let header_end = raw
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .unwrap_or(raw.len());
+                let content_length = String::from_utf8_lossy(&raw[..header_end])
+                    .split("\r\n")
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().ok()).flatten()
+                    })
+                    .unwrap_or(0);
+                // Drain the body: closing a socket with unread data can reset
+                // the connection and discard the response we just wrote.
+                while raw.len() < header_end + content_length {
+                    let n = sock.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
                 let req = String::from_utf8_lossy(&raw);
                 assert!(req.contains("Authorization: Bearer tok123"));
                 if idx == 0 {

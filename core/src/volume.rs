@@ -422,6 +422,7 @@ fn html_tag(el: &Elem) -> (&'static str, String) {
     match (el.ns, el.name.as_str()) {
         (Ns::Cb, "div") => ("div", format!("div{}", attr_class("t", el.attr("type")))),
         (_, "head") => ("div", "head".to_string()),
+        (_, "p") => ("p", "p".to_string()),
         (_, "byline") => ("p", format!("byline{}", attr_class("t", el.attr("cb:type")))),
         (Ns::Cb, "juan") => ("p", format!("juan{}", attr_class("f", el.attr("fun")))),
         (Ns::Cb, "jhead") => ("span", "jhead".to_string()),
@@ -597,7 +598,22 @@ impl<'a> Extractor<'a> {
             }
             "milestone" => {}
             "unclear" => {
-                if let Some(h) = self.html.as_mut() {
+                // An empty `unclear` is a missing glyph; a non-empty one holds
+                // the characters the edition does read (e.g. an uncertain
+                // reading), which must stay in the text and in the index.
+                let has_text = el.children.iter().any(|n| match n {
+                    Node::Text(t) => !t.trim().is_empty(),
+                    Node::Elem(_) => true,
+                });
+                if has_text {
+                    if let Some(h) = self.html.as_mut() {
+                        h.open("span", &[("class", "unclear"), ("title", "字跡不清")]);
+                    }
+                    self.children(el);
+                    if let Some(h) = self.html.as_mut() {
+                        h.close("span");
+                    }
+                } else if let Some(h) = self.html.as_mut() {
                     h.raw("<span class=\"unclear\" title=\"字跡不清\">▆</span>");
                 }
             }
@@ -952,6 +968,30 @@ mod tests {
         let golden = golden_lines(T0004_LINES);
         assert_eq!(v.lines.len(), golden.len());
         assert_eq!(v.lines, golden);
+    }
+
+    #[test]
+    fn p_inside_an_app_is_treated_as_a_block() {
+        let (_vt, html) = extract_with_html(
+            &wrap(r#"<p><app><lem><p>整段文字</p></lem><rdg>略</rdg></app></p>"#),
+            &RenderOptions::default(),
+        )
+        .unwrap();
+        assert!(html.buf.contains("整段文字"));
+        assert!(!html.buf.contains("class=\"app\""));
+    }
+
+    #[test]
+    fn uncertain_characters_stay_in_the_text_and_the_html() {
+        let (vt, html) = extract_with_html(
+            &wrap(r#"<p><unclear cert="medium" reason="damage">之</unclear><unclear/></p>"#),
+            &RenderOptions::default(),
+        )
+        .unwrap();
+        assert!(vt.plain.contains('之'));
+        assert!(vt.text.contains('之'));
+        assert!(html.buf.contains(">之</span>"));
+        assert!(html.buf.contains('▆'));
     }
 
     #[test]

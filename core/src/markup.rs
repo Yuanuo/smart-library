@@ -267,6 +267,46 @@ pub fn unescape(s: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" => Some('\''),
+                // The HTML named entities that appear in articles and ZIM
+                // pages; anything else stays literal (as before).
+                "nbsp" => Some('\u{a0}'),
+                "ensp" => Some('\u{2002}'),
+                "emsp" => Some('\u{2003}'),
+                "thinsp" => Some('\u{2009}'),
+                "ndash" => Some('–'),
+                "mdash" => Some('—'),
+                "hellip" => Some('…'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
+                "laquo" => Some('«'),
+                "raquo" => Some('»'),
+                "middot" => Some('·'),
+                "bull" => Some('•'),
+                "prime" => Some('′'),
+                "Prime" => Some('″'),
+                "minus" => Some('−'),
+                "times" => Some('×'),
+                "divide" => Some('÷'),
+                "plusmn" => Some('±'),
+                "deg" => Some('°'),
+                "frac12" => Some('½'),
+                "frac14" => Some('¼'),
+                "frac34" => Some('¾'),
+                "sect" => Some('§'),
+                "para" => Some('¶'),
+                "copy" => Some('©'),
+                "reg" => Some('®'),
+                "trade" => Some('™'),
+                "euro" => Some('€'),
+                "pound" => Some('£'),
+                "yen" => Some('¥'),
+                "cent" => Some('¢'),
+                "larr" => Some('←'),
+                "rarr" => Some('→'),
+                "uarr" => Some('↑'),
+                "darr" => Some('↓'),
                 _ => numeric_entity(ent),
             };
             match rep {
@@ -325,6 +365,8 @@ mod tests {
     #[test]
     fn unescapes_entities() {
         assert_eq!(unescape("a &lt; b &#x4E00; &#20108; &foo; &"), "a < b 一 二 &foo; &");
+        assert_eq!(unescape("&nbsp;&mdash;&hellip;&ldquo;x&rdquo;"), "\u{a0}—…“x”");
+        assert_eq!(unescape("&Prime;&frac12;&copy;"), "″½©");
     }
 
     #[test]

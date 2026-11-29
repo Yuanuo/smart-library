@@ -11,7 +11,8 @@ rules in docs/design-spec.md appendix A (derived from the old Java implementatio
     charName only when none exists. ("Character in the Siddham font" is a font code.)
   * <cb:tt> (with or without type="app"): the zh-Hant <cb:t>, else the first
   * <cb:mulu> is an editorial outline label, not printed text: skipped
-  * <space quantity="n"/> -> n spaces; milestone/pb/lb/unclear are skipped as text
+  * <space quantity="n"/> -> n spaces; milestone/pb/lb are skipped as text and
+    an empty <unclear/> contributes nothing (a non-empty one keeps its text)
   * source-file line breaks are layout only and are dropped
   * <lb ed="T"/> carries the original page/column/line; only lb whose ed equals the
     canon code is used
@@ -86,7 +87,12 @@ class Extractor:
             if el.get("ed") == self.canon:
                 self.cur_lb = el.get("n")
             return                            # tail handled by the caller
-        if tag in ("pb", "milestone", "unclear"):
+        if tag in ("pb", "milestone"):
+            return
+        if tag == "unclear":
+            # An empty <unclear/> is a missing glyph; a non-empty one carries
+            # the characters the edition does read and must stay in the text.
+            self.children(el)
             return
         if tag == "note":
             if el.get("place") == "inline":
