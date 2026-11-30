@@ -179,6 +179,10 @@ impl SnapshotStore {
     /// Return distinct library IDs that still have potentially unmigrated non-deleted
     /// snapshots (e.g. folder paths skipped while the library was offline).
     pub fn unmigrated_libs(&self) -> Vec<String> {
+        self.unmigrated_libs_with_kind(|_| None)
+    }
+
+    pub fn unmigrated_libs_with_kind(&self, kind_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
         let c = self.conn.lock().unwrap();
         let Ok(mut st) =
             c.prepare("SELECT DISTINCT lib, doc_id FROM snapshots WHERE kind != 'deleted'")
@@ -191,12 +195,21 @@ impl SnapshotStore {
         };
         let mut libs = std::collections::BTreeSet::new();
         for (lib, doc_id) in rows.flatten() {
-            if !doc_id.is_empty()
-                && !crate::node_id::is_hashed_node_id(&doc_id)
-                && !doc_id.chars().all(|ch| ch.is_ascii_digit())
-            {
-                libs.insert(lib);
+            if doc_id.is_empty() || crate::node_id::is_hashed_node_id(&doc_id) {
+                continue;
             }
+            let kind = kind_of(&lib);
+            if kind.as_deref() == Some("notes") && doc_id.chars().all(|ch| ch.is_ascii_digit()) {
+                continue;
+            }
+            if kind.as_deref() == Some("cbeta")
+                && (doc_id.starts_with("nav_")
+                    || crate::node_id::cbeta_volume_path(&doc_id).is_some()
+                    || !doc_id.contains('/'))
+            {
+                continue;
+            }
+            libs.insert(lib);
         }
         libs.into_iter().collect()
     }

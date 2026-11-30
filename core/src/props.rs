@@ -324,6 +324,14 @@ impl Props {
     /// `node_props` or `node_alias` (e.g. from a library that was offline during
     /// initial startup migration).
     pub fn unmigrated_libs(&self) -> Vec<String> {
+        self.unmigrated_libs_with_kind(|_| None)
+    }
+
+    /// Like `unmigrated_libs`, but uses each library's `kind` (`"notes"`, `"cbeta"`,
+    /// `"folder"`, ...) so numeric `notes` IDs or canonical `cbeta` IDs are not
+    /// mistaken for unmigrated paths while numeric folder names (e.g. `"2024"`)
+    /// are still detected as unmigrated.
+    pub fn unmigrated_libs_with_kind(&self, kind_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
         let c = self.conn.lock().unwrap();
         let mut libs = std::collections::BTreeSet::new();
         for sql in [
@@ -342,13 +350,25 @@ impl Props {
             };
             for row in rows.flatten() {
                 let (lib, book_id, path) = row;
-                if !book_id.is_empty()
-                    || (!path.is_empty()
-                        && !crate::node_id::is_hashed_node_id(&path)
-                        && !path.chars().all(|ch| ch.is_ascii_digit()))
-                {
+                if !book_id.is_empty() {
                     libs.insert(lib);
+                    continue;
                 }
+                if path.is_empty() || crate::node_id::is_hashed_node_id(&path) {
+                    continue;
+                }
+                let kind = kind_of(&lib);
+                if kind.as_deref() == Some("notes") && path.chars().all(|ch| ch.is_ascii_digit()) {
+                    continue;
+                }
+                if kind.as_deref() == Some("cbeta")
+                    && (path.starts_with("nav_")
+                        || crate::node_id::cbeta_volume_path(&path).is_some()
+                        || !path.contains('/'))
+                {
+                    continue;
+                }
+                libs.insert(lib);
             }
         }
         libs.into_iter().collect()

@@ -597,6 +597,7 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
             .collect();
         let mut changed = Vec::new();
         for l in libs {
+            state.retry_pending_migration_if_needed(&l);
             if state.building.lock().unwrap().contains(&l.id) {
                 continue;
             }

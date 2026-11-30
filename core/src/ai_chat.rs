@@ -363,18 +363,49 @@ impl AiChatStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
 
-    /// Return distinct library IDs that still have unmigrated (`node_id = ''`) document sessions.
+    /// Return distinct library IDs that still have unmigrated (`node_id = ''`)
+    /// document sessions or cross-library references inside `refs_json`.
     pub fn unmigrated_libs(&self) -> Vec<String> {
         let c = self.conn.lock().unwrap();
-        let Ok(mut st) = c.prepare(
+        let mut libs = std::collections::BTreeSet::new();
+        if let Ok(mut st) = c.prepare(
             "SELECT DISTINCT lib FROM ai_sessions WHERE node_id = '' AND lib != '' AND path != ''",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
-            return Vec::new();
-        };
-        rows.filter_map(Result::ok).collect()
+        ) {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for l in rows.flatten() {
+                    libs.insert(l);
+                }
+            }
+        }
+        if let Ok(mut st) =
+            c.prepare("SELECT refs_json FROM ai_sessions WHERE refs_json != '[]' AND refs_json != ''")
+        {
+            if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+                        continue;
+                    };
+                    for item in arr {
+                        let Some(obj) = item.as_object() else { continue };
+                        let has_nid = obj
+                            .get("node_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty());
+                        if has_nid {
+                            continue;
+                        }
+                        if let Some(r_lib) = obj
+                            .get("lib")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            libs.insert(r_lib.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        libs.into_iter().collect()
     }
 
     pub fn delete_session(&self, id: i64) -> Result<(), String> {

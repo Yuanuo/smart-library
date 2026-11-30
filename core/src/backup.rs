@@ -169,6 +169,26 @@ pub fn sqlite_user_version(src: &Path) -> Option<i64> {
         .ok()
 }
 
+/// Return true if `history.db` still uses the legacy `PRIMARY KEY (lib, path)`
+/// table definition that `History::init` will rebuild on open.
+pub fn history_needs_schema_rebuild(src: &Path) -> bool {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        src,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let table_sql: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'history'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_default();
+    table_sql.contains("PRIMARY KEY (lib, path)")
+}
+
 pub fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     if dst.exists() {
         let _ = fs::remove_file(dst);

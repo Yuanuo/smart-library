@@ -108,6 +108,7 @@ pub struct AppState {
     folder_node_indexes: RwLock<HashMap<String, smart_library_core::folder::FolderNodeIndex>>,
     virtual_trees: RwLock<HashMap<String, smart_library_core::node_id::VirtualTree>>,
     cbeta_nav_ids: RwLock<HashMap<String, Arc<smart_library_core::node_id::NavIdMap>>>,
+    pending_offline_migrations: RwLock<HashSet<String>>,
     zims: RwLock<HashMap<String, ZimEntry>>,
     notes: RwLock<HashMap<String, Arc<NotesStore>>>,
     /// read-write folder libraries: the stamp of each open file as last read or
@@ -202,6 +203,7 @@ impl AppState {
             folder_node_indexes: RwLock::new(HashMap::new()),
             virtual_trees: RwLock::new(HashMap::new()),
             cbeta_nav_ids: RwLock::new(HashMap::new()),
+            pending_offline_migrations: RwLock::new(HashSet::new()),
             zims: RwLock::new(HashMap::new()),
             notes: RwLock::new(HashMap::new()),
             stamps: Mutex::new(HashMap::new()),
@@ -262,10 +264,14 @@ impl AppState {
     }
 
     pub(crate) fn library(&self, id: &str) -> Result<Library, String> {
-        let libs = self.libraries.read().unwrap();
-        find_library(&libs, id)
-            .cloned()
-            .ok_or_else(|| format!("没有这个知识库：{}", id))
+        let lib = {
+            let libs = self.libraries.read().unwrap();
+            find_library(&libs, id)
+                .cloned()
+                .ok_or_else(|| format!("没有这个知识库：{}", id))?
+        };
+        self.retry_pending_migration_if_needed(&lib);
+        Ok(lib)
     }
 
     /// An index of this library is being built right now.

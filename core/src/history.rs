@@ -368,27 +368,38 @@ impl History {
         }
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction().map_err(err)?;
-        let has_new: bool = tx
+        let old_rowid: Option<i64> = tx
             .query_row(
-                "SELECT 1 FROM history WHERE lib = ?1 AND node_id = ?2 LIMIT 1",
-                params![lib, new_id],
-                |_| Ok(true),
+                "SELECT id FROM history WHERE lib = ?1 AND node_id = ?2 LIMIT 1",
+                params![lib, old_id],
+                |r| r.get(0),
             )
             .optional()
-            .map_err(err)?
-            .unwrap_or(false);
-        let moved = if has_new {
-            tx.execute("DELETE FROM history WHERE lib = ?1 AND node_id = ?2", params![lib, old_id])
-                .map_err(err)?
+            .map_err(err)?;
+        let Some(old_rowid) = old_rowid else {
+            return Ok(0);
+        };
+        let new_rowid: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM history WHERE lib = ?1 AND node_id = ?2 LIMIT 1",
+                params![lib, new_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        if let Some(new_rowid) = new_rowid {
+            if new_rowid != old_rowid {
+                merge_history_rows(&tx, new_rowid, old_rowid)?;
+            }
         } else {
             tx.execute(
-                "UPDATE history SET node_id = ?3 WHERE lib = ?1 AND node_id = ?2",
-                params![lib, old_id, new_id],
+                "UPDATE history SET node_id = ?2 WHERE id = ?1",
+                params![old_rowid, new_id],
             )
-            .map_err(err)?
-        };
+            .map_err(err)?;
+        }
         tx.commit().map_err(err)?;
-        Ok(moved)
+        Ok(1)
     }
 
     /// Populate `node_id` on legacy rows (`node_id = ''`) using `resolver(lib, book_id, path)`.
@@ -792,5 +803,24 @@ mod tests {
             Some(serde_json::json!({ "zoom": 2.0, "keep": true })),
             "extra JSON must merge keys with newer row winning conflicts"
         );
+    }
+
+    #[test]
+    fn rekey_node_id_merges_reading_state_when_target_exists() {
+        let h = History::memory().unwrap();
+        h.touch_node("lib", "n_old", "a.md", None, "旧").unwrap();
+        h.set_progress_node("lib", "n_old", "42", Some("para")).unwrap();
+        h.patch_extra_node("lib", "n_old", "a.md", &serde_json::json!({ "keep": true }), None).unwrap();
+
+        h.touch_node("lib", "n_new", "a.md", None, "新").unwrap();
+        assert_eq!(h.rekey_node_id("lib", "n_old", "n_new").unwrap(), 1);
+
+        let rows = h.list("", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].node_id, "n_new");
+        assert_eq!(rows[0].lb.as_deref(), Some("42"));
+        assert_eq!(rows[0].mode.as_deref(), Some("para"));
+        assert_eq!(rows[0].visits, 2);
+        assert_eq!(rows[0].extra, Some(serde_json::json!({ "keep": true })));
     }
 }
