@@ -2379,30 +2379,56 @@ impl FolderLibrary {
         write_or_remove_meta_json(&meta_path, root)
     }
 
-    /// Persist the library display title under `"."` in the root `.meta.json`,
-    /// preserving all other fields and migrating legacy `"*"` to `"."`.
-    pub fn set_library_title(&self, title: &str) -> Result<(), String> {
+    /// Persist the library `id` and/or display `title` under `"."` in the root
+    /// `.meta.json`, preserving all other fields and migrating legacy `"*"` to
+    /// `"."`. Returns `Ok(true)` when the file was written, or `Ok(false)` when
+    /// it already matched.
+    pub fn set_library_identity(&self, id: Option<&str>, title: Option<&str>) -> Result<bool, String> {
         self.need_writable()?;
-        let title = title.trim();
-        if title.is_empty() {
-            return Ok(());
+        let id = id.map(str::trim).filter(|s| !s.is_empty());
+        let title = title.map(str::trim).filter(|s| !s.is_empty());
+        if id.is_none() && title.is_none() {
+            return Ok(false);
         }
         let _guard = meta_io_lock();
         let meta_path = self.root.join(DIR_META_FILE);
         let mut root = read_meta_object_strict(&meta_path)?;
+        let had_legacy = root.contains_key("*");
         let mut dir_obj = root
             .get(".")
             .or_else(|| root.get("*"))
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        dir_obj.insert("title".into(), serde_json::Value::String(title.to_string()));
+        let mut changed = false;
+        if let Some(id) = id {
+            if dir_obj.get("id").and_then(|v| v.as_str()) != Some(id) {
+                dir_obj.insert("id".into(), serde_json::Value::String(id.to_string()));
+                changed = true;
+            }
+        }
+        if let Some(title) = title {
+            if dir_obj.get("title").and_then(|v| v.as_str()) != Some(title) {
+                dir_obj.insert("title".into(), serde_json::Value::String(title.to_string()));
+                changed = true;
+            }
+        }
+        if !changed && !had_legacy {
+            return Ok(false);
+        }
         root.remove("*");
         root.insert(".".into(), serde_json::Value::Object(dir_obj));
         let text = serde_json::to_string_pretty(&serde_json::Value::Object(root))
             .map_err(|e| e.to_string())?
             + "\n";
-        write_meta_text(&meta_path, &text)
+        write_meta_text(&meta_path, &text)?;
+        Ok(true)
+    }
+
+    /// Persist the library display title under `"."` in the root `.meta.json`,
+    /// preserving all other fields and migrating legacy `"*"` to `"."`.
+    pub fn set_library_title(&self, title: &str) -> Result<(), String> {
+        self.set_library_identity(None, Some(title)).map(|_| ())
     }
 
     /// The local properties that still apply after reading the source metadata,
@@ -4303,6 +4329,30 @@ mod tests {
         std::fs::remove_file(d.join(DIR_META_FILE)).unwrap();
         lib.restore(&entry).unwrap();
         assert_eq!(lib.dir_meta_own_aliases("a.md"), vec!["原别名"]);
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn set_library_identity_writes_id_and_title_and_is_idempotent() {
+        let d = tmp("set-lib-identity");
+        let lib = FolderLibrary::open(&d, FolderFilter::default()).unwrap().with_writable(true);
+
+        assert!(!d.join(DIR_META_FILE).exists());
+        assert!(lib.set_library_identity(Some("my-git-lib"), Some("我的知识库")).unwrap());
+        assert!(d.join(DIR_META_FILE).is_file());
+        let meta = read_library_meta(&d);
+        assert_eq!(meta.id.as_deref(), Some("my-git-lib"));
+        assert_eq!(meta.title.as_deref(), Some("我的知识库"));
+
+        // Repeating with identical values is a no-op.
+        assert!(!lib.set_library_identity(Some("my-git-lib"), Some("我的知识库")).unwrap());
+
+        // Updating only title preserves id.
+        assert!(lib.set_library_identity(Some("my-git-lib"), Some("重命名后的库")).unwrap());
+        let meta2 = read_library_meta(&d);
+        assert_eq!(meta2.id.as_deref(), Some("my-git-lib"));
+        assert_eq!(meta2.title.as_deref(), Some("重命名后的库"));
 
         let _ = std::fs::remove_dir_all(&d);
     }

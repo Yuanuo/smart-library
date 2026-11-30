@@ -1894,13 +1894,31 @@ pub(crate) fn startup_writable_folder(state: &AppState, l: &Library) {
     git_cmds::ensure_private_gitignore(state, &l.source);
 }
 
-/// A folder library that just became read-write: give every node an ID of its
-/// own (a full pass — there may be no snapshot to rely on), and keep this
+/// Persist a writable local folder library's `id` and `title` into its root
+/// `.meta.json` under `"."`, advancing the index's metadata-only version so
+/// the write is not treated as an external edit.
+fn persist_folder_library_identity(state: &AppState, l: &Library) {
+    if l.kind != "folder" || !l.writable || !l.remote.is_empty() {
+        return;
+    }
+    let Ok(f) = state.folder(l) else {
+        return;
+    };
+    let pre = index_cmds::capture_meta_stamps(state, l, &[""]);
+    if f.set_library_identity(Some(&l.id), Some(&l.title)).is_ok_and(|changed| changed) {
+        index_cmds::sync_folder_meta_only(state, l, &pre);
+    }
+}
+
+/// A folder library that just became read-write: record its library identity
+/// (`id` and `title`) in root `.meta.json`, give every node an ID of its own
+/// (a full pass — there may be no snapshot to rely on), and keep this
 /// computer's private files out of the git repository it belongs to.
 pub(crate) fn prepare_writable_folder(state: &AppState, l: &Library) {
     if l.kind != "folder" || !l.writable || !l.remote.is_empty() {
         return;
     }
+    persist_folder_library_identity(state, l);
     assign_folder_node_ids(state, l);
     git_cmds::ensure_private_gitignore(state, &l.source);
 }
@@ -2001,12 +2019,7 @@ pub async fn rename_library(id: String, title: String, state: State<'_, AppState
         }
     };
     if let Some(l) = writable_folder_lib {
-        if let Ok(f) = state.folder(&l) {
-            let pre = index_cmds::capture_meta_stamps(&state, &l, &[""]);
-            if f.set_library_title(&title).is_ok() {
-                index_cmds::sync_folder_meta_only(&state, &l, &pre);
-            }
-        }
+        persist_folder_library_identity(&state, &l);
     }
     state.titles.write().unwrap().remove(&id);
     state.save_registry()?;
@@ -6945,14 +6958,44 @@ mod library_id_tests {
         let snap = index_cmds::folder_snapshot_map(&f, &files, &overlay);
         index_cmds::save_folder_snapshot(&dir, &snap);
 
-        // Simulate renaming the writable library (writes root `.meta.json`).
-        let pre = index_cmds::capture_meta_stamps(&state, &lib, &[""]);
-        f.set_library_title("重命名后的库").unwrap();
+        // Simulate renaming the writable library (writes root `.meta.json` with both id and title).
+        let mut renamed = lib.clone();
+        renamed.title = "重命名后的库".into();
+        super::persist_folder_library_identity(&state, &renamed);
         let new_ver = f.fingerprint(&f.files());
-        assert_ne!(SearchIndex::data_version(&dir).as_deref(), Some(new_ver.as_str()));
-
-        index_cmds::sync_folder_meta_only(&state, &lib, &pre);
         assert_eq!(SearchIndex::data_version(&dir).as_deref(), Some(new_ver.as_str()));
+        let meta = folder::read_library_meta(&root);
+        assert_eq!(meta.id.as_deref(), Some("rwlib"));
+        assert_eq!(meta.title.as_deref(), Some("重命名后的库"));
+
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn prepare_writable_folder_persists_library_id_and_title_in_empty_root() {
+        let tmp = std::env::temp_dir().join(format!("sl_writable_root_meta_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("local-git-repo");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let lib = Library {
+            id: "public-notes".into(),
+            kind: "folder".into(),
+            title: "公共笔记库".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            writable: true,
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        state.libraries.write().unwrap().push(lib.clone());
+
+        super::prepare_writable_folder(&state, &lib);
+
+        assert!(root.join(".meta.json").is_file());
+        let meta = folder::read_library_meta(&root);
+        assert_eq!(meta.id.as_deref(), Some("public-notes"));
+        assert_eq!(meta.title.as_deref(), Some("公共笔记库"));
 
         drop(state);
         std::fs::remove_dir_all(&tmp).unwrap();
