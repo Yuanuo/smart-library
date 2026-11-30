@@ -133,7 +133,10 @@
               title={m.available ? "" : "这个知识库已经解除绑定，不能打开"}>
               <span class="top">
                 <span class="kind k-{m.kind}">{KIND_LABEL[m.kind]}</span>
-                <span class="doc">{m.doc_title}</span>
+                <span class="doc">
+                  <span class="doc-main">{m.doc_title}</span>
+                  {#if m.parent_title}<span class="doc-sub">{m.parent_title}</span>{/if}
+                </span>
                 <span class="meta">{m.lib_title}{m.author ? ` · ${m.author}` : ""}{m.lb ? ` · ${m.lb}` : ""}</span>
                 <span class="when">{when(m.created)}</span>
               </span>
@@ -158,8 +161,8 @@
 
 {#if editing}
   <TagDialog
-    heading={editing.kind === "node" ? `标签：${editing.doc_title}` : "编辑"}
-    subtitle={`${editing.doc_title} · ${editing.lib_title}`}
+    heading={editing.kind === "node" ? `标签：${editing.parent_title ? `${editing.parent_title} - ${editing.doc_title}` : editing.doc_title}` : "编辑"}
+    subtitle={`${editing.parent_title ? `${editing.parent_title} - ${editing.doc_title}` : editing.doc_title} · ${editing.lib_title}`}
     quote={editing.quote}
     withNote={editing.kind !== "node"}
     tags={editing.tags.join(", ")}
@@ -210,7 +213,9 @@
   .kind { font-size: 11px; padding: 0 6px; border-radius: 8px; background: var(--accent-soft); color: var(--accent); flex: none; }
   .k-clip { background: #dcebfb; color: #2b6cb0; }
   .k-bookmark { background: #fbe9c8; color: #9a5b00; }
-  .doc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+  .doc { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; font-weight: 600; }
+  .doc-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .doc-sub { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; color: var(--muted); }
   .meta, .when { font-size: 12px; color: var(--muted); white-space: nowrap; }
   .meta { overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
   .quote { color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.8em; overflow: hidden; }

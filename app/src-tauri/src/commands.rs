@@ -5712,6 +5712,8 @@ pub struct MarkDto {
     quote: String,
     note: String,
     doc_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_title: Option<String>,
     author: String,
     created: i64,
     tags: Vec<String>,
@@ -5791,6 +5793,9 @@ pub async fn mark_list(
         .into_iter()
         .map(|m| {
             let l = find_library(&libs, &m.lib);
+            let dt = l
+                .map(|lib| state.resolve_display_title(lib, m.book_id.as_deref(), &m.path, &m.doc_title))
+                .unwrap_or_else(|| DisplayTitle { title: m.doc_title.clone(), parent: None });
             MarkDto {
                 available: l.is_some(),
                 lib_title: l.map(|l| l.title.clone()).unwrap_or(m.lib_title),
@@ -5802,7 +5807,8 @@ pub async fn mark_list(
                 lb: m.lb,
                 quote: m.quote,
                 note: m.note,
-                doc_title: m.doc_title,
+                doc_title: dt.title,
+                parent_title: dt.parent,
                 author: m.author,
                 created: m.created,
                 tags: m.tags,
@@ -5998,6 +6004,8 @@ pub struct RecentDto {
     path: String,
     book_id: Option<String>,
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_title: Option<String>,
     lb: Option<String>,
     mode: Option<String>,
     /// unix seconds
@@ -6040,12 +6048,14 @@ pub async fn recent_list(filter: Option<String>, limit: Option<usize>, state: St
         .into_iter()
         .filter_map(|e| {
             let l = find_library(&libs, &e.lib)?;
+            let dt = state.resolve_display_title(l, e.book_id.as_deref(), &e.path, &e.title);
             Some(RecentDto {
                 lib_title: l.title.clone(),
                 lib: l.id.clone(),
                 path: e.path,
                 book_id: e.book_id,
-                title: e.title,
+                title: dt.title,
+                parent_title: dt.parent,
                 lb: e.lb,
                 mode: e.mode,
                 opened: e.opened,

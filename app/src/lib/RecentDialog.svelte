@@ -89,7 +89,10 @@
       {#each items as it, i (it.lib + "|" + it.path)}
         <li class:on={i === sel}>
           <button class="row" onclick={() => go(it)} onmousemove={() => (sel = i)}>
-            <span class="title">{it.title}</span>
+            <span class="title">
+              <span class="title-main">{it.title}</span>
+              {#if it.parent_title}<span class="title-sub">{it.parent_title}</span>{/if}
+            </span>
             <span class="meta">{it.lib_title}{it.lb ? ` · ${it.lb}` : ""}</span>
             <span class="when">{ago(it.opened)}{it.visits > 1 ? ` · ${it.visits} 次` : ""}</span>
           </button>
@@ -122,7 +125,9 @@
     flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; align-items: baseline;
     text-align: left; border: none; background: none; padding: 7px 10px;
   }
-  .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .title { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+  .title-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .title-sub { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
   .meta, .when { font-size: 12px; color: var(--muted); white-space: nowrap; }
   .x { border: none; background: none; color: var(--muted); padding: 2px 10px; font-size: 16px; }
   .x:hover { color: var(--hl); }
