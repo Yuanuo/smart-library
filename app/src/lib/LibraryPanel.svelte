@@ -405,7 +405,11 @@
       onok: guard(lib, async (title) => {
         if (!file) {
           await api.renameNote(lib, node.rel, title);
-          workspace.retitle(lib, node.rel, title);
+          workspace.retitle(lib, node.node_id || node.rel, title);
+        } else if (!node.lazy) {
+          // Single file in a writable folder keeps its nodeId: update tab title & path in place without closing!
+          const nextRel = await api.renameNote(lib, node.rel, title);
+          workspace.retitle(lib, node.node_id || node.rel, title, nextRel || node.rel);
         } else {
           await relocate(lib, node, () => api.renameNote(lib, node.rel, title));
         }

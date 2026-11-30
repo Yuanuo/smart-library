@@ -537,7 +537,7 @@
     try {
       const quote = m.kind === "clip" && m.quote && m.quote.length <= 80 ? m.quote : null;
       await workspace.openVolume({
-        lib: m.lib, bookId: m.book_id, path: m.path || null, lb: m.lb, query: quote, phrase: !!quote,
+        lib: m.lib, nodeId: m.node_id || null, bookId: m.book_id, path: m.path || null, lb: m.lb, query: quote, phrase: !!quote,
       });
     } catch (e) {
       error = String(e);
@@ -606,8 +606,8 @@
   }
   async function openRecentItem(it) {
     try {
-      workspace.seedProgress(it.lib, it.path, it.lb, it.mode);
-      await workspace.openVolume({ lib: it.lib, bookId: it.book_id, path: it.path });
+      workspace.seedProgress(it.lib, it.node_id || it.path, it.lb, it.mode);
+      await workspace.openVolume({ lib: it.lib, nodeId: it.node_id || null, bookId: it.book_id, path: it.path });
     } catch (e) {
       error = String(e);
     }
@@ -1080,7 +1080,7 @@
         return;
       }
       if (node.book_id || node.path) {
-        await workspace.openVolume({ lib: lib.id, bookId: node.book_id, path: node.path ?? node.start });
+        await workspace.openVolume({ lib: lib.id, nodeId: node.node_id || null, bookId: node.book_id, path: node.path ?? node.start });
         return;
       }
       workspace.openFolder({ lib: lib.id, rel: node.rel || "", key: key || "", title: node.title });

@@ -5,16 +5,21 @@ import * as api from "./api.js";
 
 const cut = (s, n) => (s.length > n ? s.slice(0, n) : s);
 
-/** The address of a place in a document. */
-export function sourceUrl({ lib, book, path, lb, quote }) {
-  const q = new URLSearchParams({ lib, path });
-  if (book) q.set("book", book);
+/** The address of a place in a document. Uses `node=<nodeId>` when available. */
+export function sourceUrl({ lib, nodeId = null, book = null, path = null, lb = null, quote = null }) {
+  const q = new URLSearchParams({ lib });
+  if (nodeId) {
+    q.set("node", nodeId);
+  } else {
+    if (path) q.set("path", path);
+    if (book) q.set("book", book);
+  }
   if (lb) q.set("lb", lb);
   if (quote) q.set("q", cut(quote.replace(/\s+/g, ""), 40));
   return "smartlib://open?" + q.toString();
 }
 
-/** `{ lib, bookId, path, lb, query }` of an address made by `sourceUrl`, or null. */
+/** `{ lib, nodeId, bookId, path, lb, query }` of an address made by `sourceUrl`, or null. */
 export function parseSource(url) {
   try {
     const u = new URL(url);
@@ -22,6 +27,7 @@ export function parseSource(url) {
     if (u.protocol !== "smartlib:" || !p.get("lib")) return null;
     return {
       lib: p.get("lib"),
+      nodeId: p.get("node") || null,
       bookId: p.get("book") || null,
       path: p.get("path") || null,
       lb: p.get("lb") || null,
@@ -75,7 +81,7 @@ export async function clipNode({ text, vol, lb, anchor = text }) {
   const d = await describe(vol, lb);
   return {
     topic: flat.length > 160 ? flat.slice(0, 160) + "…" : flat,
-    link: sourceUrl({ lib: vol.lib, book: vol.book_id, path: vol.path, lb, quote: anchor }),
+    link: sourceUrl({ lib: vol.lib, nodeId: vol.node_id || null, book: vol.book_id, path: vol.path, lb, quote: anchor }),
     tag: d.label,
   };
 }
@@ -103,6 +109,6 @@ export async function clipMarkdown({ text, vol, lb, comment = "", anchor = text,
   const title = vol.label ? `${vol.title} ${vol.label}` : vol.title;
   const source = [vol.libraryTitle, where, position == null ? "" : `第${position}字`].filter(Boolean).join(" · ");
   const label = `《${title}》${vol.author ? " " + vol.author : ""}${source ? " · " + source : ""}`.replace(/[\[\]]/g, (c) => (c === "[" ? "（" : "）"));
-  const url = sourceUrl({ lib: vol.lib, book: vol.book_id, path: vol.path, lb, quote: anchor });
+  const url = sourceUrl({ lib: vol.lib, nodeId: vol.node_id || null, book: vol.book_id, path: vol.path, lb, quote: anchor });
   return `${quote}\n>\n> —— [${label}](${url})` + (comment.trim() ? `\n\n${comment.trim()}` : "");
 }

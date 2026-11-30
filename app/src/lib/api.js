@@ -59,14 +59,16 @@ export const reorderLibraries = (ids) => invoke("reorder_libraries", { ids });
 export const noteChain = (lib, id) => invoke("note_chain", { lib, id });
 export const diaryToday = (date) => invoke("diary_today", { date });
 export const mindmapAddClips = (lib, id, clips) => invoke("mindmap_add_clips", { lib, id, clips });
-export const recentTouch = (lib, path, bookId, title) => invoke("recent_touch", { lib, path, bookId, title });
-export const recentBump = (lib, path) => invoke("recent_bump", { lib, path });
-export const recentProgress = (lib, path, lb, mode) => invoke("recent_progress", { lib, path, lb, mode });
-export const recentPatchExtra = (lib, path, patch, title = null) =>
-  invoke("recent_patch_extra", { lib, path, patch, title });
+export const recentTouch = (lib, path, bookId, title, nodeId = null) =>
+  invoke("recent_touch", { lib, path, nodeId, bookId, title });
+export const recentBump = (lib, path, nodeId = null) => invoke("recent_bump", { lib, path, nodeId });
+export const recentProgress = (lib, path, lb, mode, nodeId = null) =>
+  invoke("recent_progress", { lib, path, nodeId, lb, mode });
+export const recentPatchExtra = (lib, path, patch, title = null, nodeId = null) =>
+  invoke("recent_patch_extra", { lib, path, nodeId, patch, title });
 export const recentList = (filter = "", limit = 300) => invoke("recent_list", { filter, limit });
 export const openedSet = (lib) => invoke("opened_set", { lib });
-export const recentRemove = (lib, path) => invoke("recent_remove", { lib, path });
+export const recentRemove = (lib, path, nodeId = null) => invoke("recent_remove", { lib, path, nodeId });
 export const recentClear = () => invoke("recent_clear");
 export const citeText = (lib, path, bookId, lb, title) => invoke("cite_text", { lib, path, bookId, lb, title });
 export const markAdd = (m) => invoke("mark_add", m);
@@ -74,8 +76,10 @@ export const markUpdate = (id, note = null, tags = null) => invoke("mark_update"
 export const markDelete = (id) => invoke("mark_delete", { id });
 export const markList = (f = {}) => invoke("mark_list", f);
 export const markTags = () => invoke("mark_tags");
-export const nodeTagsGet = (lib, bookId, path) => invoke("node_tags_get", { lib, bookId, path });
-export const nodeTagsSet = (lib, bookId, path, docTitle, tags) => invoke("node_tags_set", { lib, bookId, path, docTitle, tags });
+export const nodeTagsGet = (lib, bookId, path, nodeId = null) =>
+  invoke("node_tags_get", { lib, bookId, path, nodeId });
+export const nodeTagsSet = (lib, bookId, path, docTitle, tags, nodeId = null) =>
+  invoke("node_tags_set", { lib, bookId, path, nodeId, docTitle, tags });
 export const propsGet = (lib, bookId, path) => invoke("props_get", { lib, bookId, path });
 export const propsValues = (lib) => invoke("props_values", { lib });
 export const propsSet = (lib, bookId, path, dims, aliases = null) => invoke("props_set", { lib, bookId, path, dims, aliases });
@@ -114,10 +118,12 @@ export const noteMoveTargets = (lib, id) => invoke("note_move_targets", { lib, i
 export const moveNote = (lib, id, parent, index) => invoke("move_note", { lib, id, parent, index });
 export const unbindLibrary = (id, deleteLocal = false) => invoke("unbind_library", { id, deleteLocal });
 export const tree = (lib) => invoke("tree", { lib });
-export const openNode = (lib, bookId, path, query = null, phrase = false) =>
-  invoke("open_node", { lib, bookId, path, query, phrase });
+export const openNode = (lib, bookId, path, query = null, phrase = false, nodeId = null) =>
+  invoke("open_node", { lib, bookId, path, nodeId, query, phrase });
 export const folderFileStamp = (lib, path) => invoke("folder_file_stamp", { lib, path });
-export const resolveNode = (lib, bookId = null, path = null) => invoke("resolve_node", { lib, bookId, path });
+export const resolveNode = (lib, bookId = null, path = null, nodeId = null) =>
+  invoke("resolve_node", { lib, bookId, path, nodeId });
+export const resolveNodes = (items) => invoke("resolve_nodes", { items });
 /** The original text of a document, for the raw data window. */
 export const rawSource = (lib, path = null, bookId = null) => invoke("raw_source", { lib, path, bookId });
 export const search = (args) => invoke("search", args);
@@ -172,9 +178,10 @@ export const aiDocText = (lib, bookId = null, path = null) =>
   invoke("ai_doc_text", { lib, bookId, path });
 export const aiSessionSave = (args) => invoke("ai_session_save", args);
 export const aiSessionGet = (id) => invoke("ai_session_get", { id });
-export const aiSessionLatest = (lib, path) => invoke("ai_session_latest", { lib, path });
-export const aiSessionList = (lib = null, path = null, limit = 100) =>
-  invoke("ai_session_list", { lib, path, limit });
+export const aiSessionLatest = (lib, path, nodeId = null) =>
+  invoke("ai_session_latest", { lib, path, nodeId });
+export const aiSessionList = (lib = null, path = null, limit = 100, nodeId = null) =>
+  invoke("ai_session_list", { lib, path, nodeId, limit });
 export const aiSessionDelete = (id) => invoke("ai_session_delete", { id });
 export const aiSessionRename = (id, title) => invoke("ai_session_rename", { id, title });
 export const aiSessionClear = () => invoke("ai_session_clear");

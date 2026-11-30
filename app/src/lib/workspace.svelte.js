@@ -26,8 +26,8 @@ import { addScopesToSearch, mergeSearchScopes } from "./searchScope.js";
 import { formatShortcut, formatCombo } from "./shortcuts.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-// 2: tabs are `<library>|<path>` (version 1 had CBETA paths only)
-const WORKSPACE_VERSION = 2;
+// 3: tabs are `<library>|<nodeId>` (version 2 had `<library>|<path>`, version 1 had CBETA paths only)
+const WORKSPACE_VERSION = 3;
 const MAX_PROGRESS = 500;
 const MAX_VIEW_HISTORY = 100;
 const FOLDER_BROWSE_ID = "folder:browse";
@@ -149,7 +149,12 @@ function recordProgress(tab, lb, mode) {
   clearTimeout(historyTimers[tab]);
   historyTimers[tab] = setTimeout(() => {
     const i = tab.indexOf("|");
-    api.recentProgress(tab.slice(0, i), tab.slice(i + 1), lb, mode || null).catch(() => {});
+    const lib = tab.slice(0, i);
+    const key = tab.slice(i + 1);
+    const st = states[tab] || infos[tab];
+    const path = st?.path ?? key;
+    const nodeId = st?.nodeId ?? null;
+    api.recentProgress(lib, path, lb, mode || null, nodeId).catch(() => {});
   }, 1500);
 }
 
@@ -191,7 +196,14 @@ function readerRenderer() {
       panelApi = params.api;
       {
         const prm = params.params || {};
-        infos[panelApi.id] = { title: params.title || "", lib: prm.lib, path: prm.path, bookId: prm.bookId ?? null, author: "" };
+        infos[panelApi.id] = {
+          title: params.title || "",
+          lib: prm.lib,
+          nodeId: prm.nodeId ?? null,
+          path: prm.path,
+          bookId: prm.bookId ?? null,
+          author: "",
+        };
       }
       panelApi.onDidVisibilityChange(({ isVisible }) => {
         if (p) p.visible = isVisible;
@@ -208,12 +220,13 @@ function readerRenderer() {
         });
       });
       const prm = params.params || {};
-      const tab = `${prm.lib}|${prm.path}`;
-      const saved = progress[tab];
+      const tab = panelApi.id || `${prm.lib}|${prm.nodeId || prm.path}`;
+      const saved = progress[tab] || progress[`${prm.lib}|${prm.path}`];
       // after a restart (or reopening a closed document) go back to where
       // the reader was, quietly; an explicit target (search hit) wins
       const state = $state({
         lib: prm.lib,
+        nodeId: prm.nodeId ?? null,
         bookId: prm.bookId ?? null,
         path: prm.path,
         query: prm.query || null,
@@ -1234,7 +1247,7 @@ export async function init(element, h) {
     // registry); the layout is rebuilt by the user
     progress = Object.fromEntries(Object.entries(saved.progress || {}).map(([k, v]) => [`cbeta|${k}`, v]));
     defaultMode = saved.defaultMode || "para";
-  } else if (saved && saved.version === WORKSPACE_VERSION) {
+  } else if (saved && (saved.version === 2 || saved.version === WORKSPACE_VERSION)) {
     const libs = h.libraries || [];
     const known = new Set(libs.map((l) => l.id));
     const fallbackMap = new Map();
@@ -1244,13 +1257,61 @@ export async function init(element, h) {
       }
     }
     const resolveLib = (id) => (typeof id === "string" ? fallbackMap.get(id) ?? id : id);
+
+    // When upgrading from workspace v2 (lib|path) to v3 (lib|nodeId), batch-resolve
+    // all persisted document references once via backend `resolve_nodes`.
+    const v2TabMap = new Map(); // oldTabId -> { tab, nodeId, path, bookId }
+    if (saved.version === 2) {
+      const reqs = [];
+      const seenReq = new Set();
+      const enqueue = (lib, path, bookId = null) => {
+        const l = resolveLib(lib);
+        if (!l || !known.has(l) || !path) return;
+        const key = `${l}|${path}`;
+        if (seenReq.has(key)) return;
+        seenReq.add(key);
+        reqs.push({ lib: l, path, book_id: bookId ?? null });
+      };
+      for (const k of Object.keys(saved.progress || {})) {
+        const sep = k.indexOf("|");
+        if (sep > 0) enqueue(k.slice(0, sep), k.slice(sep + 1));
+      }
+      for (const x of saved.viewHistory || []) {
+        if (x && x.kind !== "folder" && x.lib && x.path) enqueue(x.lib, x.path, x.bookId);
+      }
+      for (const p of Object.values(saved.layout?.panels || {})) {
+        if (p?.params?.lib && p?.params?.path && p?.params?.kind !== "folder") {
+          enqueue(p.params.lib, p.params.path, p.params.bookId);
+        }
+      }
+      for (const w of Object.values(saved.popouts || {})) {
+        if (w?.lib && w?.path) enqueue(w.lib, w.path, w.bookId);
+      }
+      if (reqs.length > 0) {
+        const resolved = await api.resolveNodes(reqs).catch(() => []);
+        for (let i = 0; i < reqs.length; i++) {
+          const r = resolved[i];
+          if (r?.resolved && r.node_id) {
+            const oldKey = `${reqs[i].lib}|${reqs[i].path}`;
+            v2TabMap.set(oldKey, {
+              tab: `${r.lib}|${r.node_id}`,
+              nodeId: r.node_id,
+              path: r.path || reqs[i].path,
+              bookId: r.book_id ?? reqs[i].book_id,
+            });
+          }
+        }
+      }
+    }
+
     const remapTabId = (tabId) => {
       if (typeof tabId !== "string") return tabId;
       const sep = tabId.indexOf("|");
       if (sep <= 0) return tabId;
       const oldLib = tabId.slice(0, sep);
       const nextLib = resolveLib(oldLib);
-      return nextLib !== oldLib ? `${nextLib}${tabId.slice(sep)}` : tabId;
+      const normalized = nextLib !== oldLib ? `${nextLib}${tabId.slice(sep)}` : tabId;
+      return v2TabMap.get(normalized)?.tab ?? normalized;
     };
 
     const rawProgress = saved.progress || {};
@@ -1263,18 +1324,28 @@ export async function init(element, h) {
       viewHistory = saved.viewHistory
         .map((x) => (x && typeof x.lib === "string" ? { ...x, lib: resolveLib(x.lib) } : x))
         .filter((x) => x && typeof x.lib === "string" && known.has(x.lib) && (x.kind === "folder" || x.path != null))
-        .map((x) =>
-          x.kind === "folder"
-            ? {
-                kind: "folder",
-                tab: folderHistoryKey(x.lib, x.rel || "", x.key || ""),
-                lib: x.lib,
-                rel: x.rel || "",
-                key: x.key || "",
-                title: x.title || "",
-              }
-            : { tab: `${x.lib}|${x.path}`, lib: x.lib, bookId: x.bookId ?? null, path: x.path, title: x.title || "" },
-        )
+        .map((x) => {
+          if (x.kind === "folder") {
+            return {
+              kind: "folder",
+              tab: folderHistoryKey(x.lib, x.rel || "", x.key || ""),
+              lib: x.lib,
+              rel: x.rel || "",
+              key: x.key || "",
+              title: x.title || "",
+            };
+          }
+          const upgraded = v2TabMap.get(`${x.lib}|${x.path}`);
+          const nodeId = x.nodeId || upgraded?.nodeId || null;
+          return {
+            tab: `${x.lib}|${nodeId || x.path}`,
+            lib: x.lib,
+            nodeId,
+            bookId: x.bookId ?? upgraded?.bookId ?? null,
+            path: upgraded?.path || x.path,
+            title: x.title || "",
+          };
+        })
         .slice(-MAX_VIEW_HISTORY);
       const idx = Number.isInteger(saved.viewIndex) ? saved.viewIndex : viewHistory.length - 1;
       viewIndex = viewHistory.length ? Math.max(0, Math.min(idx, viewHistory.length - 1)) : -1;
@@ -1283,10 +1354,34 @@ export async function init(element, h) {
     try {
       if (saved.layout) {
         let layoutToRestore = saved.layout;
-        if (fallbackMap.size > 0 && layoutToRestore?.panels && typeof layoutToRestore.panels === "object") {
+        if ((fallbackMap.size > 0 || v2TabMap.size > 0) && layoutToRestore?.panels && typeof layoutToRestore.panels === "object") {
           const cloned = JSON.parse(JSON.stringify(layoutToRestore));
-          for (const p of Object.values(cloned.panels)) {
+          const idRename = new Map();
+          const nextPanels = {};
+          for (const [pid, p] of Object.entries(cloned.panels)) {
             if (p?.params?.lib) p.params.lib = resolveLib(p.params.lib);
+            const up = p?.params?.lib && p?.params?.path ? v2TabMap.get(`${p.params.lib}|${p.params.path}`) : null;
+            if (up) {
+              p.params.nodeId = up.nodeId;
+              p.params.path = up.path;
+              p.id = up.tab;
+              idRename.set(pid, up.tab);
+              nextPanels[up.tab] = p;
+            } else {
+              nextPanels[pid] = p;
+            }
+          }
+          cloned.panels = nextPanels;
+          if (idRename.size > 0) {
+            const rewriteNode = (n) => {
+              if (!n || typeof n !== "object") return;
+              if (Array.isArray(n.views)) n.views = n.views.map((v) => idRename.get(v) ?? v);
+              if (typeof n.activeView === "string" && idRename.has(n.activeView)) n.activeView = idRename.get(n.activeView);
+              if (n.data) rewriteNode(n.data);
+              if (Array.isArray(n.data)) n.data.forEach(rewriteNode);
+            };
+            rewriteNode(cloned.grid?.root);
+            if (Array.isArray(cloned.floatingGroups)) cloned.floatingGroups.forEach((g) => rewriteNode(g.data));
           }
           layoutToRestore = cloned;
         }
@@ -1308,9 +1403,19 @@ export async function init(element, h) {
       if (lib && !known.has(lib)) panel.api.close();
     }
     restoring = false;
+    if (saved.version === 2) scheduleSave();
     for (const [tab, w] of Object.entries(saved.popouts || {})) {
       const nextLib = resolveLib(w.lib);
-      if (known.has(nextLib)) await createPopout({ tab: remapTabId(tab), ...w, lib: nextLib });
+      const up = w?.path ? v2TabMap.get(`${nextLib}|${w.path}`) : null;
+      if (known.has(nextLib)) {
+        await createPopout({
+          tab: up?.tab ?? remapTabId(tab),
+          ...w,
+          lib: nextLib,
+          nodeId: w.nodeId || up?.nodeId || null,
+          path: up?.path || w.path,
+        });
+      }
     }
   }
   refreshEmpty();
@@ -1328,9 +1433,9 @@ export async function init(element, h) {
  * volume); HTML libraries: `path` of the article. `lb` jumps to a line or
  * paragraph; `query`/`phrase` highlight the hits.
  */
-export async function openVolume({ lib, bookId = null, path = null, lb = null, query = null, phrase = false }) {
-  const id = await api.resolveNode(lib, bookId, path);
-  api.recentTouch(id.lib, id.path, id.book_id, id.title).then(() => {
+export async function openVolume({ lib, nodeId = null, bookId = null, path = null, lb = null, query = null, phrase = false }) {
+  const id = await api.resolveNode(lib, bookId, path, nodeId);
+  api.recentTouch(id.lib, id.path, id.book_id, id.title, id.node_id || null).then(() => {
       ws.opened++;
       emit("data-changed").catch(() => {});
     }).catch(() => {});
@@ -1355,7 +1460,7 @@ export async function openVolume({ lib, bookId = null, path = null, lb = null, q
     id: id.tab,
     component: "reader",
     title: id.title,
-    params: { lib: id.lib, bookId: id.book_id, path: id.path, target: lb, query, phrase },
+    params: { lib: id.lib, nodeId: id.node_id || null, bookId: id.book_id, path: id.path, target: lb, query, phrase },
   });
 }
 
@@ -1728,16 +1833,29 @@ export async function reopenLibrary(lib, change) {
   }
 }
 
-/** Show a new title on the tab of a document (a renamed note). */
-export function retitle(lib, path, title) {
-  const id = `${lib}|${path}`;
-  const panel = dv?.getPanel(id);
-  panel?.api.setTitle(title);
+/** Show a new title (and optional new path) on the tab of a document. */
+export function retitle(lib, pathOrNodeId, title, nextPath = null) {
+  let panel = dv?.getPanel(`${lib}|${pathOrNodeId}`);
+  if (!panel) {
+    panel = (dv?.panels || []).find(
+      (p) => !isFolderTab(p.id) && p.params?.lib === lib && (p.params?.path === pathOrNodeId || p.params?.nodeId === pathOrNodeId),
+    );
+  }
+  if (!panel) return;
+  const id = panel.id;
+  panel.api.setTitle(title);
+  if (nextPath && panel.params) {
+    panel.api.updateParameters({ path: nextPath });
+  }
   const st = states[id];
-  if (st) st.retitled = title; // the title in the tab's own tool bar
+  if (st) {
+    st.retitled = title; // the title in the tab's own tool bar
+    if (nextPath) st.path = nextPath;
+  }
   if (infos[id]) {
     infos[id].title = title;
-    if (panel?.api.isActive) ws.current = { ...infos[id] };
+    if (nextPath) infos[id].path = nextPath;
+    if (panel.api.isActive) ws.current = { ...infos[id] };
   }
   if (baseTooltips[id]) {
     const lines = baseTooltips[id].split("\n");

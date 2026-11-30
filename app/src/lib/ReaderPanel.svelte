@@ -185,9 +185,10 @@
     const reload = p.reload; // the note changed outside (a clipping was added)
     const seq = ++loadSeq;
     api
-      .openNode(lib, bookId, path, query || null, !!phrase)
+      .openNode(lib, bookId, path, query || null, !!phrase, untrack(() => p.nodeId || null))
       .then((v) => {
         if (seq !== loadSeq) return;
+        if (v.node_id && untrack(() => p.nodeId) !== v.node_id) p.nodeId = v.node_id;
         const dirty = hasUnsavedEdits();
         const newStamp = v.stamp ?? null;
         vol = v;
