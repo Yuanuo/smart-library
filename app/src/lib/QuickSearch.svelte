@@ -218,8 +218,9 @@
           <span class="main">
             {#if item.kind === "cite"}<span class="go">转到 »</span>{/if}
             <span class="title" class:missing={item.kind === "cite_missing"}>{item.title}</span>
+            {#if item.parent_title}<span class="ctx">{item.parent_title}</span>{/if}
             {#if item.kind === "cite"}<span class="ctx">{item.lb}</span>{/if}
-            {#if item.context}<span class="ctx">{item.context}</span>{/if}
+            {#if item.context && item.context !== item.parent_title}<span class="ctx">{item.context}</span>{/if}
             {#if item.author}<span class="ctx">{item.author}</span>{/if}
           </span>
           {#if lib === null && libraries.length > 1}<span class="lib">{libTitle[item.lib]}</span>{/if}

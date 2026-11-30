@@ -4444,6 +4444,8 @@ pub struct HitDto {
     library_title: String,
     book_id: Option<String>,
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_title: Option<String>,
     /// `卷三` for CBETA, the folder for articles
     subtitle: String,
     path: String,
@@ -4900,11 +4902,14 @@ fn search_hit_dtos(state: &AppState, l: &Library, req: &SearchRequest, ranked: &
             None if l.kind == "folder" => h.path.rsplit_once('/').map(|(d, _)| d.replace('/', " / ")).unwrap_or_default(),
             None => format!("卷{}", smart_library_core::bookcase::chinese_number(h.juan as u32)),
         };
+        let book_id = if is_article(l) { None } else { Some(h.book.clone()) };
+        let dt = state.resolve_display_title(l, book_id.as_deref(), &h.path, &h.title);
         hits.push(HitDto {
             lib: l.id.clone(),
             library_title: l.title.clone(),
-            book_id: if is_article(l) { None } else { Some(h.book.clone()) },
-            title: h.title.clone(),
+            book_id,
+            title: dt.title,
+            parent_title: dt.parent,
             subtitle,
             path: h.path.clone(),
             score: h.score,
@@ -4924,6 +4929,8 @@ pub struct QuickItemDto {
     /// found in the query, `cite_missing` when it leads nowhere
     kind: &'static str,
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_title: Option<String>,
     /// the book of a chapter or juan, the folders of an article
     context: String,
     author: String,
@@ -5013,6 +5020,7 @@ pub async fn quick_search(
                     lib: l.id.clone(),
                     kind: "cite",
                     title: format!("{} {} {}", t.book_id, t.title, t.label).trim_end().to_string(),
+                    parent_title: None,
                     context: c.text.clone(),
                     author: String::new(),
                     book_id: Some(t.book_id),
@@ -5024,6 +5032,7 @@ pub async fn quick_search(
                     lib: cbeta.map(|l| l.id.clone()).unwrap_or_default(),
                     kind: "cite_missing",
                     title: if cbeta.is_some() { "没有找到这部经、卷或行".into() } else { "没有绑定 CBETA，无法定位".into() },
+                    parent_title: None,
                     context: c.text.clone(),
                     author: String::new(),
                     book_id: None,
@@ -5047,10 +5056,19 @@ pub async fn quick_search(
         .map(|&(_, n, i)| {
             let (l, t) = &indexes[n];
             let e = &t.entries[i];
+            let kind = e.kind.as_str();
+            let parent_title = if kind != "folder" {
+                e.path
+                    .as_deref()
+                    .and_then(|p| state.chapter_parent_title(l, t.book_id(e), p))
+            } else {
+                None
+            };
             QuickItemDto {
                 lib: l.id.clone(),
-                kind: e.kind.as_str(),
+                kind,
                 title: e.title.clone(),
+                parent_title,
                 context: t.context(e).to_string(),
                 author: t.author(e).to_string(),
                 book_id: t.book_id(e).map(|s| s.to_string()),

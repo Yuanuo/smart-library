@@ -512,10 +512,11 @@
             <article>
               <h2>
                 <button class="link" onclick={() => open(h, null)}>{h.title} {h.book_id ? h.subtitle : ""}</button>
+                {#if h.parent_title}<span class="muted hit-parent">{h.parent_title}</span>{/if}
                 {#if result.lib == null}
                   <button type="button" class="link source" onclick={() => pickLibrary(h.lib)} title="只看此知识库">{h.library_title}</button>
                 {/if}
-                <span class="muted id">{[h.book_id, h.book_id ? "" : h.subtitle, !browsing && h.occurrences ? `${h.occurrences} 处` : ""].filter(Boolean).join(" · ")}</span>
+                <span class="muted id">{[h.book_id, h.book_id || h.subtitle === h.parent_title ? "" : h.subtitle, !browsing && h.occurrences ? `${h.occurrences} 处` : ""].filter(Boolean).join(" · ")}</span>
               </h2>
               {#each h.snippets as sn}
                 {@const checked = pickedKeys.has(snippetKey(h, sn))}
@@ -677,6 +678,7 @@
   h2 { font-size: 18px; margin: 0 0 6px; font-weight: 600; display: flex; gap: 4px 10px; align-items: baseline; flex-wrap: wrap; }
   .source { padding: 1px 6px; border-radius: 4px; background: var(--accent-soft); font-size: 12px; font-weight: normal; }
   .source:hover { text-decoration: underline; }
+  .hit-parent { font-size: 14px; font-weight: normal; }
   .id { font-size: 13px; font-weight: normal; }
   .snippet-row {
     --snippet-line: 1.75rem; --snippet-padding: 4px;
