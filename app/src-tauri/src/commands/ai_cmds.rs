@@ -151,12 +151,13 @@ pub async fn ai_doc_text(
         } else {
             note.content.clone()
         };
+        let title = state.resolve_display_title(&l, None, &path, &note.title).pretty();
         return Ok(AiDocDto {
             lib: l.id,
             lib_title: l.title,
             book_id: None,
             path,
-            title: note.title,
+            title,
             content_type: if note.content_type.is_empty() { "markdown".into() } else { note.content_type },
             text,
         });
@@ -165,7 +166,7 @@ pub async fn ai_doc_text(
         let f = state.folder(&l)?;
         let path = path.ok_or("没有指定文件")?;
         let name = path.rsplit('/').next().unwrap_or(&path);
-        let title = f.display_title(&path);
+        let title = state.resolve_display_title(&l, None, &path, &f.display_title(&path)).pretty();
         let edit_kind = folder::EditKind::of(name);
         if matches!(edit_kind, Some(folder::EditKind::MindMap) | Some(folder::EditKind::Whiteboard)) {
             let raw = f.read_raw(&path)?;

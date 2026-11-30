@@ -5710,7 +5710,8 @@ pub async fn cite_text(
         s.push(')');
         return Ok(s);
     }
-    Ok(format!("—— 《{}》 · {}{}", title, l.title, lb.map(|b| format!(" · {}", b)).unwrap_or_default()))
+    let dt = state.resolve_display_title(&l, book_id.as_deref(), &path, &title);
+    Ok(format!("—— 《{}》 · {}{}", dt.pretty(), l.title, lb.map(|b| format!(" · {}", b)).unwrap_or_default()))
 }
 
 // ------------------------------------------------------------ marks
