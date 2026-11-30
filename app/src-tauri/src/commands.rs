@@ -643,7 +643,19 @@ impl AppState {
     }
 
     fn library_aliases(&self, lib: &Library) -> HashMap<(String, String), Vec<String>> {
-        let mut all = self.props.all_aliases(&lib.id).unwrap_or_default();
+        let raw = self.props.all_aliases(&lib.id).unwrap_or_default();
+        let mut all: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for ((b, p), names) in raw {
+            let key = if b.is_empty() && !p.is_empty() && lib.kind != "notes" {
+                self.resolve_from_node_id(&lib.id, &p)
+                    .map(|t| (t.book_id.unwrap_or_default(), t.path))
+                    .unwrap_or((b, p))
+            } else {
+                (b, p)
+            };
+            let entry = all.entry(key).or_default();
+            *entry = Self::merge_string_lists(std::mem::take(entry), names);
+        }
         if lib.kind == "folder" {
             if let Ok(f) = self.folder(lib) {
                 for (rel, meta_aliases) in f.all_dir_meta_aliases() {
@@ -660,7 +672,12 @@ impl AppState {
     }
 
     fn folder_node_aliases(&self, l: &Library, book_id: Option<&str>, path: &str) -> Vec<String> {
-        let local = self.props.aliases(&l.id, book_id, path).unwrap_or_default();
+        let by_id = self
+            .resolve_to_node_id(&l.id, book_id, path)
+            .and_then(|nid| self.props.aliases_by_id(&l.id, &nid).ok())
+            .unwrap_or_default();
+        let by_path = self.props.aliases(&l.id, book_id, path).unwrap_or_default();
+        let local = Self::merge_string_lists(by_id, by_path);
         if l.kind == "folder" {
             let meta = self.folder(l).map(|f| f.dir_meta_own_aliases(path)).unwrap_or_default();
             Self::merge_string_lists(meta, local)
@@ -700,36 +717,50 @@ impl AppState {
         };
         let f = FolderLibrary::open(Path::new(&l.source), filter)?.with_writable(true);
         let mut migrated_paths = Vec::new();
-        for (path, dims) in entries {
-            let Ok(target) = f.abs(&path) else {
+        for (raw_key, dims) in entries {
+            let rel = if !raw_key.is_empty() && smart_library_core::node_id::is_hashed_node_id(&raw_key) {
+                self.resolve_from_node_id(&l.id, &raw_key)
+                    .map(|t| t.path)
+                    .unwrap_or_else(|| raw_key.clone())
+            } else {
+                raw_key.clone()
+            };
+            let Ok(target) = f.abs(&rel) else {
                 continue;
             };
             if !target.exists() {
-                let _ = self.props.set(&l.id, None, &path, &Dims::new());
+                let _ = self.props.set(&l.id, None, &raw_key, &Dims::new());
                 continue;
             }
-            let mut merged = f.dir_meta_own_dims(&path);
+            let mut merged = f.dir_meta_own_dims(&rel);
             for (k, v) in dims {
                 merged.insert(k, v);
             }
-            f.set_dir_meta_dims(&path, &merged)?;
-            self.props.set(&l.id, None, &path, &Dims::new())?;
-            migrated_paths.push(path);
+            f.set_dir_meta_dims(&rel, &merged)?;
+            self.props.set(&l.id, None, &raw_key, &Dims::new())?;
+            migrated_paths.push(rel);
         }
         let mut migrated_aliases = false;
-        for (path, aliases) in alias_entries {
-            let Ok(target) = f.abs(&path) else {
+        for (raw_key, aliases) in alias_entries {
+            let rel = if !raw_key.is_empty() && smart_library_core::node_id::is_hashed_node_id(&raw_key) {
+                self.resolve_from_node_id(&l.id, &raw_key)
+                    .map(|t| t.path)
+                    .unwrap_or_else(|| raw_key.clone())
+            } else {
+                raw_key.clone()
+            };
+            let Ok(target) = f.abs(&rel) else {
                 continue;
             };
             if !target.exists() {
-                let _ = self.props.set_aliases(&l.id, None, &path, &[]);
+                let _ = self.props.set_aliases(&l.id, None, &raw_key, &[]);
                 continue;
             }
-            let merged = Self::merge_string_lists(f.dir_meta_own_aliases(&path), aliases);
-            f.set_dir_meta_aliases(&path, &merged)?;
-            self.props.set_aliases(&l.id, None, &path, &[])?;
-            if !migrated_paths.iter().any(|p| p == &path) {
-                migrated_paths.push(path);
+            let merged = Self::merge_string_lists(f.dir_meta_own_aliases(&rel), aliases);
+            f.set_dir_meta_aliases(&rel, &merged)?;
+            self.props.set_aliases(&l.id, None, &raw_key, &[])?;
+            if !migrated_paths.iter().any(|p| p == &rel) {
+                migrated_paths.push(rel);
             }
             migrated_aliases = true;
         }
@@ -3650,9 +3681,10 @@ pub async fn open_node(
         (book_id, path)
     };
     let mut dto = open_node_inner(&l, book_id, path, query, phrase, &state)?;
-    let nid = node_id
-        .filter(|s| !s.is_empty())
-        .or_else(|| state.resolve_to_node_id(&dto.lib, dto.book_id.as_deref(), &dto.path))
+    // Always compute the canonical node_id from the resolved document (e.g., CBETA book -> first volume ID).
+    let nid = state
+        .resolve_to_node_id(&dto.lib, dto.book_id.as_deref(), &dto.path)
+        .or_else(|| node_id.filter(|s| !s.is_empty()))
         .unwrap_or_default();
     if dto.view_extra.is_none() && !nid.is_empty() {
         dto.view_extra = state.history.get_extra_node(&dto.lib, &nid).ok().flatten();
@@ -4508,10 +4540,10 @@ pub async fn resolve_node(
         (book_id, path)
     };
     let make_dto = |book_id: Option<String>, path: String, title: String| -> NodeIdDto {
-        let nid = node_id
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| state.resolve_to_node_id(&l.id, book_id.as_deref(), &path))
+        // Always derive canonical node_id from the resolved document (e.g. CBETA book -> first volume ID).
+        let nid = state
+            .resolve_to_node_id(&l.id, book_id.as_deref(), &path)
+            .or_else(|| node_id.clone().filter(|s| !s.is_empty()))
             .unwrap_or_default();
         let key = if !nid.is_empty() { nid.as_str() } else { path.as_str() };
         NodeIdDto {

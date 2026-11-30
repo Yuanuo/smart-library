@@ -245,8 +245,8 @@ impl Props {
             }
         };
         for (lib, book_id, path) in prop_keys {
-            if book_id.is_empty() && path.is_empty() {
-                continue; // library root stays ("", "")
+            if book_id.is_empty() && (path.is_empty() || crate::node_id::is_hashed_node_id(&path)) {
+                continue; // library root or already-migrated hashed node_id
             }
             let b_opt = if book_id.is_empty() { None } else { Some(book_id.as_str()) };
             let Some(nid) = resolver(&lib, b_opt, &path).filter(|s| !s.is_empty()) else {
@@ -287,7 +287,7 @@ impl Props {
             }
         };
         for (lib, book_id, path) in alias_keys {
-            if book_id.is_empty() && path.is_empty() {
+            if book_id.is_empty() && (path.is_empty() || crate::node_id::is_hashed_node_id(&path)) {
                 continue;
             }
             let b_opt = if book_id.is_empty() { None } else { Some(book_id.as_str()) };
@@ -526,6 +526,51 @@ impl Overlay {
     pub fn nav_ancestors(&self, id: &str) -> Vec<(String, String)> { self.nav.get(id).cloned().unwrap_or_default() }
     pub fn is_empty(&self) -> bool {
         self.map.is_empty() && self.aliases.is_empty()
+    }
+
+    /// Expand `("", node_id)` entries in `map` and `aliases` into their resolved
+    /// `(book_id, path)` lookup keys so indexing, folder inheritance, snapshot
+    /// property diffing, and alias search match documents uniformly.
+    pub fn expand_node_ids(&mut self, resolver: impl Fn(&str) -> Option<(String, String)>) {
+        let map_extra: Vec<((String, String), Dims)> = self
+            .map
+            .iter()
+            .filter(|((b, p), _)| b.is_empty() && !p.is_empty())
+            .filter_map(|((_, nid), dims)| {
+                let target = resolver(nid)?;
+                if target.0.is_empty() && target.1 == *nid {
+                    return None;
+                }
+                Some((target, dims.clone()))
+            })
+            .collect();
+        for (k, dims) in map_extra {
+            let entry = self.map.entry(k).or_default();
+            for (dim, vals) in dims {
+                entry.entry(dim).or_insert(vals);
+            }
+        }
+
+        let alias_extra: Vec<((String, String), Vec<String>)> = self
+            .aliases
+            .iter()
+            .filter(|((b, p), _)| b.is_empty() && !p.is_empty())
+            .filter_map(|((_, nid), names)| {
+                let target = resolver(nid)?;
+                if target.0.is_empty() && target.1 == *nid {
+                    return None;
+                }
+                Some((target, names.clone()))
+            })
+            .collect();
+        for (k, names) in alias_extra {
+            let entry = self.aliases.entry(k).or_default();
+            for n in names {
+                if !entry.contains(&n) {
+                    entry.push(n);
+                }
+            }
+        }
     }
 
     pub(crate) fn folder_at(&self, path: &str) -> Option<&Dims> {

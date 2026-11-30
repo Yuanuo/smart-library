@@ -30,6 +30,19 @@ use unicode_normalization::UnicodeNormalization;
 pub const VIRTUAL_TREE_FILE: &str = "virtual-tree.json";
 pub const VIRTUAL_TREE_VERSION: u32 = 1;
 
+/// True when `s` has the canonical hashed node ID shape:
+/// `n<16 lowercase hex>` or `nav_<16 lowercase hex>`.
+pub fn is_hashed_node_id(s: &str) -> bool {
+    let hex = if let Some(rest) = s.strip_prefix("nav_") {
+        rest
+    } else if let Some(rest) = s.strip_prefix('n') {
+        rest
+    } else {
+        return false;
+    };
+    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// FNV-1a 64-bit hash of NFC-normalised string with `\` normalized to `/`.
 /// Matches `FolderLibrary::derived_node_id` bit-for-bit.
 pub fn fnv1a64_nfc(s: &str) -> u64 {

@@ -246,7 +246,14 @@ fn sync_folder_documents(
 
 pub(super) fn index_overlay(state: &AppState, l: &Library) -> Result<props::Overlay, String> {
     let mut overlay = state.props.overlay(&l.id)?;
-    // Only a property set on a navigation folder (`@nav…`) needs the ancestors;
+    if !overlay.is_empty() && l.kind != "notes" {
+        overlay.expand_node_ids(|nid| {
+            state
+                .resolve_from_node_id(&l.id, nid)
+                .map(|t| (t.book_id.unwrap_or_default(), t.path))
+        });
+    }
+    // Only a property set on a navigation folder (`@nav…` / `nav_…`) needs the ancestors;
     // without one, walking the whole tree would be pure waste.
     if overlay.is_empty() || !matches!(l.kind.as_str(), "cbeta" | "html") || !overlay.has_nav_properties() {
         return Ok(overlay);
@@ -636,7 +643,7 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
             state.flush_dirty(std::slice::from_ref(&l));
             let cur_ver = f.fingerprint(&files);
             let indexed_ver = SearchIndex::data_version(&dir);
-            let overlay = state.props.overlay(&l.id)?;
+            let overlay = index_overlay(state.inner(), &l)?;
             let properties = overlay.folder_properties();
             let props_changed = old_snapshot
                 .as_ref()

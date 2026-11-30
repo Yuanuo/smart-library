@@ -145,7 +145,7 @@ impl AppState {
                 }
             }
             "cbeta" => {
-                if path_trim.starts_with("nav_") {
+                if path_trim.starts_with("nav_") || node_id::is_hashed_node_id(path_trim) {
                     return Some(path_trim.to_string());
                 }
                 if path_trim.starts_with("@nav/") || path_trim.starts_with('/') {
@@ -153,10 +153,20 @@ impl AppState {
                         .cbeta_nav_ids(&lib)
                         .and_then(|m| m.id_for_key(path_trim).map(str::to_string));
                 }
+                if book_id.is_none() && !path_trim.is_empty() {
+                    if node_id::cbeta_volume_path(path_trim).is_some() {
+                        return Some(path_trim.to_string());
+                    }
+                    if let Ok(bc) = self.bookcase_of(&lib) {
+                        if bc.book(path_trim).is_some() {
+                            return Some(path_trim.to_string());
+                        }
+                    }
+                }
                 node_id::cbeta_node_id(book_id, path_trim)
             }
             "html" => {
-                if path_trim.starts_with("nav_") {
+                if path_trim.starts_with("nav_") || node_id::is_hashed_node_id(path_trim) {
                     return Some(path_trim.to_string());
                 }
                 if path_trim.starts_with("@nav/") || path_trim.starts_with('/') {
@@ -173,6 +183,9 @@ impl AppState {
                 if path_trim.is_empty() {
                     return None;
                 }
+                if node_id::is_hashed_node_id(path_trim) {
+                    return Some(path_trim.to_string());
+                }
                 if let Ok(z) = self.zim(&lib) {
                     if let Ok(guard) = z.lock() {
                         if let Some(id) = guard.node_id_for_path(path_trim) {
@@ -187,6 +200,17 @@ impl AppState {
                 let rel = rel.trim_matches('/');
                 if rel.is_empty() {
                     return None;
+                }
+                if node_id::is_hashed_node_id(rel) {
+                    // Already a node_id (unless a real file/dir literally has this exact name).
+                    let exists_on_disk = self
+                        .folder(&lib)
+                        .ok()
+                        .and_then(|f| f.abs(rel).ok())
+                        .is_some_and(|p| p.exists());
+                    if !exists_on_disk {
+                        return Some(rel.to_string());
+                    }
                 }
                 if lib.writable && lib.remote.is_empty() {
                     if let Some(id) = self
@@ -424,17 +448,18 @@ impl AppState {
         if self.db_degraded {
             return;
         }
-        let needs_migration = self.marks.user_version().unwrap_or(0)
-            < smart_library_core::marks::SCHEMA_VERSION
-            || self.props.user_version().unwrap_or(0) < smart_library_core::props::SCHEMA_VERSION
-            || self.history.user_version().unwrap_or(0)
-                < smart_library_core::history::SCHEMA_VERSION
-            || self.snapshots.user_version().unwrap_or(0)
-                < smart_library_core::snapshots::SCHEMA_VERSION
-            || self.ai_chat.user_version().unwrap_or(0)
-                < smart_library_core::ai_chat::SCHEMA_VERSION;
+        let need_marks =
+            self.marks.user_version().unwrap_or(0) < smart_library_core::marks::SCHEMA_VERSION;
+        let need_props =
+            self.props.user_version().unwrap_or(0) < smart_library_core::props::SCHEMA_VERSION;
+        let need_history =
+            self.history.user_version().unwrap_or(0) < smart_library_core::history::SCHEMA_VERSION;
+        let need_snapshots = self.snapshots.user_version().unwrap_or(0)
+            < smart_library_core::snapshots::SCHEMA_VERSION;
+        let need_ai =
+            self.ai_chat.user_version().unwrap_or(0) < smart_library_core::ai_chat::SCHEMA_VERSION;
 
-        if !needs_migration {
+        if !(need_marks || need_props || need_history || need_snapshots || need_ai) {
             return;
         }
 
@@ -474,24 +499,34 @@ impl AppState {
             }
         }
 
-        // 3. Migrate all 5 DBs in transactions.
+        // 3. Migrate only the DBs whose `user_version` is still below target.
         let resolver = |lib: &str, book_id: Option<&str>, path: &str| {
             self.resolve_to_node_id(lib, book_id, path)
         };
-        if let Err(e) = self.marks.migrate_to_node_ids(None, resolver) {
-            eprintln!("nodeId migration failed for marks.db: {e}");
+        if need_marks {
+            if let Err(e) = self.marks.migrate_to_node_ids(None, resolver) {
+                eprintln!("nodeId migration failed for marks.db: {e}");
+            }
         }
-        if let Err(e) = self.props.migrate_to_node_ids(None, resolver) {
-            eprintln!("nodeId migration failed for props.db: {e}");
+        if need_props {
+            if let Err(e) = self.props.migrate_to_node_ids(None, resolver) {
+                eprintln!("nodeId migration failed for props.db: {e}");
+            }
         }
-        if let Err(e) = self.history.migrate_to_node_ids(None, resolver) {
-            eprintln!("nodeId migration failed for history.db: {e}");
+        if need_history {
+            if let Err(e) = self.history.migrate_to_node_ids(None, resolver) {
+                eprintln!("nodeId migration failed for history.db: {e}");
+            }
         }
-        if let Err(e) = self.snapshots.migrate_to_node_ids(None, resolver) {
-            eprintln!("nodeId migration failed for snapshots.db: {e}");
+        if need_snapshots {
+            if let Err(e) = self.snapshots.migrate_to_node_ids(None, resolver) {
+                eprintln!("nodeId migration failed for snapshots.db: {e}");
+            }
         }
-        if let Err(e) = self.ai_chat.migrate_to_node_ids(None, resolver) {
-            eprintln!("nodeId migration failed for ai_chat.db: {e}");
+        if need_ai {
+            if let Err(e) = self.ai_chat.migrate_to_node_ids(None, resolver) {
+                eprintln!("nodeId migration failed for ai_chat.db: {e}");
+            }
         }
     }
 
@@ -827,6 +862,79 @@ mod tests {
         assert!(upgraded.contains("smartlib://open?lib=cbeta&node=T09n0262_001&lb=0001a01"));
         assert!(upgraded.contains("smartlib://open?lib=my-notes&node=n1234567890abcdef"));
         assert!(upgraded.contains("smartlib://open?lib=missing-lib&path=a.md"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn props_migration_is_idempotent_and_overlay_applies_node_id_props_and_aliases() {
+        let root = make_tmp("props_idempotent_overlay");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("ro_src");
+        fs::create_dir_all(src.join("专题")).unwrap();
+        fs::write(src.join("专题/文章.md"), "# 文章\n内容\n").unwrap();
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "ro-props".into(),
+            kind: "folder".into(),
+            title: "只读属性库".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: false,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+        state.sync_readonly_virtual_tree(&lib).unwrap();
+
+        let dir_nid = state.resolve_to_node_id(&lib.id, None, "专题").unwrap();
+        let file_nid = state.resolve_to_node_id(&lib.id, None, "专题/文章.md").unwrap();
+
+        // Store props on folder node_id and alias on file node_id
+        let mut dims = smart_library_core::props::Dims::new();
+        dims.insert("tags".into(), vec!["经论".into()]);
+        dims.insert("index_content".into(), vec!["off".into()]);
+        state.props.set_by_id(&lib.id, &dir_nid, &dims).unwrap();
+        state.props.set_aliases_by_id(&lib.id, &file_nid, &["旧名".into()]).unwrap();
+
+        // Repeatedly running migration (e.g. after relink) must NEVER double-hash or lose node_id keys
+        state.migrate_library_node_ids(&lib.id);
+        state.migrate_library_node_ids(&lib.id);
+        assert_eq!(
+            state.props.get_by_id(&lib.id, &dir_nid).unwrap().get("tags"),
+            Some(&vec!["经论".to_string()])
+        );
+        assert_eq!(state.props.aliases_by_id(&lib.id, &file_nid).unwrap(), vec!["旧名"]);
+
+        // Overlay must expand node_id keys so folder inheritance, index facets, index_content, and aliases work
+        let overlay = super::super::index_cmds::index_overlay(&state, &lib).unwrap();
+        let f = state.folder(&lib).unwrap();
+        let inherited = f.inherited_properties("专题/文章.md", &overlay);
+        assert_eq!(inherited.get("tags"), Some(&vec!["经论".to_string()]));
+        assert_eq!(inherited.get("index_content"), Some(&vec!["off".to_string()]));
+
+        let mut doc = smart_library_core::library::IndexDoc {
+            path: "专题/文章.md".into(),
+            book: "专题".into(),
+            juan: 0,
+            title: "文章".into(),
+            text: "正文".into(),
+            facets: Vec::new(),
+            keys: vec![(String::new(), "专题".into()), (String::new(), "专题/文章.md".into())],
+            aliases: Vec::new(),
+        };
+        overlay.apply(&mut doc);
+        assert!(doc.text.is_empty(), "inherited index_content=off must clear body text");
+        assert!(doc.facets.contains(&vec!["tags".to_string(), "经论".to_string()]));
+        assert!(doc.aliases.contains(&"旧名".to_string()));
+
+        // Title-search alias map must also resolve node_id -> rel path
+        let aliases = state.library_aliases(&lib);
+        assert_eq!(
+            aliases.get(&(String::new(), "专题/文章.md".to_string())),
+            Some(&vec!["旧名".to_string()])
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
