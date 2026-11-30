@@ -56,7 +56,10 @@
     { id: "search", label: "搜索" },
     ...(showOther ? [{ id: "other", label: "其他" }] : []),
   ]);
-  const nodeIdText = $derived(isRoot ? (library?.id || lib) : (bookId || path || ""));
+  // a folder library node's own ID (from `.meta.json`); other libraries have none
+  let nodeId = $state(null);
+  const nodeIdText = $derived(isRoot ? (library?.id || lib) : (nodeId || bookId || path || ""));
+  const nodePathText = $derived(nodeId && !isRoot ? (bookId || path || "") : "");
   const indexStatusText = $derived.by(() => {
     if (!library) return "";
     if (building) return "正在建立全文索引…";
@@ -82,6 +85,7 @@
   onMount(async () => {
     try {
       const r = await api.propsGet(lib, bookId, path);
+      nodeId = r.node_id ?? null;
       derived = r.derived;
       indexContent = r.own.index_content?.[0] ?? "inherit";
       for (const [d] of ALL_DIMS) {
@@ -218,6 +222,21 @@
                   readonly
                   value={nodeIdText}
                   title={nodeIdText}
+                  onclick={(e) => e.currentTarget.select()}
+                />
+              </div>
+            </div>
+          {/if}
+          {#if nodePathText}
+            <div class="row">
+              <span class="lab">路径</span>
+              <div class="field">
+                <input
+                  type="text"
+                  class="ro-input"
+                  readonly
+                  value={nodePathText}
+                  title={nodePathText}
                   onclick={(e) => e.currentTarget.select()}
                 />
               </div>

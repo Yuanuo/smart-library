@@ -345,6 +345,31 @@ pub struct RestoreReport {
     pub pictures: usize,
 }
 
+/// What [`FolderLibrary::assign_node_ids`] did (or would do, for a dry run).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeIdReport {
+    /// folders the walk looked at (the root included)
+    pub dirs: usize,
+    /// nodes in the tree (files and folders; the root is not one of them)
+    pub nodes: usize,
+    /// nodes that already had an ID
+    pub present: usize,
+    /// nodes that got an ID now (including the duplicated ones replaced)
+    pub assigned: usize,
+    /// of `assigned`, the ones whose derived ID was taken, so they got a random one
+    pub random: usize,
+    /// stored IDs shared by two nodes (a subtree copied inside the library);
+    /// the first one met kept it, the others got a new one
+    pub replaced: usize,
+    /// `.meta.json` files written (0 for a dry run)
+    pub written: usize,
+    /// folders whose `.meta.json` was written, or would be (for the index's
+    /// metadata-only sync)
+    pub dirs_to_write: Vec<String>,
+    /// folders whose `.meta.json` could not be read or written (left alone)
+    pub failed: Vec<String>,
+}
+
 impl FolderLibrary {
     pub fn open(root: &Path, filter: FolderFilter) -> Result<FolderLibrary, String> {
         if !root.is_dir() {
@@ -883,6 +908,258 @@ impl FolderLibrary {
             }
         }
         walk(self, "", 0, &mut out);
+        out
+    }
+
+    // ---------------------------------------------------------- node ids
+    //
+    // Every node of a folder library can carry an ID of its own, kept in
+    // `.meta.json`: a file's in its parent's `list` entry, a folder's in its
+    // own `"."`. The entry already travels with a rename, a move and the
+    // trash, and `.meta.json` is tracked by git, so the ID goes along when the
+    // folder is shared.
+    //
+    // A node without a stored ID gets one derived from its path. Deriving
+    // (instead of using a random value) makes every copy of a library agree
+    // without writing anything: a read-only clone, another computer's
+    // checkout, or the same folder after `.meta.json` was restored. The
+    // stored value always wins, so a node that moves keeps the ID it had; a
+    // new node at the old path derives the old value, which is taken and so
+    // gets a random ID instead (the same for a whole subtree copied inside
+    // one library, and for IDs still held by the trash).
+
+    /// The ID a node gets when it has none: `n` + FNV-1a 64 of its path
+    /// (NFC-normalised, `/` separators) — the same on every computer, for the
+    /// same path.
+    pub fn derived_node_id(rel: &str) -> String {
+        use unicode_normalization::UnicodeNormalization;
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in rel.replace('\\', "/").nfc().collect::<String>().bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("n{h:016x}")
+    }
+
+    /// The ID stored in `.meta.json` for a file or folder (`None` when it has
+    /// none). The root has no ID of its own: the library ID stands for it.
+    pub fn stored_node_id(&self, rel: &str) -> Option<String> {
+        let rel = rel.trim_matches('/');
+        if rel.is_empty() {
+            return None;
+        }
+        let path = self.abs(rel).ok()?;
+        if path.is_dir() {
+            return read_meta_object_strict(&path.join(DIR_META_FILE))
+                .ok()
+                .and_then(|m| dir_obj_id(&m));
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let parent = self.abs(rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")).ok()?;
+        let meta = read_meta_object_strict(&parent.join(DIR_META_FILE)).ok()?;
+        let list = meta.get("list")?.as_array()?;
+        let idx = find_list_item_idx(list, name)?;
+        list[idx].as_object().and_then(json_id)
+    }
+
+    /// Give every node without an ID one, writing `.meta.json` as needed.
+    /// `dry_run` only reports what would be written (a read-only library may
+    /// be previewed). Directories whose `.meta.json` cannot be read are left
+    /// alone and listed in `failed`.
+    pub fn assign_node_ids(&self, dry_run: bool) -> Result<NodeIdReport, String> {
+        if !dry_run {
+            self.need_writable()?;
+        }
+        let mut dirs = vec![String::new()];
+        let mut failed = Vec::new();
+        walk_dir_names(&self.root, "", 0, &mut dirs, &mut failed);
+        self.assign_node_ids_in_dirs(dirs, failed, dry_run)
+    }
+
+    /// The same, but only for the given folders (relative paths, `""` for the
+    /// root). The focus check knows which folders can hold a new or a lost ID
+    /// from the changed file lists and the recorded `.meta.json` stamps, so it
+    /// need not walk the whole library. Uniqueness is checked against these
+    /// folders and the trash only; a clash with a folder that was not looked at
+    /// is repaired by the next whole-library pass (startup or rebuild).
+    pub fn assign_node_ids_in(&self, rel_dirs: &[String], dry_run: bool) -> Result<NodeIdReport, String> {
+        if !dry_run {
+            self.need_writable()?;
+        }
+        let mut dirs: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for dir in rel_dirs {
+            let dir = dir.trim_matches('/').to_string();
+            if self.abs(&dir).is_err() {
+                continue;
+            }
+            if seen.insert(dir.clone()) {
+                dirs.push(dir);
+            }
+        }
+        dirs.sort();
+        self.assign_node_ids_in_dirs(dirs, Vec::new(), dry_run)
+    }
+
+    fn assign_node_ids_in_dirs(
+        &self,
+        dirs: Vec<String>,
+        failed: Vec<String>,
+        dry_run: bool,
+    ) -> Result<NodeIdReport, String> {
+        let mut report = NodeIdReport::default();
+        report.dirs = dirs.len();
+        report.failed = failed;
+
+        // 1. every ID already in use: stored in the live tree, the trash, or
+        //    inside folders that are in the trash
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut regen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for dir in &dirs {
+            let Ok(meta_path) = self.abs(dir) else { continue };
+            let meta = match read_meta_object_strict(&meta_path.join(DIR_META_FILE)) {
+                Ok(m) => m,
+                Err(e) => {
+                    report.failed.push(e);
+                    continue;
+                }
+            };
+            if !dir.is_empty() {
+                if let Some(id) = dir_obj_id(&meta) {
+                    if !used.insert(id) {
+                        regen.insert(dir.clone());
+                    }
+                }
+            }
+            for item in meta.get("list").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]) {
+                let Some(obj) = item.as_object() else { continue };
+                let Some(name) = obj.get("name").and_then(|v| v.as_str()).filter(|n| !n.is_empty()) else { continue };
+                let Some(id) = json_id(obj) else { continue };
+                let rel = if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") };
+                if !used.insert(id) {
+                    regen.insert(rel);
+                }
+            }
+        }
+        for id in self.trashed_node_ids() {
+            used.insert(id);
+        }
+
+        // 2. assign what is missing (a folder's own ID in its `"."`, a file's
+        //    in its parent's `list`, appended in tree order so the order the
+        //    directory is shown in does not change)
+        for dir in &dirs {
+            let Ok(dir_path) = self.abs(dir) else { continue };
+            let children = match self.children(dir) {
+                Ok(c) => c,
+                Err(e) => {
+                    report.failed.push(e);
+                    continue;
+                }
+            };
+            let _guard = meta_io_lock();
+            let meta_path = dir_path.join(DIR_META_FILE);
+            let mut meta = match read_meta_object_strict(&meta_path) {
+                Ok(m) => m,
+                Err(e) => {
+                    report.failed.push(e);
+                    continue;
+                }
+            };
+            let had_list = meta.get("list").is_some();
+            let mut list = meta.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let mut changed = false;
+
+            if !dir.is_empty() {
+                report.nodes += 1;
+                match dir_obj_id(&meta) {
+                    Some(_) if !regen.contains(dir) => report.present += 1,
+                    old => {
+                        let (id, random) = fresh_node_id(dir, &mut used);
+                        set_dir_obj_id(&mut meta, id);
+                        report.assigned += 1;
+                        report.random += usize::from(random);
+                        report.replaced += usize::from(old.is_some());
+                        changed = true;
+                    }
+                }
+            }
+
+            for child in children.into_iter().filter(|e| !e.is_dir) {
+                report.nodes += 1;
+                let idx = find_list_item_idx(&list, &child.name);
+                let stored = idx.and_then(|i| list[i].as_object()).and_then(json_id);
+                match stored {
+                    Some(_) if !regen.contains(&child.rel) => report.present += 1,
+                    old => {
+                        let (id, random) = fresh_node_id(&child.rel, &mut used);
+                        let mut obj = idx
+                            .and_then(|i| list[i].as_object().cloned())
+                            .unwrap_or_default();
+                        obj.insert("name".into(), serde_json::Value::String(child.name.clone()));
+                        obj.insert("id".into(), serde_json::Value::String(id));
+                        match idx {
+                            Some(i) => list[i] = serde_json::Value::Object(obj),
+                            None => list.push(serde_json::Value::Object(obj)),
+                        }
+                        report.assigned += 1;
+                        report.random += usize::from(random);
+                        report.replaced += usize::from(old.is_some());
+                        changed = true;
+                    }
+                }
+            }
+
+            if changed {
+                if had_list || !list.is_empty() {
+                    meta.insert("list".into(), serde_json::Value::Array(list));
+                }
+                report.dirs_to_write.push(dir.clone());
+                if !dry_run {
+                    match write_or_remove_meta_json(&meta_path, meta) {
+                        Ok(()) => report.written += 1,
+                        Err(e) => report.failed.push(e),
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// IDs held by the trash: the entries `trash.json` remembers, and the ones
+    /// inside trashed folders (their `.meta.json`). They stay taken until the
+    /// trash is emptied, so a restore does not collide with a new file.
+    fn trashed_node_ids(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in self.read_trash() {
+            if let Some(id) = item.meta.as_ref().and_then(|m| m.as_object()).and_then(json_id) {
+                out.push(id);
+            }
+        }
+        fn scan(dir: &Path, depth: usize, out: &mut Vec<String>) {
+            if depth > MAX_DIR_DEPTH {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                let path = e.path();
+                if ft.is_dir() {
+                    scan(&path, depth + 1, out);
+                } else if ft.is_file() && e.file_name().to_string_lossy() == DIR_META_FILE {
+                    let Ok(meta) = read_meta_object_strict(&path) else { continue };
+                    if let Some(id) = dir_obj_id(&meta) {
+                        out.push(id);
+                    }
+                    for item in meta.get("list").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]) {
+                        if let Some(id) = item.as_object().and_then(json_id) {
+                            out.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        scan(&self.trash_dir(), 0, &mut out);
         out
     }
 
@@ -1875,6 +2152,15 @@ impl FolderLibrary {
         self.set_dir_meta_list_field(rel, "aliases", aliases)
     }
 
+    /// Every folder, the root included (as `""`), in tree order — the folders
+    /// the node ID pass and the index's `.meta.json` stamps look at.
+    pub fn all_dirs(&self) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut failed = Vec::new();
+        walk_dir_names(&self.root, "", 0, &mut out, &mut failed);
+        out
+    }
+
     /// All non-empty `.meta.json` aliases across all directories and files in the library.
     pub fn all_dir_meta_aliases(&self) -> std::collections::BTreeMap<String, Vec<String>> {
         self.all_dir_meta_list_field("aliases")
@@ -2300,6 +2586,95 @@ fn read_dir_titles(path: &Path) -> std::collections::HashMap<String, String> {
         }
     }
     map
+}
+
+/// The `id` of a `.meta.json` object (a `list` entry or a folder's `"."`).
+fn json_id(obj: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    obj.get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// The ID a folder keeps in its own `.meta.json` (`"."`, or the old `"*"`).
+fn dir_obj_id(meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    meta.get(".")
+        .or_else(|| meta.get("*"))
+        .and_then(|v| v.as_object())
+        .and_then(json_id)
+}
+
+fn set_dir_obj_id(meta: &mut serde_json::Map<String, serde_json::Value>, id: String) {
+    let mut obj = meta
+        .get(".")
+        .or_else(|| meta.get("*"))
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    obj.insert("id".into(), serde_json::Value::String(id));
+    meta.remove("*");
+    meta.insert(".".into(), serde_json::Value::Object(obj));
+}
+
+/// The ID to give `rel`: the derived one, or a random one when it is taken.
+fn fresh_node_id(rel: &str, used: &mut std::collections::HashSet<String>) -> (String, bool) {
+    let derived = FolderLibrary::derived_node_id(rel);
+    if !used.contains(&derived) {
+        used.insert(derived.clone());
+        return (derived, false);
+    }
+    let id = random_node_id(used);
+    used.insert(id.clone());
+    (id, true)
+}
+
+fn random_node_id(used: &std::collections::HashSet<String>) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SALT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let salt = SALT.fetch_add(1, Ordering::Relaxed);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in now.to_le_bytes().iter().chain(salt.to_le_bytes().iter()) {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let id = format!("n{h:016x}");
+        if !used.contains(&id) {
+            return id;
+        }
+    }
+}
+
+/// Every folder below the root (without the 5000 that the "move to" picker
+/// stops at): a parent before its children, names in natural order.
+fn walk_dir_names(dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>, failed: &mut Vec<String>) {
+    if depth > MAX_DIR_DEPTH {
+        return;
+    }
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            failed.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with('.') && !is_assets_dir(n))
+        .collect();
+    names.sort_by(|a, b| natural_cmp(a, b));
+    for name in names {
+        let child = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        out.push(child.clone());
+        walk_dir_names(&dir.join(&name), &child, depth + 1, out, failed);
+    }
 }
 
 fn find_list_item_idx(list: &[serde_json::Value], name: &str) -> Option<usize> {
@@ -2965,6 +3340,165 @@ mod tests {
         let html = two.html.unwrap_or_default();
         assert!(html.contains("head h1") && !html.contains("# 标题"), "{html}");
         assert!(lib.article("../x", None).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn writable(d: &Path) -> FolderLibrary {
+        FolderLibrary::open(d, FolderFilter { exts: vec!["md".into()], max_mb: 0 })
+            .unwrap()
+            .with_writable(true)
+    }
+
+    #[test]
+    fn derived_node_ids_are_stable_and_normalised() {
+        let a = FolderLibrary::derived_node_id("甲/乙.md");
+        assert_eq!(a, FolderLibrary::derived_node_id("甲/乙.md"));
+        assert_ne!(a, FolderLibrary::derived_node_id("甲/丙.md"));
+        assert_eq!(a.len(), 17);
+        assert!(a.starts_with('n') && a[1..].bytes().all(|b| b.is_ascii_hexdigit()));
+        // NFC and NFD spellings of the same name give the same ID (macOS writes NFD)
+        let nfc = FolderLibrary::derived_node_id("caf\u{e9}.md");
+        let nfd = FolderLibrary::derived_node_id("cafe\u{301}.md");
+        assert_eq!(nfc, nfd);
+        // backslashes are the same as slashes
+        assert_eq!(FolderLibrary::derived_node_id("a\\b.md"), FolderLibrary::derived_node_id("a/b.md"));
+    }
+
+    #[test]
+    fn assigns_ids_to_every_node_and_keeps_the_order() {
+        let d = tmp("node-ids");
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("r.md"), "根").unwrap();
+        std::fs::write(d.join("a/x.md"), "一").unwrap();
+        std::fs::write(d.join("a/y.md"), "二").unwrap();
+        std::fs::write(d.join("a/b/z.md"), "三").unwrap();
+        // y was put first by hand; assigning must not push x above it
+        std::fs::write(d.join("a/.meta.json"), "{\"list\":[{\"name\":\"y.md\",\"title\":\"二之别名\"}]}").unwrap();
+        let lib = writable(&d);
+        let before: Vec<String> = lib.children("a").unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(before, vec!["b", "y.md", "x.md"]);
+
+        let r = lib.assign_node_ids(false).unwrap();
+        assert_eq!((r.nodes, r.present, r.assigned, r.random, r.replaced), (6, 0, 6, 0, 0));
+        assert_eq!(r.dirs, 3);
+        assert!(r.failed.is_empty());
+        assert_eq!(r.written, 3);
+
+        let after: Vec<String> = lib.children("a").unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(after, before, "the tree order must not change");
+        // the hand-made title is still there
+        let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(d.join("a/.meta.json")).unwrap()).unwrap();
+        assert_eq!(meta["list"][0]["title"], "二之别名");
+        assert!(meta["list"][0]["id"].as_str().unwrap().starts_with('n'));
+
+        // every node but the root has one, and they are all different
+        let mut ids = Vec::new();
+        for rel in ["a", "a/b", "r.md", "a/x.md", "a/y.md", "a/b/z.md"] {
+            ids.push(lib.stored_node_id(rel).unwrap_or_else(|| panic!("no id for {rel}")));
+        }
+        assert!(lib.stored_node_id("").is_none(), "the root uses the library id");
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(unique.len(), ids.len());
+        assert_eq!(ids[2], FolderLibrary::derived_node_id("r.md"));
+
+        // a second run finds everything and writes nothing
+        let again = lib.assign_node_ids(false).unwrap();
+        assert_eq!((again.nodes, again.present, again.assigned, again.written), (6, 6, 0, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_file_at_the_old_path_of_a_moved_one_gets_a_random_id() {
+        let d = tmp("node-id-move");
+        std::fs::create_dir_all(d.join("docs")).unwrap();
+        std::fs::write(d.join("docs/one.md"), "一").unwrap();
+        let lib = writable(&d);
+        lib.assign_node_ids(false).unwrap();
+        let old = lib.stored_node_id("docs/one.md").unwrap();
+        assert_eq!(old, FolderLibrary::derived_node_id("docs/one.md"));
+
+        assert_eq!(lib.rename("docs/one.md", "two").unwrap(), "docs/two.md");
+        assert_eq!(lib.stored_node_id("docs/two.md").as_deref(), Some(old.as_str()));
+
+        std::fs::write(d.join("docs/one.md"), "另一个人又拿来一篇同名的").unwrap();
+        let r = lib.assign_node_ids(false).unwrap();
+        assert_eq!((r.assigned, r.random), (1, 1));
+        let new = lib.stored_node_id("docs/one.md").unwrap();
+        assert_ne!(new, old);
+        assert_eq!(lib.stored_node_id("docs/two.md").as_deref(), Some(old.as_str()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ids_held_by_the_trash_stay_taken() {
+        let d = tmp("node-id-trash");
+        std::fs::write(d.join("a.md"), "一").unwrap();
+        let lib = writable(&d);
+        lib.assign_node_ids(false).unwrap();
+        let old = lib.stored_node_id("a.md").unwrap();
+        lib.delete("a.md").unwrap();
+        assert_eq!(lib.stored_node_id("a.md"), None);
+        std::fs::write(d.join("a.md"), "另一个").unwrap();
+        let r = lib.assign_node_ids(false).unwrap();
+        assert_eq!((r.assigned, r.random), (1, 1));
+        assert_ne!(lib.stored_node_id("a.md").unwrap(), old);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn duplicate_stored_ids_are_replaced_in_tree_order() {
+        let d = tmp("node-id-dup");
+        std::fs::write(d.join("a.md"), "一").unwrap();
+        std::fs::write(d.join("b.md"), "二").unwrap();
+        std::fs::write(
+            d.join(".meta.json"),
+            "{\"list\":[{\"name\":\"a.md\",\"id\":\"n0000000000000001\"},{\"name\":\"b.md\",\"id\":\"n0000000000000001\"}]}",
+        ).unwrap();
+        let lib = writable(&d);
+        let r = lib.assign_node_ids(false).unwrap();
+        assert_eq!((r.present, r.assigned, r.replaced), (1, 1, 1));
+        assert_eq!(lib.stored_node_id("a.md").as_deref(), Some("n0000000000000001"));
+        assert_eq!(lib.stored_node_id("b.md").unwrap(), FolderLibrary::derived_node_id("b.md"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_the_folders_named_get_ids_in_a_targeted_pass() {
+        let d = tmp("node-id-target");
+        std::fs::create_dir_all(d.join("甲")).unwrap();
+        std::fs::create_dir_all(d.join("乙")).unwrap();
+        std::fs::write(d.join("甲/a.md"), "一").unwrap();
+        std::fs::write(d.join("乙/b.md"), "二").unwrap();
+        let lib = writable(&d);
+
+        let r = lib.assign_node_ids_in(&["甲".into(), "甲/".into()], false).unwrap();
+        assert_eq!((r.dirs, r.assigned, r.written), (1, 2, 1));
+        assert_eq!(lib.stored_node_id("甲/a.md").unwrap(), FolderLibrary::derived_node_id("甲/a.md"));
+        assert!(lib.stored_node_id("甲").is_some());
+        // the other folder was not looked at
+        assert!(lib.stored_node_id("乙/b.md").is_none());
+        assert!(lib.stored_node_id("乙").is_none());
+        assert!(!d.join("乙/.meta.json").exists());
+
+        let r = lib.assign_node_ids_in(&["乙".into()], false).unwrap();
+        assert_eq!((r.assigned, r.written), (2, 1));
+        assert!(lib.stored_node_id("乙/b.md").is_some());
+        // nothing left in either
+        assert_eq!(lib.assign_node_ids_in(&["甲".into(), "乙".into()], false).unwrap().assigned, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_dry_run_and_a_read_only_library_write_nothing() {
+        let d = tmp("node-id-dry");
+        std::fs::write(d.join("a.md"), "一").unwrap();
+        let lib = writable(&d);
+        let r = lib.assign_node_ids(true).unwrap();
+        assert_eq!((r.assigned, r.written), (1, 0));
+        assert!(!d.join(".meta.json").exists());
+        let read_only = FolderLibrary::open(&d, FolderFilter { exts: vec!["md".into()], max_mb: 0 }).unwrap();
+        assert!(read_only.assign_node_ids(false).is_err());
+        assert_eq!(read_only.assign_node_ids(true).unwrap().assigned, 1);
         let _ = std::fs::remove_dir_all(&d);
     }
 

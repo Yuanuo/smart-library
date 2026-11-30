@@ -285,10 +285,20 @@ struct IndexDoneDto {
 
 const FOLDER_SNAPSHOT_FILE: &str = "folder-snapshot.json";
 
+/// The format and meaning of `folder-snapshot.json`. Raised by the program when
+/// a release needs a different snapshot (a new field, a different way of
+/// measuring): an older snapshot then counts as missing, the library's index is
+/// rebuilt, and the rebuild writes the current one — the same idea as
+/// `search::INDEX_VERSION`. Node IDs are completed during that rebuild.
+pub(super) const SNAPSHOT_VERSION: u32 = 1;
+
 #[derive(Serialize, Deserialize, Default)]
 pub(super) struct FolderSnapshot {
+    #[serde(default)]
+    version: u32,
     files: HashMap<String, (u64, u64)>,
     /// Directory relative path ("" for library root) -> (size, mtime) of its `.meta.json`.
+    /// Every directory is recorded, also one with no indexed file under it.
     metas: HashMap<String, (u64, u64)>,
     #[serde(default)]
     properties: Option<std::collections::BTreeMap<String, Dims>>,
@@ -302,8 +312,6 @@ pub(super) fn folder_snapshot_map(
     overlay: &props::Overlay,
 ) -> FolderSnapshot {
     let mut file_map = HashMap::with_capacity(files.len());
-    let mut dirs = std::collections::BTreeSet::new();
-    dirs.insert(String::new());
     for file in files {
         let mtime = f
             .abs(&file.rel)
@@ -314,16 +322,9 @@ pub(super) fn folder_snapshot_map(
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         file_map.insert(file.rel.clone(), (file.size, mtime));
-        let mut cur = file.rel.as_str();
-        while let Some((dir, _)) = cur.rsplit_once('/') {
-            if !dirs.insert(dir.to_string()) {
-                break;
-            }
-            cur = dir;
-        }
     }
     let mut meta_map = HashMap::new();
-    for dir in dirs {
+    for dir in f.all_dirs() {
         let meta_path = if dir.is_empty() {
             f.root.join(folder::DIR_META_FILE)
         } else {
@@ -340,6 +341,7 @@ pub(super) fn folder_snapshot_map(
         }
     }
     FolderSnapshot {
+        version: SNAPSHOT_VERSION,
         files: file_map,
         metas: meta_map,
         properties: Some(overlay.folder_properties()),
@@ -384,6 +386,10 @@ fn changed_meta_dirs(old: &FolderSnapshot, cur: &FolderSnapshot) -> Vec<String> 
         }
     }
     dirs
+}
+
+fn parent_dir(file_rel: &str) -> &str {
+    file_rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("")
 }
 
 fn file_in_dir(file_rel: &str, dir: &str) -> bool {
@@ -498,6 +504,11 @@ pub(super) fn sync_folder_meta_only(
     let Ok(f) = state.folder(lib) else { return };
     let Ok(overlay) = index_overlay(state, lib) else { return };
     let all_files = f.files();
+    // the index already has this version: nothing to advance (a node ID write
+    // that reached the index before this call must not cause another pass)
+    if SearchIndex::data_version(&dir).as_deref() == Some(f.fingerprint(&all_files).as_str()) {
+        return;
+    }
     let cur_snap = folder_snapshot_map(&f, &all_files, &overlay);
     let mut advanced_any = false;
     for (meta_dir, &prev_disk) in pre_stamps {
@@ -528,9 +539,26 @@ pub(super) fn sync_folder_meta_only(
     }
 }
 
+/// The library has a snapshot this program can use (same `SNAPSHOT_VERSION`).
+pub(super) fn snapshot_is_current(state: &AppState, lib: &Library) -> bool {
+    load_folder_snapshot(&state.index_dir(&lib.id)).is_some()
+}
+
 fn load_folder_snapshot(index_dir: &Path) -> Option<FolderSnapshot> {
     let bytes = std::fs::read(index_dir.join(FOLDER_SNAPSHOT_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let snap: FolderSnapshot = serde_json::from_slice(&bytes).ok()?;
+    // a snapshot of another format is no reference point: rebuild instead
+    (snap.version == SNAPSHOT_VERSION).then_some(snap)
+}
+
+/// The snapshot file is there but this program cannot use it (another format,
+/// or damaged): the index is rebuilt, and the rebuild completes node IDs too.
+fn snapshot_is_outdated(index_dir: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(index_dir.join(FOLDER_SNAPSHOT_FILE)) else { return false };
+    match serde_json::from_slice::<FolderSnapshot>(&bytes) {
+        Ok(snap) => snap.version != SNAPSHOT_VERSION,
+        Err(_) => true,
+    }
 }
 
 #[derive(Serialize)]
@@ -541,6 +569,8 @@ pub struct FolderChangeDto {
     modified: usize,
     removed: usize,
     has_snapshot: bool,
+    /// the snapshot is of another format (`SNAPSHOT_VERSION`): rebuild
+    outdated: bool,
 }
 
 /// Check all indexed local folder libraries for external file changes (add/modify/delete or `.meta.json`).
@@ -567,19 +597,47 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
                 continue;
             }
             let dir = state.index_dir(&l.id);
-            // Flush any pending in-app edits first so their fingerprint matches the index
-            state.flush_dirty(std::slice::from_ref(&l));
-            let indexed_ver = SearchIndex::data_version(&dir);
             let Ok(f) = state.folder(&l) else { continue };
             let files = f.files();
+            // Two things need an ID pass before anything is indexed or counted:
+            // files that are not in the snapshot (added outside the program, or
+            // in it since the last index), and a `.meta.json` that is no longer
+            // the one the snapshot recorded (an external edit such as a git
+            // merge may have dropped IDs from some or all entries). Modified
+            // and deleted files keep their ID. Only the folders those two point
+            // at are read, not the whole library; a whole-library pass runs
+            // once at startup.
+            let mut old_snapshot = load_folder_snapshot(&dir);
+            if l.writable {
+                let mut targets: Vec<String> = Vec::new();
+                if let Some(snap) = &old_snapshot {
+                    for file in files.iter().filter(|file| !snap.files.contains_key(&file.rel)) {
+                        targets.push(parent_dir(&file.rel).to_string());
+                    }
+                    for (meta_dir, &stamp) in &snap.metas {
+                        if meta_file_stamp(&f.root, meta_dir) != Some(stamp) {
+                            targets.push(meta_dir.clone());
+                        }
+                    }
+                }
+                if !targets.is_empty() && super::assign_folder_node_ids_in(state.inner(), &l, &targets) {
+                    // The write touched `.meta.json`; the metadata-only sync
+                    // recorded the new stamps in the snapshot, so read it again
+                    // and those folders are not counted as metadata changes.
+                    old_snapshot = load_folder_snapshot(&dir);
+                }
+            }
+            // Flush any pending in-app edits before comparing with the index
+            state.flush_dirty(std::slice::from_ref(&l));
             let cur_ver = f.fingerprint(&files);
+            let indexed_ver = SearchIndex::data_version(&dir);
             let overlay = state.props.overlay(&l.id)?;
-            let old_snapshot = load_folder_snapshot(&dir);
             let properties = overlay.folder_properties();
             let props_changed = old_snapshot
                 .as_ref()
                 .is_some_and(|snap| !changed_property_paths(snap.properties.as_ref(), &properties).is_empty());
-            if indexed_ver.as_deref() != Some(cur_ver.as_str()) || props_changed {
+            let outdated = snapshot_is_outdated(&dir);
+            if outdated || indexed_ver.as_deref() != Some(cur_ver.as_str()) || props_changed {
                 let (added, modified, removed, has_snapshot) = match old_snapshot {
                     Some(old) => {
                         let cur = folder_snapshot_map(&f, &files, &overlay);
@@ -601,6 +659,7 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
                     modified,
                     removed,
                     has_snapshot,
+                    outdated,
                 });
             }
         }
@@ -659,9 +718,9 @@ pub async fn build_index(
         let source = IndexSource::open(&state, &l)?;
         let zim_stamp = if matches!(&source, IndexSource::Zim(_)) { zim_version(&l.source)? } else { String::new() };
         let overlay = index_overlay(&state, &l)?;
-        Ok((source, zim_stamp, overlay, l.title))
+        Ok((source, zim_stamp, overlay, l.title, l.writable))
     })();
-    let (source, zim_stamp, overlay, lib_title) = match setup {
+    let (source, zim_stamp, overlay, lib_title, lib_writable) = match setup {
         Ok(setup) => setup,
         Err(e) => {
             state.building.lock().unwrap().remove(&lib);
@@ -676,6 +735,15 @@ pub async fn build_index(
     state.indexes.write().unwrap().remove(&lib);
     std::thread::spawn(move || {
         let result = (|| -> Result<String, String> {
+            // The same normalisation the focus check does, for a build started
+            // directly (a manual rebuild): every node has its ID before this
+            // build takes the fingerprint it stores, so an ID write can never
+            // look like an external change right after the build.
+            if lib_writable {
+                if let IndexSource::Folder(f) = &source {
+                    let _ = f.assign_node_ids(false);
+                }
+            }
             let app2 = app.clone();
             let lib2 = lib.clone();
             let progress = move |done, total| {
@@ -1164,4 +1232,117 @@ pub async fn props_set(
         let _ = app.emit("index-done", done);
     });
     Ok(PropsSaved { updating: 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_files_id_is_not_counted_as_a_metadata_change() {
+        let tmp = std::env::temp_dir().join(format!("sl_index_added_id_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(root.join("专题")).unwrap();
+        std::fs::write(root.join("专题/甲.md"), "一").unwrap();
+        std::fs::write(root.join("专题/乙.md"), "二").unwrap();
+        let lib = Library {
+            id: "folder-added".into(),
+            kind: "folder".into(),
+            title: "新增文件".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: true,
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        state.libraries.write().unwrap().push(lib.clone());
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let dir = state.index_dir(&lib.id);
+        let overlay = props::Overlay::default();
+        smart_library_core::search::build_index(
+            &dir, serde_json::json!({"data_version": f.fingerprint(&files)}), files.len(),
+            f.docs(&files), &overlay, |_, _| {},
+        ).unwrap();
+        save_folder_snapshot(&dir, &folder_snapshot_map(&f, &files, &overlay));
+
+        // a file added outside the program
+        std::fs::write(root.join("专题/丙.md"), "三").unwrap();
+        let files = f.files();
+        let old = load_folder_snapshot(&dir).unwrap();
+        assert!(files.iter().any(|file| !old.files.contains_key(&file.rel)));
+        assert!(super::super::assign_folder_node_ids(&state, &lib));
+
+        // the check reads the snapshot again: the ID write is not a metadata change
+        let old = load_folder_snapshot(&dir).unwrap();
+        let cur = folder_snapshot_map(&f, &files, &overlay);
+        let delta = FolderDelta::between(&old, &cur);
+        assert_eq!(delta.added.len(), 1);
+        assert!(delta.added.contains("专题/丙.md"));
+        assert!(delta.metadata.is_empty(), "{:?}", delta.metadata);
+        assert!(delta.modified.is_empty());
+        assert!(delta.removed.is_empty());
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod lost_id_tests {
+    use super::*;
+
+    #[test]
+    fn ids_lost_to_an_external_meta_edit_are_detected_and_given_back() {
+        let tmp = std::env::temp_dir().join(format!("sl_index_lost_id_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(root.join("专题")).unwrap();
+        std::fs::write(root.join("专题/甲.md"), "一").unwrap();
+        std::fs::write(root.join("专题/乙.md"), "二").unwrap();
+        let lib = Library {
+            id: "folder-lost-id".into(),
+            kind: "folder".into(),
+            title: "ID 丢失".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: true,
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        state.libraries.write().unwrap().push(lib.clone());
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let dir = state.index_dir(&lib.id);
+        let overlay = props::Overlay::default();
+        smart_library_core::search::build_index(
+            &dir, serde_json::json!({"data_version": f.fingerprint(&files)}), files.len(),
+            f.docs(&files), &overlay, |_, _| {},
+        ).unwrap();
+        save_folder_snapshot(&dir, &folder_snapshot_map(&f, &files, &overlay));
+        assert!(super::super::assign_folder_node_ids(&state, &lib));
+        let changed = |snap: &FolderSnapshot| {
+            snap.metas.iter().any(|(meta_dir, &stamp)| meta_file_stamp(&f.root, meta_dir) != Some(stamp))
+        };
+        let snap = load_folder_snapshot(&dir).unwrap();
+        assert!(!changed(&snap), "our own write is recorded in the snapshot");
+
+        // a git merge or another tool rewrites the file without the IDs
+        std::fs::write(
+            root.join("专题/.meta.json"),
+            "{\"list\":[{\"name\":\"甲.md\"},{\"name\":\"乙.md\"}]}",
+        ).unwrap();
+        let snap = load_folder_snapshot(&dir).unwrap();
+        assert!(changed(&snap));
+
+        assert!(super::super::assign_folder_node_ids(&state, &lib));
+        assert_eq!(f.stored_node_id("专题/甲.md").unwrap(), FolderLibrary::derived_node_id("专题/甲.md"));
+        assert!(f.stored_node_id("专题").is_some(), "the folder's own ID comes back too");
+        // the next pass has nothing left to write
+        assert!(!super::super::assign_folder_node_ids(&state, &lib));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

@@ -899,7 +899,11 @@
           if (c.removed > 0) parts.push(`删除 ${c.removed} 篇`);
         }
         const detail = parts.length ? `（${parts.join("、")}）` : "";
-        onnotice?.(`检测到「${c.title}」外部更新${detail}，正在更新索引…`);
+        onnotice?.(
+          c.outdated
+            ? `「${c.title}」的索引数据格式已更新，正在重建索引…`
+            : `检测到「${c.title}」外部更新${detail}，正在更新索引…`,
+        );
         onindex?.(c.lib, true);
       }
     } catch {}

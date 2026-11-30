@@ -122,6 +122,24 @@ fn main() {
                 let _ = main_win.set_focus();
             }
             app.manage(state);
+            // Once at startup: normalise local read-write folders (node IDs)
+            // and keep this computer's private files out of their git
+            // repository. The index snapshot is the reference (a whole-library
+            // scan only when there is none); the focus check does the same
+            // once the window is up.
+            let ids_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                let Some(state) = ids_handle.try_state::<AppState>() else { return };
+                for l in state.writable_folder_libraries() {
+                    // a build that is running gives the IDs itself, before it
+                    // takes the fingerprint it stores
+                    if state.is_building(&l.id) {
+                        continue;
+                    }
+                    commands::startup_writable_folder(state.inner(), &l);
+                }
+            });
             let mcp = mcp_server::init_and_start(app.handle(), &config_dir);
             app.manage(mcp);
             // pictures no note has referred to for 24 hours: look every few hours

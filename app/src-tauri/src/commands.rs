@@ -258,6 +258,22 @@ impl AppState {
             .ok_or_else(|| format!("没有这个知识库：{}", id))
     }
 
+    /// An index of this library is being built right now.
+    pub(crate) fn is_building(&self, id: &str) -> bool {
+        self.building.lock().unwrap().contains(id)
+    }
+
+    /// The local folders this program may write to (the startup node-ID pass).
+    pub(crate) fn writable_folder_libraries(&self) -> Vec<Library> {
+        self.libraries
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|l| l.kind == "folder" && l.writable && l.remote.is_empty())
+            .cloned()
+            .collect()
+    }
+
     pub fn saved_window_state(&self) -> Option<WindowState> {
         self.window_state.lock().unwrap().clone()
     }
@@ -1676,7 +1692,7 @@ pub async fn add_folder(
     if exts.is_empty() {
         return Err("请至少填写一种文件后缀".into());
     }
-    {
+    let new_id = {
         let mut libs = state.libraries.write().unwrap();
         let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
         if let Some(c) = folder::conflict(&existing, &canon) {
@@ -1696,7 +1712,7 @@ pub async fn add_folder(
             .unwrap_or_else(|| default_name.clone());
         let custom_title = requested_title.is_some_and(|t| t != default_name && meta.title.as_deref() != Some(t));
         libs.push(Library {
-            id,
+            id: id.clone(),
             kind: "folder".into(),
             title: chosen_title,
             source: canon,
@@ -1708,8 +1724,12 @@ pub async fn add_folder(
             custom_title,
             ..Default::default()
         });
-    }
+        id
+    };
     state.save_registry()?;
+    if let Ok(l) = state.library(&new_id) {
+        prepare_writable_folder(&state, &l);
+    }
     Ok(status_of(&state))
 }
 
@@ -1813,6 +1833,78 @@ fn check_dir_writable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Give every node of a read-write folder library an ID of its own in
+/// `.meta.json` (the design-spec's "node IDs"): derived from its path when it
+/// has none, random when that value is taken. Nothing else changes; the
+/// folders it writes are handed to the index as a metadata-only change so the
+/// conversion does not look like an external edit. Returns whether anything
+/// was written.
+fn assign_folder_node_ids(state: &AppState, l: &Library) -> bool {
+    if l.kind != "folder" || !l.writable {
+        return false;
+    }
+    let filter = folder::FolderFilter { exts: l.exts.clone(), max_mb: l.max_mb };
+    let Ok(f) = FolderLibrary::open(Path::new(&l.source), filter).map(|f| f.with_writable(true)) else {
+        return false;
+    };
+    let dirs = f.all_dirs();
+    let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let pre = index_cmds::capture_meta_stamps(state, l, &refs);
+    if f.assign_node_ids(false).is_ok_and(|r| r.assigned > 0) {
+        index_cmds::sync_folder_meta_only(state, l, &pre);
+        true
+    } else {
+        false
+    }
+}
+
+/// The same for the folders the focus check found affected (new or lost IDs):
+/// only those `.meta.json` files are read, not the whole library.
+fn assign_folder_node_ids_in(state: &AppState, l: &Library, dirs: &[String]) -> bool {
+    if l.kind != "folder" || !l.writable || dirs.is_empty() {
+        return false;
+    }
+    let filter = folder::FolderFilter { exts: l.exts.clone(), max_mb: l.max_mb };
+    let Ok(f) = FolderLibrary::open(Path::new(&l.source), filter).map(|f| f.with_writable(true)) else {
+        return false;
+    };
+    let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let pre = index_cmds::capture_meta_stamps(state, l, &refs);
+    if f.assign_node_ids_in(dirs, false).is_ok_and(|r| r.assigned > 0) {
+        index_cmds::sync_folder_meta_only(state, l, &pre);
+        true
+    } else {
+        false
+    }
+}
+
+/// The once-per-launch job for read-write folders. A usable `folder-snapshot.json`
+/// (current `SNAPSHOT_VERSION`) is the reference: the focus check finds what
+/// changed while the program was closed. Without one — never indexed, or a
+/// snapshot of an older format that a rebuild is about to replace — there is no
+/// reference point, so the whole library gets one node-ID pass. Also keeps this
+/// computer's private files out of the git repository the folder belongs to.
+pub(crate) fn startup_writable_folder(state: &AppState, l: &Library) {
+    if l.kind != "folder" || !l.writable || !l.remote.is_empty() {
+        return;
+    }
+    if !index_cmds::snapshot_is_current(state, l) {
+        assign_folder_node_ids(state, l);
+    }
+    git_cmds::ensure_private_gitignore(state, &l.source);
+}
+
+/// A folder library that just became read-write: give every node an ID of its
+/// own (a full pass — there may be no snapshot to rely on), and keep this
+/// computer's private files out of the git repository it belongs to.
+pub(crate) fn prepare_writable_folder(state: &AppState, l: &Library) {
+    if l.kind != "folder" || !l.writable || !l.remote.is_empty() {
+        return;
+    }
+    assign_folder_node_ids(state, l);
+    git_cmds::ensure_private_gitignore(state, &l.source);
+}
+
 /// Switch a folder library between read-only and read-write mode (the window
 /// has asked the user to accept the rules before going to read-write).
 #[tauri::command]
@@ -1843,6 +1935,13 @@ pub async fn set_folder_writable(id: String, writable: bool, state: State<'_, Ap
     state.titles.write().unwrap().remove(&id);
     state.stamps.lock().unwrap().retain(|k, _| !k.starts_with(&format!("{}|", id)));
     state.save_registry()?;
+    if writable {
+        // one-time: every node gets its ID now, so renaming, moving, sharing
+        // or a later `.meta.json` restored from a backup keeps the same value
+        if let Ok(l) = state.library(&id) {
+            prepare_writable_folder(&state, &l);
+        }
+    }
     Ok(status_of(&state))
 }
 
@@ -5559,6 +5658,9 @@ pub struct PropsDto {
     tags: Vec<String>,
     /// other names (found by the title quick search)
     aliases: Vec<String>,
+    /// a folder library node's own ID from `.meta.json` (None for other
+    /// libraries, the root, and nodes that have not been given one yet)
+    node_id: Option<String>,
 }
 
 /// The values the data gives a node, as facets say.
@@ -5655,11 +5757,17 @@ pub async fn props_get(lib: String, book_id: Option<String>, path: String, state
     for (k, v) in state.props.get(&lib, book_id.as_deref(), &path)? {
         own.insert(k, v);
     }
+    let node_id = if l.kind == "folder" && !path.is_empty() {
+        state.folder(&l).ok().and_then(|f| f.stored_node_id(&path))
+    } else {
+        None
+    };
     Ok(PropsDto {
         own,
         derived,
         tags: state.marks.node_tags(&lib, book_id.as_deref(), &path).unwrap_or_default(),
         aliases: state.folder_node_aliases(&l, book_id.as_deref(), &path),
+        node_id,
     })
 }
 
@@ -6420,10 +6528,11 @@ mod library_id_tests {
             &dir, serde_json::json!({"data_version": folder.fingerprint(&files)}), files.len(),
             folder.docs(&files), &props::Overlay::default(), |_, _| {},
         ).unwrap();
-        // Write a legacy folder-snapshot.json with no `properties` field.
+        // A snapshot of the current format without the `properties` field
+        // (older writers): still read, treated as "no properties yet".
         std::fs::write(
             dir.join("folder-snapshot.json"),
-            serde_json::to_vec(&serde_json::json!({ "files": { "a.md": [12, 0] }, "metas": {} })).unwrap(),
+            serde_json::to_vec(&serde_json::json!({ "version": 1, "files": { "a.md": [12, 0] }, "metas": {} })).unwrap(),
         ).unwrap();
 
         state.queue_folder_property_changes(&lib, &folder).unwrap();
@@ -6487,6 +6596,105 @@ mod library_id_tests {
         assert_eq!(result.hits[0].path, "专题/文章.md");
         drop(state);
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn going_read_write_gives_every_node_an_id_without_making_the_index_stale() {
+        let tmp = std::env::temp_dir().join(format!("sl_node_ids_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(root.join("专题")).unwrap();
+        std::fs::write(root.join("专题/文章.md"), "正文").unwrap();
+        std::fs::write(root.join("另一篇.md"), "正文").unwrap();
+        let lib = Library {
+            id: "folder-ids".into(),
+            kind: "folder".into(),
+            title: "节点 ID".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: true,
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        state.libraries.write().unwrap().push(lib.clone());
+        // the index as it is before any node ID exists
+        let folder = state.folder(&lib).unwrap();
+        let files = folder.files();
+        let dir = state.index_dir(&lib.id);
+        let overlay = props::Overlay::default();
+        let before = folder.fingerprint(&files);
+        smart_library_core::search::build_index(
+            &dir, serde_json::json!({"data_version": before}), files.len(),
+            folder.docs(&files), &overlay, |_, _| {},
+        ).unwrap();
+        save_folder_snapshot(&dir, &folder_snapshot_map(&folder, &files, &overlay));
+
+        super::prepare_writable_folder(&state, &lib);
+
+        assert!(folder.stored_node_id("专题").is_some());
+        assert!(folder.stored_node_id("专题/文章.md").is_some());
+        assert_eq!(folder.stored_node_id("另一篇.md").unwrap(), FolderLibrary::derived_node_id("另一篇.md"));
+        // only `.meta.json` changed: the index is current, not stale
+        let files = folder.files();
+        assert_eq!(SearchIndex::data_version(&dir).as_deref(), Some(folder.fingerprint(&files).as_str()));
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn startup_walks_the_library_only_without_a_usable_snapshot() {
+        let tmp = std::env::temp_dir().join(format!("sl_node_ids_startup_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(root.join("专题")).unwrap();
+        std::fs::create_dir_all(root.join("空")).unwrap(); // no file anywhere below it
+        std::fs::write(root.join("专题/文章.md"), "正文").unwrap();
+        let lib = Library {
+            id: "folder-startup-ids".into(),
+            kind: "folder".into(),
+            title: "启动补齐".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: true,
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        state.libraries.write().unwrap().push(lib.clone());
+        let folder = state.folder(&lib).unwrap();
+        let dir = state.index_dir(&lib.id);
+        let overlay = props::Overlay::default();
+
+        // no snapshot at all: one whole-library pass
+        assert!(!super::index_cmds::snapshot_is_current(&state, &lib));
+        super::startup_writable_folder(&state, &lib);
+        assert!(folder.stored_node_id("专题/文章.md").is_some());
+        assert!(folder.stored_node_id("空").is_some());
+
+        // a snapshot of the current format the rebuild would write; it now
+        // records every folder, also the empty subtree
+        std::fs::create_dir_all(&dir).unwrap();
+        save_folder_snapshot(&dir, &folder_snapshot_map(&folder, &folder.files(), &overlay));
+        assert!(super::index_cmds::snapshot_is_current(&state, &lib));
+        let text = std::fs::read_to_string(dir.join("folder-snapshot.json")).unwrap();
+        assert!(text.contains("\"空\""), "every folder is recorded: {text}");
+
+        // with a usable snapshot startup does not walk the library: an ID the
+        // external edit dropped is left to the focus check, which targets the
+        // folder whose `.meta.json` stamp no longer matches
+        std::fs::remove_file(root.join("空/.meta.json")).unwrap();
+        assert!(folder.stored_node_id("空").is_none());
+        super::startup_writable_folder(&state, &lib);
+        assert!(folder.stored_node_id("空").is_none());
+        assert!(super::assign_folder_node_ids_in(&state, &lib, &["空".to_string()]));
+        assert!(folder.stored_node_id("空").is_some());
+
+        // a snapshot of an older format is no reference point either
+        std::fs::write(dir.join("folder-snapshot.json"), "{\"files\":{},\"metas\":{}}").unwrap();
+        assert!(!super::index_cmds::snapshot_is_current(&state, &lib));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

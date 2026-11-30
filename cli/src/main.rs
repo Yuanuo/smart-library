@@ -27,6 +27,10 @@ fn usage() {
   smart-library index <bookcase.zip|dir> [--index DIR] [--tree <id of an HTML tree, e.g. longzang>]
   smart-library search <bookcase.zip|dir> <query> [--phrase] [--scope bulei/阿含部類 ...] [--page N] [--limit N]
                        [--index DIR]     (an empty query lists everything)
+  smart-library ids   <folder> [--dry-run] [--exts md,txt] [--max-mb N]
+      gives every node without one an ID in its .meta.json (derived from the
+      path; a random value when the derived one is already taken)
+
   smart-library zim-info <file.zim> [entry number]
   smart-library zim-index <file.zim> <empty index directory>
   smart-library zim-search <file.zim> <index directory> <query>
@@ -120,6 +124,13 @@ fn main() {
     }
     if cmd == "dict" {
         if let Err(e) = run_dict(&args[2..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cmd == "ids" {
+        if let Err(e) = run_ids(&args[2..]) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
@@ -247,6 +258,39 @@ const DEFAULT_INDEX: &str = "app_data/repos/cbeta/index";
 
 fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
     args.iter().position(|a| a == name).and_then(|p| args.get(p + 1)).map(|s| s.as_str())
+}
+
+/// `ids <folder> [--dry-run] [--exts md,txt] [--max-mb N]`: give every node
+/// without one an ID in its `.meta.json`.
+fn run_ids(args: &[String]) -> Result<(), String> {
+    let dir = args.first().filter(|a| !a.starts_with("--")).ok_or("usage: ids <folder> [--dry-run] [--exts md,txt]")?;
+    let dry = args.iter().any(|a| a == "--dry-run");
+    let mut filter = smart_library_core::folder::FolderFilter::default();
+    if let Some(exts) = flag_value(args, "--exts") {
+        filter.exts = smart_library_core::folder::FolderFilter::parse_exts(exts);
+        if filter.exts.is_empty() {
+            return Err("--exts needs at least one suffix".into());
+        }
+    }
+    if let Some(mb) = flag_value(args, "--max-mb") {
+        filter.max_mb = mb.parse().map_err(|_| "--max-mb must be a number".to_string())?;
+    }
+    let lib = smart_library_core::folder::FolderLibrary::open(Path::new(dir), filter)
+        .map_err(|e| e.to_string())?
+        .with_writable(true);
+    let r = lib.assign_node_ids(dry)?;
+    println!("directories: {}, nodes: {}", r.dirs, r.nodes);
+    println!("with an id already: {}", r.present);
+    println!("assigned: {} (random {}, replaced duplicates {})", r.assigned, r.random, r.replaced);
+    if dry {
+        println!("dry run: {} .meta.json would be written, nothing was", r.dirs_to_write.len());
+    } else {
+        println!("written: {} .meta.json", r.written);
+    }
+    for e in &r.failed {
+        eprintln!("failed: {e}");
+    }
+    Ok(())
 }
 
 fn run_dict(args: &[String]) -> Result<(), String> {

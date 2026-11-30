@@ -900,6 +900,79 @@ fn parse_porcelain_changes(stdout: &str) -> (Vec<LocalGitChange>, bool) {
     (changes, has_conflicts)
 }
 
+/// What a shared repository keeps to this computer: the marks and properties
+/// mirrored into `.smart-library/meta.json`, the trash, and half-written
+/// temporary files. The per-directory `.meta.json` is deliberately **not**
+/// here: it carries node IDs and is the data that travels with the folder.
+const PRIVATE_IGNORES: &[&str] = &[
+    ".smart-library/meta.json",
+    ".smart-library/trash*",
+    ".smart-library/.*.tmp",
+    "..meta.json.*.tmp",
+];
+
+/// Add [`PRIVATE_IGNORES`] to a local git repository's `.gitignore`, and take
+/// the paths that are already tracked out of the index (the files stay on
+/// disk). Called when a folder library becomes read-write; best effort.
+pub(super) fn ensure_private_gitignore(state: &AppState, dir: &str) {
+    let root = Path::new(dir);
+    if !root.join(".git").exists() {
+        return;
+    }
+    let path = root.join(".gitignore");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let listed = |p: &str| {
+        old.lines().any(|l| {
+            let l = l.trim().trim_end_matches('/');
+            l == p.trim_end_matches('/') || l.strip_prefix('/') == Some(p.trim_end_matches('/'))
+        })
+    };
+    let missing: Vec<&str> = PRIVATE_IGNORES.iter().copied().filter(|p| !listed(p)).collect();
+    if !missing.is_empty() {
+        let mut text = old;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if !text.contains("# Smart Library") {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str("# Smart Library：本机的个人数据与回收站，不随仓库共享\n");
+        }
+        for p in missing {
+            text.push_str(p);
+            text.push('\n');
+        }
+        let _ = std::fs::write(&path, text);
+    }
+    // `.gitignore` has no effect on a file that is already tracked: those are
+    // taken out of the index once, so the next commit stops sharing them.
+    let Some((git, _)) = resolve_git(state.config_dir()) else { return };
+    let tracked = new_cmd(&git)
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "-z", "--", ".smart-library/meta.json", ".smart-library/trash", ".smart-library/trash.json"])
+        .output();
+    let Ok(tracked) = tracked else { return };
+    if !tracked.status.success() {
+        return;
+    }
+    let names: Vec<&str> = std::str::from_utf8(&tracked.stdout)
+        .unwrap_or("")
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let mut cmd = new_cmd(&git);
+    cmd.arg("-C").arg(dir).args(["rm", "--cached", "-r", "--quiet", "--"]);
+    for name in names {
+        cmd.arg(name);
+    }
+    let _ = cmd.output();
+}
+
 fn require_local_git_lib(state: &AppState, id: &str, need_writable: bool) -> Result<Library, String> {
     let lib = state.library(id)?;
     if lib.kind != "folder" || !lib.remote.is_empty() {
@@ -1221,6 +1294,40 @@ mod tests {
 
     fn find_git() -> Option<String> {
         resolve_git(Path::new(".")).map(|(p, _)| p)
+    }
+
+    #[test]
+    fn private_files_are_ignored_and_untracked_but_stay_on_disk() {
+        let Some(git) = find_git() else { return };
+        let dir = temp_dir("private-ignore");
+        run_git(&git, &dir, &["init", "-b", "main"]);
+        std::fs::write(dir.join("note.md"), "v1").unwrap();
+        std::fs::create_dir_all(dir.join(".smart-library/trash")).unwrap();
+        std::fs::write(dir.join(".smart-library/meta.json"), "{\"marks\": []}").unwrap();
+        std::fs::write(dir.join(".smart-library/trash/old.md"), "x").unwrap();
+        run_git(&git, &dir, &["add", "-A"]);
+
+        let cfg = temp_dir("private-ignore-cfg");
+        let state = AppState::new(cfg.clone(), cfg.join("data"));
+        ensure_private_gitignore(&state, &dir.to_string_lossy());
+
+        let ignore = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert!(ignore.contains(".smart-library/meta.json"), "{ignore}");
+        assert!(ignore.contains(".smart-library/trash*"), "{ignore}");
+        assert!(dir.join(".smart-library/meta.json").exists(), "the file itself must stay");
+        let listed = new_cmd(&git).arg("-C").arg(&dir).args(["ls-files"]).output().unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        assert!(!listed.contains(".smart-library/meta.json"), "{listed}");
+        assert!(!listed.contains("trash"), "{listed}");
+        assert!(listed.contains("note.md"), "{listed}");
+
+        // running it again adds nothing
+        let before = std::fs::read_to_string(dir.join(".gitignore")).unwrap();
+        ensure_private_gitignore(&state, &dir.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(dir.join(".gitignore")).unwrap(), before);
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&cfg).unwrap();
     }
 
     #[test]
