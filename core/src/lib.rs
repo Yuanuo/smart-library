@@ -32,6 +32,7 @@ pub mod marks;
 pub mod markdown;
 pub mod markup;
 pub mod nav;
+pub mod node_id;
 pub mod notes;
 pub mod pinyin;
 pub mod props;

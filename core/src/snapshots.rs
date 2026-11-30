@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
 
+pub const SCHEMA_VERSION: u32 = 1;
+
 pub struct SnapshotStore {
     conn: Mutex<Connection>,
 }
@@ -100,6 +102,75 @@ impl SnapshotStore {
         )
         .map_err(err)?;
         Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub fn user_version(&self) -> Result<u32, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).map_err(err)
+    }
+
+    pub fn set_user_version(&self, v: u32) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = {v};")).map_err(err)
+    }
+
+    /// Re-associate non-deleted document snapshots from `old_id` to `new_id`.
+    pub fn rekey_node_id(&self, lib: &str, old_id: &str, new_id: &str) -> Result<usize, String> {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return Ok(0);
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE snapshots SET doc_id = ?3 WHERE lib = ?1 AND doc_id = ?2 AND kind != 'deleted'",
+            params![lib, old_id, new_id],
+        )
+        .map_err(err)
+    }
+
+    /// Migrate legacy path-keyed `doc_id`s (non-deleted snapshots) to `node_id`.
+    pub fn migrate_to_node_ids(
+        &self,
+        only_lib: Option<&str>,
+        resolver: impl Fn(&str, Option<&str>, &str) -> Option<String>,
+    ) -> Result<usize, String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        let rows: Vec<(String, String)> = {
+            let mut st = if only_lib.is_some() {
+                tx.prepare("SELECT DISTINCT lib, doc_id FROM snapshots WHERE kind != 'deleted' AND lib = ?1")
+                    .map_err(err)?
+            } else {
+                tx.prepare("SELECT DISTINCT lib, doc_id FROM snapshots WHERE kind != 'deleted'")
+                    .map_err(err)?
+            };
+            let mapper = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+            if let Some(lib) = only_lib {
+                st.query_map(params![lib], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            } else {
+                st.query_map([], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            }
+        };
+        let mut updated = 0usize;
+        for (lib, doc_id) in rows {
+            let Some(nid) = resolver(&lib, None, &doc_id).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if nid == doc_id {
+                continue;
+            }
+            updated += tx
+                .execute(
+                    "UPDATE snapshots SET doc_id = ?3 WHERE lib = ?1 AND doc_id = ?2 AND kind != 'deleted'",
+                    params![lib, doc_id, nid],
+                )
+                .map_err(err)?;
+        }
+        if only_lib.is_none() {
+            tx.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(updated)
     }
 
     fn read_policy_locked(c: &Connection) -> Result<SnapshotPolicy, String> {

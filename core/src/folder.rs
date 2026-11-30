@@ -370,6 +370,104 @@ pub struct NodeIdReport {
     pub failed: Vec<String>,
 }
 
+/// One scanned node (file or folder) of a [`FolderLibrary`], used by
+/// [`crate::node_id::VirtualTree`] and [`FolderNodeIndex`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderNodeEntry {
+    pub rel: String,
+    pub is_dir: bool,
+    pub meta_id: Option<String>,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// In-memory bidirectional `node_id <-> rel` map for a writable folder library.
+#[derive(Debug, Clone, Default)]
+pub struct FolderNodeIndex {
+    id_to_rel: std::collections::HashMap<String, String>,
+    rel_to_id: std::collections::HashMap<String, String>,
+}
+
+impl FolderNodeIndex {
+    pub fn id_for_rel(&self, rel: &str) -> Option<&str> {
+        let norm = rel.replace('\\', "/");
+        let trimmed = norm.trim_matches('/');
+        self.rel_to_id.get(trimmed).map(String::as_str)
+    }
+
+    pub fn rel_for_id(&self, id: &str) -> Option<&str> {
+        self.id_to_rel.get(id).map(String::as_str)
+    }
+
+    pub fn upsert(&mut self, id: String, rel: String) {
+        let rel = rel.replace('\\', "/").trim_matches('/').to_string();
+        if let Some(old_rel) = self.id_to_rel.insert(id.clone(), rel.clone()) {
+            if old_rel != rel {
+                self.rel_to_id.remove(&old_rel);
+            }
+        }
+        if let Some(old_id) = self.rel_to_id.insert(rel, id.clone()) {
+            if old_id != id {
+                self.id_to_rel.remove(&old_id);
+            }
+        }
+    }
+
+    /// Update all entries at `from` or under `from/` to `to` / `to/`.
+    pub fn rekey_rel(&mut self, from: &str, to: &str) {
+        let from = from.replace('\\', "/").trim_matches('/').to_string();
+        let to = to.replace('\\', "/").trim_matches('/').to_string();
+        if from.is_empty() || from == to {
+            return;
+        }
+        let prefix = format!("{from}/");
+        let affected: Vec<(String, String)> = self
+            .id_to_rel
+            .iter()
+            .filter(|(_, r)| *r == &from || r.starts_with(&prefix))
+            .map(|(id, r)| {
+                let new_rel = if r == &from {
+                    to.clone()
+                } else {
+                    format!("{to}{}", &r[from.len()..])
+                };
+                (id.clone(), new_rel)
+            })
+            .collect();
+        for (id, new_rel) in affected {
+            self.upsert(id, new_rel);
+        }
+    }
+
+    /// Remove `rel` and everything beneath `rel/`.
+    pub fn remove_rel(&mut self, rel: &str) {
+        let rel = rel.replace('\\', "/").trim_matches('/').to_string();
+        if rel.is_empty() {
+            return;
+        }
+        let prefix = format!("{rel}/");
+        let ids: Vec<String> = self
+            .id_to_rel
+            .iter()
+            .filter(|(_, r)| *r == &rel || r.starts_with(&prefix))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(old_rel) = self.id_to_rel.remove(&id) {
+                self.rel_to_id.remove(&old_rel);
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.id_to_rel.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.id_to_rel.is_empty()
+    }
+}
+
 impl FolderLibrary {
     pub fn open(root: &Path, filter: FolderFilter) -> Result<FolderLibrary, String> {
         if !root.is_dir() {
@@ -736,6 +834,7 @@ impl FolderLibrary {
                 return Err(e);
             }
         }
+        let _ = self.assign_id_for_new_file(parent, &rel);
         Ok(rel)
     }
 
@@ -750,6 +849,7 @@ impl FolderLibrary {
         }
         let mut rel = parent.to_string();
         let mut made = false;
+        let mut created_dirs: Vec<String> = Vec::new();
         for part in parts {
             let dir = self.abs(&rel)?;
             if !dir.is_dir() {
@@ -764,6 +864,7 @@ impl FolderLibrary {
                 } else {
                     std::fs::create_dir(dir.join(&part)).map_err(|e| format!("{}: {}", part, e))?;
                     made = true;
+                    created_dirs.push(next.clone());
                 }
                 rel = next;
             } else {
@@ -780,11 +881,15 @@ impl FolderLibrary {
                 std::fs::create_dir(dir.join(&disk_name)).map_err(|e| format!("{}: {}", disk_name, e))?;
                 self.set_dir_meta_title(&next, Some(&part))?;
                 made = true;
+                created_dirs.push(next.clone());
                 rel = next;
             }
         }
         if !made {
             return Err(format!("这里已经有叫「{}」的文件夹", path.trim()));
+        }
+        if !created_dirs.is_empty() {
+            let _ = self.assign_node_ids_in(&created_dirs, false);
         }
         Ok(rel)
     }
@@ -960,6 +1065,146 @@ impl FolderLibrary {
         let list = meta.get("list")?.as_array()?;
         let idx = find_list_item_idx(list, name)?;
         list[idx].as_object().and_then(json_id)
+    }
+
+    /// Scan every visible folder and file in the library along with any ID
+    /// stored in `.meta.json` and file `(size, mtime_nanos)`.
+    pub fn scan_all_nodes(&self) -> Result<Vec<FolderNodeEntry>, String> {
+        let mut dirs = vec![String::new()];
+        let mut failed = Vec::new();
+        walk_dir_names(&self.root, "", 0, &mut dirs, &mut failed);
+
+        let mut out = Vec::new();
+        for dir in &dirs {
+            let Ok(dir_path) = self.abs(dir) else { continue };
+            let meta = read_meta_object_strict(&dir_path.join(DIR_META_FILE)).ok();
+            if !dir.is_empty() {
+                let meta_id = meta.as_ref().and_then(dir_obj_id);
+                out.push(FolderNodeEntry {
+                    rel: dir.clone(),
+                    is_dir: true,
+                    meta_id,
+                    size: 0,
+                    mtime: 0,
+                });
+            }
+            let list = meta
+                .as_ref()
+                .and_then(|m| m.get("list"))
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let Ok(children) = self.children(dir) else { continue };
+            for child in children.into_iter().filter(|e| !e.is_dir) {
+                let meta_id = find_list_item_idx(list, &child.name)
+                    .and_then(|i| list[i].as_object())
+                    .and_then(json_id);
+                let (size, mtime) = self
+                    .abs(&child.rel)
+                    .ok()
+                    .and_then(|p| std::fs::metadata(&p).ok())
+                    .map(|m| {
+                        let t = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        (m.len(), t)
+                    })
+                    .unwrap_or((0, 0));
+                out.push(FolderNodeEntry {
+                    rel: child.rel,
+                    is_dir: false,
+                    meta_id,
+                    size,
+                    mtime,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Build a bidirectional `node_id <-> rel` index for all nodes that have an
+    /// ID in `.meta.json` (falling back to `derived_node_id` if missing).
+    pub fn build_node_index(&self) -> Result<FolderNodeIndex, String> {
+        let mut idx = FolderNodeIndex::default();
+        for entry in self.scan_all_nodes()? {
+            let id = entry
+                .meta_id
+                .unwrap_or_else(|| Self::derived_node_id(&entry.rel));
+            idx.upsert(id, entry.rel);
+        }
+        Ok(idx)
+    }
+
+    /// Assign an immediate node ID for a newly created file in `parent`,
+    /// preserving natural order if the existing `list` is still in natural order.
+    fn assign_id_for_new_file(&self, parent: &str, rel: &str) -> Result<String, String> {
+        let dir_path = self.abs(parent)?;
+        let meta_path = dir_path.join(DIR_META_FILE);
+        let had_list = read_meta_object_strict(&meta_path)
+            .ok()
+            .and_then(|m| m.get("list").cloned())
+            .is_some();
+        if !had_list {
+            let _ = self.assign_node_ids_in(&[parent.to_string()], false)?;
+            return self
+                .stored_node_id(rel)
+                .ok_or_else(|| "分配节点 ID 失败".to_string());
+        }
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let _guard = meta_io_lock();
+        let mut meta = read_meta_object_strict(&meta_path)?;
+        let mut list = meta
+            .get("list")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut used: std::collections::HashSet<String> = self.trashed_node_ids().into_iter().collect();
+        if let Some(id) = dir_obj_id(&meta) {
+            used.insert(id);
+        }
+        for item in &list {
+            if let Some(id) = item.as_object().and_then(json_id) {
+                used.insert(id);
+            }
+        }
+        let idx = find_list_item_idx(&list, name);
+        if let Some(existing) = idx.and_then(|i| list[i].as_object()).and_then(json_id) {
+            return Ok(existing);
+        }
+        let (id, _) = fresh_node_id(rel, &mut used);
+        let mut obj = idx
+            .and_then(|i| list[i].as_object().cloned())
+            .unwrap_or_default();
+        obj.insert("name".into(), serde_json::Value::String(name.to_string()));
+        obj.insert("id".into(), serde_json::Value::String(id.clone()));
+        match idx {
+            Some(i) => list[i] = serde_json::Value::Object(obj),
+            None => {
+                let is_natural = list.windows(2).all(|w| {
+                    let a = w[0].as_object().and_then(|o| o.get("name")).and_then(|v| v.as_str()).or_else(|| w[0].as_str()).unwrap_or("");
+                    let b = w[1].as_object().and_then(|o| o.get("name")).and_then(|v| v.as_str()).or_else(|| w[1].as_str()).unwrap_or("");
+                    natural_cmp(a, b) != std::cmp::Ordering::Greater
+                });
+                if is_natural {
+                    let pos = list
+                        .iter()
+                        .position(|item| {
+                            let n = item.as_object().and_then(|o| o.get("name")).and_then(|v| v.as_str()).or_else(|| item.as_str()).unwrap_or("");
+                            natural_cmp(name, n) == std::cmp::Ordering::Less
+                        })
+                        .unwrap_or(list.len());
+                    list.insert(pos, serde_json::Value::Object(obj));
+                } else {
+                    list.push(serde_json::Value::Object(obj));
+                }
+            }
+        }
+        meta.insert("list".into(), serde_json::Value::Array(list));
+        write_or_remove_meta_json(&meta_path, meta)?;
+        Ok(id)
     }
 
     /// Give every node without an ID one, writing `.meta.json` as needed.
@@ -4223,8 +4468,10 @@ mod tests {
         lib.set_dir_meta_aliases(&file_rel, &["空性问答".into()]).unwrap();
 
         // 3. Move file from `sub` to `sub2`: `.meta.json` entry moves from `sub` to `sub2`
+        // (`sub/.meta.json` keeps `sub`'s own folder node ID, while its `list` entry is removed).
         let moved_rel = lib.move_to(&file_rel, &sub2).unwrap();
-        assert!(!d.join(&sub).join(DIR_META_FILE).exists());
+        assert!(lib.stored_node_id(&sub).is_some());
+        assert!(lib.stored_node_id(&moved_rel).is_some());
         assert_eq!(lib.display_title(&moved_rel), "Q1: 为什么会有\"?\"");
         assert_eq!(lib.dir_meta_own_dims(&moved_rel).get("tags"), Some(&vec!["问答".to_string()]));
         assert_eq!(lib.dir_meta_own_aliases(&moved_rel), vec!["空性问答"]);
@@ -4245,9 +4492,12 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(d.join(&sub2).join(DIR_META_FILE)).unwrap()).unwrap();
         assert!(raw["list"][0].get("title").is_none());
 
-        // 6. Delete file: removes its entry from `sub2/.meta.json`
+        // 6. Delete file: removes its entry from `sub2/.meta.json` (`list` is cleared, `sub2`'s own ID stays)
         lib.delete(&clean_rel).unwrap();
-        assert!(!d.join(&sub2).join(DIR_META_FILE).exists());
+        let after_del: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(d.join(&sub2).join(DIR_META_FILE)).unwrap()).unwrap();
+        assert!(after_del.get("list").is_none());
+        assert!(lib.stored_node_id(&sub2).is_some());
 
         let _ = std::fs::remove_dir_all(&d);
     }

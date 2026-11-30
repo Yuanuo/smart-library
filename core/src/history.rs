@@ -7,6 +7,8 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Mutex;
 
+pub const SCHEMA_VERSION: u32 = 1;
+
 pub struct History {
     conn: Mutex<Connection>,
 }
@@ -14,6 +16,7 @@ pub struct History {
 #[derive(Debug, Clone)]
 pub struct HistoryEntry {
     pub lib: String,
+    pub node_id: String,
     pub path: String,
     pub book_id: Option<String>,
     pub title: String,
@@ -54,6 +57,7 @@ impl History {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS history (
                  lib TEXT NOT NULL,
+                 node_id TEXT NOT NULL DEFAULT '',
                  path TEXT NOT NULL,
                  book_id TEXT,
                  title TEXT NOT NULL,
@@ -67,9 +71,214 @@ impl History {
              CREATE INDEX IF NOT EXISTS history_opened ON history(opened DESC);",
         )
         .map_err(err)?;
-        // Upgrade older databases that don't yet have the `extra` column.
+        // Upgrade older databases that don't yet have `extra` or `node_id`.
         let _ = conn.execute("ALTER TABLE history ADD COLUMN extra TEXT", []);
+        let _ = conn.execute("ALTER TABLE history ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", []);
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS history_node ON history(lib, node_id);")
+            .map_err(err)?;
         Ok(History { conn: Mutex::new(conn) })
+    }
+
+    pub fn user_version(&self) -> Result<u32, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).map_err(err)
+    }
+
+    pub fn set_user_version(&self, v: u32) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = {v};")).map_err(err)
+    }
+
+    /// A document was opened, keyed by `(lib, node_id)`.
+    pub fn touch_node(
+        &self,
+        lib: &str,
+        node_id: &str,
+        path: &str,
+        book_id: Option<&str>,
+        title: &str,
+    ) -> Result<(), String> {
+        if node_id.is_empty() {
+            return self.touch(lib, path, book_id, title);
+        }
+        let c = self.conn.lock().unwrap();
+        let ts = now();
+        let updated = c
+            .execute(
+                "UPDATE history SET path = ?3, book_id = ?4, title = ?5, opened = ?6, visits = visits + 1
+                 WHERE lib = ?1 AND node_id = ?2",
+                params![lib, node_id, path, book_id, title, ts],
+            )
+            .map_err(err)?;
+        if updated == 0 {
+            c.execute(
+                "INSERT INTO history (lib, node_id, path, book_id, title, opened)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(lib, path) DO UPDATE SET node_id = ?2, book_id = ?4, title = ?5, opened = ?6, visits = visits + 1",
+                params![lib, node_id, path, book_id, title, ts],
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    pub fn bump_node(&self, lib: &str, node_id: &str) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE history SET opened = ?3 WHERE lib = ?1 AND node_id = ?2",
+            params![lib, node_id, now()],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn set_progress_node(&self, lib: &str, node_id: &str, lb: &str, mode: Option<&str>) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE history SET lb = ?3, mode = COALESCE(?4, mode) WHERE lib = ?1 AND node_id = ?2",
+            params![lib, node_id, lb, mode],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn get_extra_node(&self, lib: &str, node_id: &str) -> Result<Option<Value>, String> {
+        let c = self.conn.lock().unwrap();
+        let raw: Option<Option<String>> = c
+            .query_row("SELECT extra FROM history WHERE lib = ?1 AND node_id = ?2", params![lib, node_id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        Ok(raw.flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object()))
+    }
+
+    pub fn patch_extra_node(
+        &self,
+        lib: &str,
+        node_id: &str,
+        path: &str,
+        patch: &Value,
+        title: Option<&str>,
+    ) -> Result<(), String> {
+        if node_id.is_empty() {
+            return self.patch_extra(lib, path, patch, title);
+        }
+        let Some(patch_obj) = patch.as_object() else {
+            return Err("extra 必须是 JSON 对象".into());
+        };
+        let c = self.conn.lock().unwrap();
+        let cur: Option<Option<String>> = c
+            .query_row("SELECT extra FROM history WHERE lib = ?1 AND node_id = ?2", params![lib, node_id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        let mut map: Map<String, Value> = cur
+            .as_ref()
+            .and_then(|opt| opt.as_deref())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        for (k, v) in patch_obj {
+            if v.is_null() {
+                map.remove(k);
+            } else {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        let next = if map.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&Value::Object(map)).map_err(|e| e.to_string())?)
+        };
+        if cur.is_some() {
+            c.execute("UPDATE history SET extra = ?3 WHERE lib = ?1 AND node_id = ?2", params![lib, node_id, next])
+                .map_err(err)?;
+        } else if let Some(t) = title {
+            c.execute(
+                "INSERT INTO history (lib, node_id, path, title, opened, extra) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(lib, path) DO UPDATE SET node_id = ?2, extra = ?6",
+                params![lib, node_id, path, t, now(), next],
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_node(&self, lib: &str, node_id: &str) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute("DELETE FROM history WHERE lib = ?1 AND node_id = ?2", params![lib, node_id]).map_err(err)?;
+        Ok(())
+    }
+
+    /// Re-associate a node ID to a new authoritative ID (merging if target exists).
+    pub fn rekey_node_id(&self, lib: &str, old_id: &str, new_id: &str) -> Result<usize, String> {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return Ok(0);
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        let has_new: bool = tx
+            .query_row(
+                "SELECT 1 FROM history WHERE lib = ?1 AND node_id = ?2 LIMIT 1",
+                params![lib, new_id],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(err)?
+            .unwrap_or(false);
+        let moved = if has_new {
+            tx.execute("DELETE FROM history WHERE lib = ?1 AND node_id = ?2", params![lib, old_id])
+                .map_err(err)?
+        } else {
+            tx.execute(
+                "UPDATE history SET node_id = ?3 WHERE lib = ?1 AND node_id = ?2",
+                params![lib, old_id, new_id],
+            )
+            .map_err(err)?
+        };
+        tx.commit().map_err(err)?;
+        Ok(moved)
+    }
+
+    /// Populate `node_id` on legacy rows (`node_id = ''`) using `resolver(lib, book_id, path)`.
+    pub fn migrate_to_node_ids(
+        &self,
+        only_lib: Option<&str>,
+        resolver: impl Fn(&str, Option<&str>, &str) -> Option<String>,
+    ) -> Result<usize, String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        let rows: Vec<(String, String, Option<String>)> = {
+            let mut st = if only_lib.is_some() {
+                tx.prepare("SELECT lib, path, book_id FROM history WHERE node_id = '' AND lib = ?1")
+                    .map_err(err)?
+            } else {
+                tx.prepare("SELECT lib, path, book_id FROM history WHERE node_id = ''")
+                    .map_err(err)?
+            };
+            let mapper = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?));
+            if let Some(lib) = only_lib {
+                st.query_map(params![lib], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            } else {
+                st.query_map([], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            }
+        };
+        let mut updated = 0usize;
+        for (lib, path, book_id) in rows {
+            let Some(nid) = resolver(&lib, book_id.as_deref(), &path).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            tx.execute(
+                "UPDATE history SET node_id = ?3 WHERE lib = ?1 AND path = ?2",
+                params![lib, path, nid],
+            )
+            .map_err(err)?;
+            updated += 1;
+        }
+        if only_lib.is_none() {
+            tx.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(updated)
     }
 
     /// A document was opened: new entry, or move the old one to the top.
@@ -164,22 +373,23 @@ impl History {
         let like = format!("%{}%", filter.trim().replace('%', "\\%").replace('_', "\\_"));
         let mut st = c
             .prepare(
-                "SELECT lib, path, book_id, title, lb, mode, opened, visits, extra FROM history
+                "SELECT lib, node_id, path, book_id, title, lb, mode, opened, visits, extra FROM history
                  WHERE title LIKE ?1 ESCAPE '\\' ORDER BY opened DESC LIMIT ?2",
             )
             .map_err(err)?;
         let rows = st
             .query_map(params![like, limit as i64], |r| {
-                let raw_extra: Option<String> = r.get(8)?;
+                let raw_extra: Option<String> = r.get(9)?;
                 Ok(HistoryEntry {
                     lib: r.get(0)?,
-                    path: r.get(1)?,
-                    book_id: r.get(2)?,
-                    title: r.get(3)?,
-                    lb: r.get(4)?,
-                    mode: r.get(5)?,
-                    opened: r.get(6)?,
-                    visits: r.get(7)?,
+                    node_id: r.get(1)?,
+                    path: r.get(2)?,
+                    book_id: r.get(3)?,
+                    title: r.get(4)?,
+                    lb: r.get(5)?,
+                    mode: r.get(6)?,
+                    opened: r.get(7)?,
+                    visits: r.get(8)?,
                     extra: raw_extra.and_then(|s| serde_json::from_str::<Value>(&s).ok()).filter(|v| v.is_object()),
                 })
             })

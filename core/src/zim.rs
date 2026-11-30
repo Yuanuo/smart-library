@@ -25,6 +25,7 @@ pub struct Zim {
     file_len: u64,
     cached: Option<(u32, Vec<u8>, bool)>,
     paths: HashMap<String, usize>,
+    node_ids: HashMap<String, usize>,
 }
 
 /// Content entries sit in namespace `A` in old dumps and in `C` since libzim
@@ -308,6 +309,7 @@ impl Zim {
         }
         let mut entries = Vec::with_capacity(count.min(1 << 20));
         let mut paths = HashMap::with_capacity(count.min(1 << 20));
+        let mut node_ids = HashMap::new();
         for i in 0..count {
             let namespace = r.u8()?;
             let mime = match r.u8()? {
@@ -324,10 +326,13 @@ impl Zim {
             };
             let path = r.string()?;
             let title = r.string()?;
+            if is_content(namespace) && redirect.is_none() {
+                node_ids.insert(crate::node_id::derived_zim_id(&path), i);
+            }
             paths.insert(format!("{}/{}", namespace as char, path), i);
             entries.push(Entry { namespace, path, title, mime, redirect, cluster, blob });
         }
-        Some(Zim { file, entries, clusters, file_len, cached: None, paths })
+        Some(Zim { file, entries, clusters, file_len, cached: None, paths, node_ids })
     }
 
     /// Open like [`Zim::open`], calling `progress(done, total)` every few
@@ -404,6 +409,12 @@ impl Zim {
             .enumerate()
             .map(|(i, e)| (format!("{}/{}", e.namespace as char, e.path), i))
             .collect();
+        let node_ids = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| is_content(e.namespace) && e.redirect.is_none())
+            .map(|(i, e)| (crate::node_id::derived_zim_id(&e.path), i))
+            .collect();
         progress(count, count);
         Ok(Self {
             file,
@@ -412,6 +423,7 @@ impl Zim {
             file_len,
             cached: None,
             paths,
+            node_ids,
         })
     }
     pub fn article_indices(&self) -> impl Iterator<Item = usize> + '_ {
@@ -434,6 +446,41 @@ impl Zim {
     }
     pub fn entry_index(&self, path: &str) -> Option<usize> {
         self.paths.get(path).copied()
+    }
+
+    /// Follow redirects (up to 32 hops) to the canonical target entry index.
+    pub fn canonical_index(&self, index: usize) -> Option<usize> {
+        let mut i = index;
+        for _ in 0..32 {
+            let e = self.entries.get(i)?;
+            match e.redirect {
+                Some(next) => i = next as usize,
+                None => return Some(i),
+            }
+        }
+        None
+    }
+
+    /// Resolve a ZIM path (`A/...` or `C/...`) through any redirects to its
+    /// deterministic `node_id`.
+    pub fn node_id_for_path(&self, path: &str) -> Option<String> {
+        if let Some(idx) = self.entry_index(path) {
+            if let Some(target) = self.canonical_index(idx) {
+                let e = &self.entries[target];
+                return Some(crate::node_id::derived_zim_id(&e.path));
+            }
+        }
+        if path.trim().is_empty() {
+            return None;
+        }
+        Some(crate::node_id::derived_zim_id(path))
+    }
+
+    /// Look up the ZIM `"{ns}/{path}"` for a given `node_id`.
+    pub fn path_for_node_id(&self, node_id: &str) -> Option<String> {
+        let &idx = self.node_ids.get(node_id)?;
+        let e = self.entries.get(idx)?;
+        Some(format!("{}/{}", e.namespace as char, e.path))
     }
     /// Find the article referenced by a Wikimedia URL in this archive.
     /// `wiki_url` spells the path `/A/…`; newer archives keep content under

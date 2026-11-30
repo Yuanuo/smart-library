@@ -6,6 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 
+pub const SCHEMA_VERSION: u32 = 1;
+
 pub struct AiChatStore {
     conn: Mutex<Connection>,
 }
@@ -16,6 +18,7 @@ pub struct AiSession {
     /// `doc` | `search` | `chat`
     pub scope_kind: String,
     pub lib: String,
+    pub node_id: String,
     pub path: String,
     pub book_id: Option<String>,
     pub title: String,
@@ -30,6 +33,7 @@ pub struct AiSessionSummary {
     pub id: i64,
     pub scope_kind: String,
     pub lib: String,
+    pub node_id: String,
     pub path: String,
     pub book_id: Option<String>,
     pub title: String,
@@ -66,6 +70,7 @@ impl AiChatStore {
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  scope_kind TEXT NOT NULL DEFAULT 'doc',
                  lib TEXT NOT NULL DEFAULT '',
+                 node_id TEXT NOT NULL DEFAULT '',
                  path TEXT NOT NULL DEFAULT '',
                  book_id TEXT,
                  title TEXT NOT NULL,
@@ -78,7 +83,22 @@ impl AiChatStore {
              CREATE INDEX IF NOT EXISTS ai_sessions_updated ON ai_sessions(updated DESC);",
         )
         .map_err(err)?;
+        let _ = conn.execute("ALTER TABLE ai_sessions ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", []);
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS ai_sessions_node ON ai_sessions(lib, node_id, updated DESC);",
+        )
+        .map_err(err)?;
         Ok(AiChatStore { conn: Mutex::new(conn) })
+    }
+
+    pub fn user_version(&self) -> Result<u32, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).map_err(err)
+    }
+
+    pub fn set_user_version(&self, v: u32) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = {v};")).map_err(err)
     }
 
     /// Create (`id <= 0` or `None`) or update an AI chat session; returns its `id`.
@@ -95,16 +115,34 @@ impl AiChatStore {
         messages_json: &str,
         refs_json: &str,
     ) -> Result<i64, String> {
+        self.save_session_with_node(id, scope_kind, lib, "", path, book_id, title, doc_title, messages_json, refs_json)
+    }
+
+    /// Create or update an AI chat session with an explicit `node_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_session_with_node(
+        &self,
+        id: Option<i64>,
+        scope_kind: &str,
+        lib: &str,
+        node_id: &str,
+        path: &str,
+        book_id: Option<&str>,
+        title: &str,
+        doc_title: &str,
+        messages_json: &str,
+        refs_json: &str,
+    ) -> Result<i64, String> {
         let c = self.conn.lock().unwrap();
         let ts = now();
         if let Some(existing_id) = id.filter(|&x| x > 0) {
             let n = c
                 .execute(
                     "UPDATE ai_sessions
-                     SET scope_kind = ?2, lib = ?3, path = ?4, book_id = ?5,
-                         title = ?6, doc_title = ?7, messages_json = ?8, refs_json = ?9, updated = ?10
+                     SET scope_kind = ?2, lib = ?3, node_id = ?4, path = ?5, book_id = ?6,
+                         title = ?7, doc_title = ?8, messages_json = ?9, refs_json = ?10, updated = ?11
                      WHERE id = ?1",
-                    params![existing_id, scope_kind, lib, path, book_id, title, doc_title, messages_json, refs_json, ts],
+                    params![existing_id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, ts],
                 )
                 .map_err(err)?;
             if n > 0 {
@@ -112,9 +150,9 @@ impl AiChatStore {
             }
         }
         c.execute(
-            "INSERT INTO ai_sessions (scope_kind, lib, path, book_id, title, doc_title, messages_json, refs_json, updated)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![scope_kind, lib, path, book_id, title, doc_title, messages_json, refs_json, ts],
+            "INSERT INTO ai_sessions (scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, updated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, ts],
         )
         .map_err(err)?;
         Ok(c.last_insert_rowid())
@@ -123,7 +161,7 @@ impl AiChatStore {
     pub fn get_session(&self, id: i64) -> Result<Option<AiSession>, String> {
         let c = self.conn.lock().unwrap();
         c.query_row(
-            "SELECT id, scope_kind, lib, path, book_id, title, doc_title, messages_json, refs_json, updated
+            "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, updated
              FROM ai_sessions WHERE id = ?1",
             params![id],
             |r| {
@@ -131,13 +169,14 @@ impl AiChatStore {
                     id: r.get(0)?,
                     scope_kind: r.get(1)?,
                     lib: r.get(2)?,
-                    path: r.get(3)?,
-                    book_id: r.get(4)?,
-                    title: r.get(5)?,
-                    doc_title: r.get(6)?,
-                    messages_json: r.get(7)?,
-                    refs_json: r.get(8)?,
-                    updated: r.get(9)?,
+                    node_id: r.get(3)?,
+                    path: r.get(4)?,
+                    book_id: r.get(5)?,
+                    title: r.get(6)?,
+                    doc_title: r.get(7)?,
+                    messages_json: r.get(8)?,
+                    refs_json: r.get(9)?,
+                    updated: r.get(10)?,
                 })
             },
         )
@@ -148,7 +187,7 @@ impl AiChatStore {
     pub fn latest_for_doc(&self, lib: &str, path: &str) -> Result<Option<AiSession>, String> {
         let c = self.conn.lock().unwrap();
         c.query_row(
-            "SELECT id, scope_kind, lib, path, book_id, title, doc_title, messages_json, refs_json, updated
+            "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, updated
              FROM ai_sessions WHERE lib = ?1 AND path = ?2 ORDER BY updated DESC, id DESC LIMIT 1",
             params![lib, path],
             |r| {
@@ -156,13 +195,40 @@ impl AiChatStore {
                     id: r.get(0)?,
                     scope_kind: r.get(1)?,
                     lib: r.get(2)?,
-                    path: r.get(3)?,
-                    book_id: r.get(4)?,
-                    title: r.get(5)?,
-                    doc_title: r.get(6)?,
-                    messages_json: r.get(7)?,
-                    refs_json: r.get(8)?,
-                    updated: r.get(9)?,
+                    node_id: r.get(3)?,
+                    path: r.get(4)?,
+                    book_id: r.get(5)?,
+                    title: r.get(6)?,
+                    doc_title: r.get(7)?,
+                    messages_json: r.get(8)?,
+                    refs_json: r.get(9)?,
+                    updated: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(err)
+    }
+
+    pub fn latest_for_node(&self, lib: &str, node_id: &str) -> Result<Option<AiSession>, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, updated
+             FROM ai_sessions WHERE lib = ?1 AND node_id = ?2 ORDER BY updated DESC, id DESC LIMIT 1",
+            params![lib, node_id],
+            |r| {
+                Ok(AiSession {
+                    id: r.get(0)?,
+                    scope_kind: r.get(1)?,
+                    lib: r.get(2)?,
+                    node_id: r.get(3)?,
+                    path: r.get(4)?,
+                    book_id: r.get(5)?,
+                    title: r.get(6)?,
+                    doc_title: r.get(7)?,
+                    messages_json: r.get(8)?,
+                    refs_json: r.get(9)?,
+                    updated: r.get(10)?,
                 })
             },
         )
@@ -179,18 +245,19 @@ impl AiChatStore {
                 id: r.get(0)?,
                 scope_kind: r.get(1)?,
                 lib: r.get(2)?,
-                path: r.get(3)?,
-                book_id: r.get(4)?,
-                title: r.get(5)?,
-                doc_title: r.get(6)?,
-                updated: r.get(7)?,
+                node_id: r.get(3)?,
+                path: r.get(4)?,
+                book_id: r.get(5)?,
+                title: r.get(6)?,
+                doc_title: r.get(7)?,
+                updated: r.get(8)?,
             })
         };
         match (lib.filter(|s| !s.is_empty()), path.filter(|s| !s.is_empty())) {
             (Some(l), Some(p)) => {
                 let mut st = c
                     .prepare(
-                        "SELECT id, scope_kind, lib, path, book_id, title, doc_title, updated
+                        "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, updated
                          FROM ai_sessions WHERE lib = ?1 AND path = ?2 ORDER BY updated DESC, id DESC LIMIT ?3",
                     )
                     .map_err(err)?;
@@ -200,7 +267,7 @@ impl AiChatStore {
             _ => {
                 let mut st = c
                     .prepare(
-                        "SELECT id, scope_kind, lib, path, book_id, title, doc_title, updated
+                        "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, updated
                          FROM ai_sessions ORDER BY updated DESC, id DESC LIMIT ?1",
                     )
                     .map_err(err)?;
@@ -208,6 +275,32 @@ impl AiChatStore {
                 rows.collect::<Result<Vec<_>, _>>().map_err(err)
             }
         }
+    }
+
+    pub fn list_for_node(&self, lib: &str, node_id: &str, limit: usize) -> Result<Vec<AiSessionSummary>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, updated
+                 FROM ai_sessions WHERE lib = ?1 AND node_id = ?2 ORDER BY updated DESC, id DESC LIMIT ?3",
+            )
+            .map_err(err)?;
+        let rows = st
+            .query_map(params![lib, node_id, limit as i64], |r| {
+                Ok(AiSessionSummary {
+                    id: r.get(0)?,
+                    scope_kind: r.get(1)?,
+                    lib: r.get(2)?,
+                    node_id: r.get(3)?,
+                    path: r.get(4)?,
+                    book_id: r.get(5)?,
+                    title: r.get(6)?,
+                    doc_title: r.get(7)?,
+                    updated: r.get(8)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
 
     pub fn delete_session(&self, id: i64) -> Result<(), String> {
@@ -263,6 +356,140 @@ impl AiChatStore {
         )
         .map_err(err)?;
         Ok(())
+    }
+
+    /// Re-associate `old_id` to `new_id` in both `node_id` column and `refs_json`.
+    pub fn rekey_node_id(&self, lib: &str, old_id: &str, new_id: &str) -> Result<usize, String> {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return Ok(0);
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        let mut moved = tx
+            .execute(
+                "UPDATE ai_sessions SET node_id = ?3 WHERE lib = ?1 AND node_id = ?2",
+                params![lib, old_id, new_id],
+            )
+            .map_err(err)?;
+        let rows: Vec<(i64, String)> = {
+            let mut st = tx
+                .prepare("SELECT id, refs_json FROM ai_sessions WHERE refs_json LIKE ?1")
+                .map_err(err)?;
+            let like = format!("%{old_id}%");
+            let out = st
+                .query_map(params![like], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(err)?;
+            out
+        };
+        for (id, raw) in rows {
+            if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+                let mut changed = false;
+                for item in &mut arr {
+                    if let Some(obj) = item.as_object_mut() {
+                        if obj.get("lib").and_then(|v| v.as_str()) == Some(lib)
+                            && obj.get("node_id").and_then(|v| v.as_str()) == Some(old_id)
+                        {
+                            obj.insert("node_id".into(), serde_json::Value::String(new_id.to_string()));
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    if let Ok(next) = serde_json::to_string(&arr) {
+                        tx.execute("UPDATE ai_sessions SET refs_json = ?2 WHERE id = ?1", params![id, next])
+                            .map_err(err)?;
+                        moved += 1;
+                    }
+                }
+            }
+        }
+        tx.commit().map_err(err)?;
+        Ok(moved)
+    }
+
+    /// Populate `node_id` on legacy sessions and inside `refs_json`.
+    pub fn migrate_to_node_ids(
+        &self,
+        only_lib: Option<&str>,
+        resolver: impl Fn(&str, Option<&str>, &str) -> Option<String>,
+    ) -> Result<usize, String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        let mut updated = 0usize;
+        let rows: Vec<(i64, String, String, Option<String>, String, String)> = {
+            let mut st = if only_lib.is_some() {
+                tx.prepare(
+                    "SELECT id, lib, node_id, book_id, path, refs_json FROM ai_sessions WHERE lib = ?1 OR refs_json != '[]'",
+                )
+                .map_err(err)?
+            } else {
+                tx.prepare("SELECT id, lib, node_id, book_id, path, refs_json FROM ai_sessions")
+                    .map_err(err)?
+            };
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            };
+            if let Some(lib) = only_lib {
+                st.query_map(params![lib], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            } else {
+                st.query_map([], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            }
+        };
+        for (id, lib, node_id, book_id, path, refs_json) in rows {
+            if node_id.is_empty() && !lib.is_empty() && !path.is_empty() && only_lib.is_none_or(|l| l == lib) {
+                if let Some(nid) = resolver(&lib, book_id.as_deref(), &path).filter(|s| !s.is_empty()) {
+                    tx.execute("UPDATE ai_sessions SET node_id = ?2 WHERE id = ?1", params![id, nid])
+                        .map_err(err)?;
+                    updated += 1;
+                }
+            }
+            if refs_json != "[]" {
+                if let Ok(mut arr) = serde_json::from_str::<Vec<serde_json::Value>>(&refs_json) {
+                    let mut changed = false;
+                    for item in &mut arr {
+                        let Some(obj) = item.as_object_mut() else { continue };
+                        let has_nid = obj
+                            .get("node_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.is_empty());
+                        if has_nid {
+                            continue;
+                        }
+                        let r_lib = obj.get("lib").and_then(|v| v.as_str()).unwrap_or("");
+                        let r_path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                        let r_book = obj.get("book_id").or_else(|| obj.get("bookId")).and_then(|v| v.as_str());
+                        if !r_lib.is_empty() && only_lib.is_none_or(|l| l == r_lib) {
+                            if let Some(nid) = resolver(r_lib, r_book, r_path).filter(|s| !s.is_empty()) {
+                                obj.insert("node_id".into(), serde_json::Value::String(nid));
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        if let Ok(next) = serde_json::to_string(&arr) {
+                            tx.execute("UPDATE ai_sessions SET refs_json = ?2 WHERE id = ?1", params![id, next])
+                                .map_err(err)?;
+                            updated += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if only_lib.is_none() {
+            tx.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(updated)
     }
 
     pub fn clear(&self) -> Result<usize, String> {

@@ -188,8 +188,10 @@ pub struct HtmlTree {
     pub tree_id: String,
     pub code: String,
     pub nav: NavDoc,
+    pub nav_ids: crate::node_id::NavIdMap,
     pub leaves: Vec<HtmlLeaf>,
     by_path: HashMap<String, usize>,
+    by_node_id: HashMap<String, usize>,
 }
 
 impl HtmlTree {
@@ -244,17 +246,39 @@ impl HtmlTree {
             .and_then(|l| l.path.split('/').nth(1))
             .unwrap_or("")
             .to_string();
+        let nav_ids = crate::node_id::NavIdMap::build(tree_id, &nav.items);
+        let by_node_id = leaves
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (crate::node_id::derived_html_article_id(&l.path), i))
+            .collect();
         Ok(HtmlTree {
             tree_id: tree_id.to_string(),
             code,
             nav,
+            nav_ids,
             leaves,
             by_path,
+            by_node_id,
         })
     }
 
     pub fn leaf(&self, path: &str) -> Option<&HtmlLeaf> {
         self.by_path.get(path).map(|&i| &self.leaves[i])
+    }
+
+    pub fn leaf_by_node_id(&self, node_id: &str) -> Option<&HtmlLeaf> {
+        self.by_node_id.get(node_id).map(|&i| &self.leaves[i])
+    }
+
+    pub fn node_id_for_path(&self, path: &str) -> Option<String> {
+        if path.starts_with("@nav/") || path.starts_with('/') {
+            return self.nav_ids.id_for_key(path).map(str::to_string);
+        }
+        if path.trim().is_empty() {
+            return None;
+        }
+        Some(crate::node_id::derived_html_article_id(path))
     }
 
     /// Articles under the same parent, in tree order.

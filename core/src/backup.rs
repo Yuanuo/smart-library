@@ -491,6 +491,16 @@ pub fn create_backup(
                         )?;
                     }
                 }
+                let vt_file = repo_path.join(crate::node_id::VIRTUAL_TREE_FILE);
+                if vt_file.is_file() {
+                    add_file_to_zip(
+                        &mut zip,
+                        &format!("data/repos/{}/{}", repo_id, crate::node_id::VIRTUAL_TREE_FILE),
+                        &vt_file,
+                        CompressionMethod::Deflated,
+                        &mut files,
+                    )?;
+                }
             }
         }
 
@@ -1021,6 +1031,19 @@ pub fn apply_pending_restore(
                     backup_existing_dir_atomic(&dst_att, &bak_att)?;
                 }
                 replace_dir_atomic(&src_att, &dst_att)?;
+            }
+
+            let src_vt = src_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
+            if src_vt.is_file() {
+                let dst_vt = dst_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
+                if dst_vt.is_file() {
+                    if let Some(p) = bak_repo.join(crate::node_id::VIRTUAL_TREE_FILE).parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    let _ = fs::copy(&dst_vt, bak_repo.join(crate::node_id::VIRTUAL_TREE_FILE));
+                }
+                fs::copy(&src_vt, &dst_vt)
+                    .map_err(|e| format!("还原只读库节点映射失败（{}）：{}", dst_vt.display(), e))?;
             }
         }
     }

@@ -43,16 +43,19 @@ pub fn render(sc: &Sidecar) -> String {
     let marks: Vec<String> = marks
         .into_iter()
         .map(|m| {
-            json!({
+            let mut obj = json!({
                 "kind": m.kind, "path": m.path, "lb": m.lb, "quote": m.quote, "note": m.note,
                 "doc_title": m.doc_title, "author": m.author, "created": m.created, "tags": m.tags,
-            })
-            .to_string()
+            });
+            if !m.node_id.is_empty() {
+                obj.as_object_mut().unwrap().insert("node_id".into(), Value::String(m.node_id.clone()));
+            }
+            obj.to_string()
         })
         .collect();
     let block = |v: &[String]| if v.is_empty() { String::new() } else { format!("\n  {}\n ", v.join(",\n  ")) };
     format!(
-        "{{\n \"format\": \"smart-library-sidecar\",\n \"version\": 1,\n \"props\": [{}],\n \"marks\": [{}]\n}}\n",
+        "{{\n \"format\": \"smart-library-sidecar\",\n \"version\": 2,\n \"props\": [{}],\n \"marks\": [{}]\n}}\n",
         block(&props),
         block(&marks)
     )
@@ -80,6 +83,7 @@ pub fn parse(text: &str, lib: &str) -> Result<Sidecar, String> {
             id: 0,
             kind: s(m, "kind"),
             lib: lib.to_string(),
+            node_id: s(m, "node_id"),
             path: s(m, "path"),
             book_id: None,
             lb: m["lb"].as_str().map(String::from),
@@ -138,6 +142,7 @@ mod tests {
             id: 7,
             kind: kind.into(),
             lib: "x".into(),
+            node_id: String::new(),
             path: path.into(),
             book_id: None,
             lb: lb.map(String::from),

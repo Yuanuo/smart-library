@@ -103,6 +103,8 @@ fn err(e: rusqlite::Error) -> String {
     format!("属性库出错：{}", e)
 }
 
+pub const SCHEMA_VERSION: u32 = 1;
+
 pub struct Props {
     conn: Mutex<Connection>,
 }
@@ -143,6 +145,179 @@ impl Props {
         )
         .map_err(err)?;
         Ok(Props { conn: Mutex::new(conn) })
+    }
+
+    pub fn user_version(&self) -> Result<u32, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).map_err(err)
+    }
+
+    pub fn set_user_version(&self, v: u32) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute_batch(&format!("PRAGMA user_version = {v};")).map_err(err)
+    }
+
+    /// Properties stored by unified `(lib, node_id)` (`node_id == ""` for library root).
+    pub fn get_by_id(&self, lib: &str, node_id: &str) -> Result<Dims, String> {
+        self.get(lib, None, node_id)
+    }
+
+    /// Replace properties stored by unified `(lib, node_id)`.
+    pub fn set_by_id(&self, lib: &str, node_id: &str, dims: &Dims) -> Result<(), String> {
+        self.set(lib, None, node_id, dims)
+    }
+
+    /// Aliases stored by unified `(lib, node_id)`.
+    pub fn aliases_by_id(&self, lib: &str, node_id: &str) -> Result<Vec<String>, String> {
+        self.aliases(lib, None, node_id)
+    }
+
+    /// Replace aliases stored by unified `(lib, node_id)`.
+    pub fn set_aliases_by_id(&self, lib: &str, node_id: &str, names: &[String]) -> Result<(), String> {
+        self.set_aliases(lib, None, node_id, names)
+    }
+
+    /// Re-associate properties & aliases from `old_id` to `new_id` (used when
+    /// a read-only folder gains an authoritative `.meta.json` ID).
+    pub fn rekey_node_id(&self, lib: &str, old_id: &str, new_id: &str) -> Result<usize, String> {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return Ok(0);
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        let mut moved = 0usize;
+        moved += tx
+            .execute(
+                "INSERT OR IGNORE INTO node_props (lib, book_id, path, dim, pos, value)
+                 SELECT lib, '', ?3, dim, pos, value FROM node_props
+                 WHERE lib = ?1 AND book_id = '' AND path = ?2",
+                params![lib, old_id, new_id],
+            )
+            .map_err(err)?;
+        tx.execute(
+            "DELETE FROM node_props WHERE lib = ?1 AND book_id = '' AND path = ?2",
+            params![lib, old_id],
+        )
+        .map_err(err)?;
+        moved += tx
+            .execute(
+                "INSERT OR IGNORE INTO node_alias (lib, book_id, path, pos, alias)
+                 SELECT lib, '', ?3, pos, alias FROM node_alias
+                 WHERE lib = ?1 AND book_id = '' AND path = ?2",
+                params![lib, old_id, new_id],
+            )
+            .map_err(err)?;
+        tx.execute(
+            "DELETE FROM node_alias WHERE lib = ?1 AND book_id = '' AND path = ?2",
+            params![lib, old_id],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(moved)
+    }
+
+    /// Migrate legacy `(lib, book_id, path)` rows to `(lib, '', node_id)`.
+    /// Unresolvable rows (e.g. offline bookcase `@nav/...`) are left intact so
+    /// a subsequent call with `only_lib = Some(lib)` can complete them after relink.
+    pub fn migrate_to_node_ids(
+        &self,
+        only_lib: Option<&str>,
+        resolver: impl Fn(&str, Option<&str>, &str) -> Option<String>,
+    ) -> Result<usize, String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction().map_err(err)?;
+        let mut updated = 0usize;
+
+        // 1. node_props
+        let prop_keys: Vec<(String, String, String)> = {
+            let mut st = if only_lib.is_some() {
+                tx.prepare("SELECT DISTINCT lib, book_id, path FROM node_props WHERE lib = ?1")
+                    .map_err(err)?
+            } else {
+                tx.prepare("SELECT DISTINCT lib, book_id, path FROM node_props")
+                    .map_err(err)?
+            };
+            let mapper = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?));
+            if let Some(lib) = only_lib {
+                st.query_map(params![lib], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            } else {
+                st.query_map([], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            }
+        };
+        for (lib, book_id, path) in prop_keys {
+            if book_id.is_empty() && path.is_empty() {
+                continue; // library root stays ("", "")
+            }
+            let b_opt = if book_id.is_empty() { None } else { Some(book_id.as_str()) };
+            let Some(nid) = resolver(&lib, b_opt, &path).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if book_id.is_empty() && path == nid {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO node_props (lib, book_id, path, dim, pos, value)
+                 SELECT lib, '', ?4, dim, pos, value FROM node_props
+                 WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
+                params![lib, book_id, path, nid],
+            )
+            .map_err(err)?;
+            tx.execute(
+                "DELETE FROM node_props WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
+                params![lib, book_id, path],
+            )
+            .map_err(err)?;
+            updated += 1;
+        }
+
+        // 2. node_alias
+        let alias_keys: Vec<(String, String, String)> = {
+            let mut st = if only_lib.is_some() {
+                tx.prepare("SELECT DISTINCT lib, book_id, path FROM node_alias WHERE lib = ?1")
+                    .map_err(err)?
+            } else {
+                tx.prepare("SELECT DISTINCT lib, book_id, path FROM node_alias")
+                    .map_err(err)?
+            };
+            let mapper = |r: &rusqlite::Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?));
+            if let Some(lib) = only_lib {
+                st.query_map(params![lib], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            } else {
+                st.query_map([], mapper).map_err(err)?.collect::<Result<Vec<_>, _>>().map_err(err)?
+            }
+        };
+        for (lib, book_id, path) in alias_keys {
+            if book_id.is_empty() && path.is_empty() {
+                continue;
+            }
+            let b_opt = if book_id.is_empty() { None } else { Some(book_id.as_str()) };
+            let Some(nid) = resolver(&lib, b_opt, &path).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if book_id.is_empty() && path == nid {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO node_alias (lib, book_id, path, pos, alias)
+                 SELECT lib, '', ?4, pos, alias FROM node_alias
+                 WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
+                params![lib, book_id, path, nid],
+            )
+            .map_err(err)?;
+            tx.execute(
+                "DELETE FROM node_alias WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
+                params![lib, book_id, path],
+            )
+            .map_err(err)?;
+            updated += 1;
+        }
+
+        if only_lib.is_none() {
+            tx.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION))
+                .map_err(err)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(updated)
     }
 
     /// The properties set on one node (not those of its ancestors).
@@ -342,7 +517,9 @@ impl Overlay {
     }
 
     pub fn has_nav_properties(&self) -> bool {
-        self.map.keys().any(|(book, path)| book.is_empty() && path.starts_with("@nav/"))
+        self.map.keys().any(|(book, path)| {
+            book.is_empty() && (path.starts_with("@nav/") || path.starts_with("nav_"))
+        })
     }
 
     pub fn set_nav_ancestors(&mut self, nav: HashMap<String, Vec<(String, String)>>) { self.nav = nav; }
