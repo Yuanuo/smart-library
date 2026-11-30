@@ -174,8 +174,8 @@ export const aiSummarizeNoteTitle = (config, content) =>
 export const onAiStream = (fn) => listen("ai-stream", (e) => fn(e.payload));
 export const aiMindmapParse = (input, fallbackTitle = "脑图") =>
   invoke("ai_mindmap_parse", { input, fallbackTitle });
-export const aiDocText = (lib, bookId = null, path = null) =>
-  invoke("ai_doc_text", { lib, bookId, path });
+export const aiDocText = (lib, bookId = null, path = null, nodeId = null) =>
+  invoke("ai_doc_text", { lib, bookId, path, nodeId });
 export const aiSessionSave = (args) => invoke("ai_session_save", args);
 export const aiSessionGet = (id) => invoke("ai_session_get", { id });
 export const aiSessionLatest = (lib, path, nodeId = null) =>

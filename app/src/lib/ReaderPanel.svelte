@@ -185,7 +185,11 @@
     const { lib, bookId, path, query, phrase } = p;
     const reload = p.reload; // the note changed outside (a clipping was added)
     const loadKey = `${lib}|${bookId ?? ""}|${path ?? ""}|${query ?? ""}|${!!phrase}|${reload}`;
-    if (loadKey === lastLoadedKey && untrack(() => vol != null)) return;
+    if (loadKey === lastLoadedKey && untrack(() => vol != null)) {
+      // Invalidate any in-flight load from a transient intermediate query (A -> B -> A).
+      loadSeq += 1;
+      return;
+    }
     const seq = ++loadSeq;
     api
       .openNode(lib, bookId, path, query || null, !!phrase, untrack(() => p.nodeId || null))

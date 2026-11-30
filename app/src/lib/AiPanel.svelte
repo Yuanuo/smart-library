@@ -433,20 +433,30 @@
 
   function addRefItem(it) {
     const lib = it.lib;
+    const node_id = it.node_id || it.nodeId || null;
     const bookId = it.book_id || it.bookId || null;
     const path = it.path || "";
-    const key = `${lib}|${bookId || ""}|${path}`;
-    if (!refs.some((r) => `${r.lib}|${r.bookId || ""}|${r.path}` === key)) {
-      refs = [
-        ...refs,
-        {
-          lib,
-          bookId,
-          path,
-          title: it.title || it.label || path || bookId,
-          libTitle: it.lib_title || it.libTitle || "",
-        },
-      ];
+    const key = node_id ? `${lib}|id:${node_id}` : `${lib}|${bookId || ""}|${path}`;
+    if (!refs.some((r) => ((r.node_id || r.nodeId) ? `${r.lib}|id:${r.node_id || r.nodeId}` : `${r.lib}|${r.bookId || ""}|${r.path}`) === key)) {
+      const entry = {
+        lib,
+        node_id,
+        bookId,
+        path,
+        title: it.title || it.label || path || bookId,
+        libTitle: it.lib_title || it.libTitle || "",
+      };
+      refs = [...refs, entry];
+      if (!node_id && lib && (path || bookId)) {
+        api.resolveNode(lib, bookId, path || null).then((res) => {
+          if (!res?.node_id) return;
+          refs = refs.map((r) =>
+            r === entry || (!r.node_id && r.lib === lib && (r.bookId || null) === bookId && r.path === path)
+              ? { ...r, node_id: res.node_id, path: res.path || r.path }
+              : r,
+          );
+        }).catch(() => {});
+      }
     }
     showPicker = false;
     // If input had a trailing `@`, remove it
@@ -555,11 +565,12 @@
 
     // 3. Explicitly referenced documents (`refs`)
     for (const r of refs) {
-      const cacheKey = `${r.lib}|${r.bookId || ""}|${r.path || ""}`;
+      const nid = r.node_id || r.nodeId || null;
+      const cacheKey = nid ? `${r.lib}|id:${nid}` : `${r.lib}|${r.bookId || ""}|${r.path || ""}`;
       let fetched = docCache.get(cacheKey);
       if (!fetched) {
         try {
-          fetched = await api.aiDocText(r.lib, r.bookId || null, r.path || null);
+          fetched = await api.aiDocText(r.lib, r.bookId || null, r.path || null, nid);
           docCache.set(cacheKey, fetched);
         } catch (e) {
           blocks.push(`【引用文档《${r.title}》读取失败：${e}】`);
@@ -1010,7 +1021,7 @@
           <button
             type="button"
             class="link ref-link"
-            onclick={() => onOpenDoc?.({ lib: r.lib, bookId: r.bookId, path: r.path })}
+            onclick={() => onOpenDoc?.({ lib: r.lib, nodeId: r.node_id || r.nodeId || null, bookId: r.bookId, path: r.path })}
             title="点击打开该文档">
             📚 {r.title}
           </button>
