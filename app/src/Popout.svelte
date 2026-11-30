@@ -136,10 +136,11 @@
         lastLb = lb;
         emit("popout-progress", { tab: start.tab, lb, mode });
       }}
-      ontitle={(t, tooltip) => {
-        title = t;
+      ontitle={(t, tooltip, meta) => {
+        const pretty = meta?.parentTitle ? `${meta.parentTitle} - ${t}` : t;
+        title = pretty;
         tip = tooltip;
-        win.setTitle(`${t} — Smart Library`).catch(() => {});
+        win.setTitle(`${pretty} — Smart Library`).catch(() => {});
       }} />
     {/if}
   </div>

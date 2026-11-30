@@ -43,6 +43,7 @@ let tooltips = {}; // tab -> tooltip of its tab (title, author, path)
 let baseTooltips = {}; // tab -> base tooltip before appending tree path
 let tabTreePaths = {}; // tab -> string[] segments [libTitle, ..., docTitle]
 let tabChapterFlags = {}; // tab -> boolean (show immediate parent name as subtitle)
+let tabChapterParents = {}; // tab -> resolved parent display title from open_node
 const tabViews = new Map(); // tab -> reactive { icon, title, subtitle } for WorkspaceTab
 let states = {}; // tab -> the reactive state of its panel (for notes changed from outside)
 const readerClose = new Map(); // panel id -> editor and the original Dockview close action
@@ -256,9 +257,14 @@ function readerRenderer() {
           onprogress: (lb, mode) => recordProgress(tab, lb, mode),
           ontitle: (t, tooltip, meta) => {
             panelApi?.setTitle(t);
-            infos[panelApi.id] = { title: t, lib: state.lib, path: state.path, bookId: state.bookId, author: meta?.author || "" };
+            infos[panelApi.id] = { title: t, lib: state.lib, path: state.path, bookId: state.bookId, author: meta?.author || "", parentTitle: meta?.parentTitle || "" };
             if (panelApi?.isActive) ws.current = { ...infos[panelApi.id] };
             const id = panelApi.id;
+            if (meta && "parentTitle" in meta) {
+              tabChapterParents[id] = meta.parentTitle || "";
+              tabChapterFlags[id] = !!meta.parentTitle;
+              recomputeTabSubtitles();
+            }
             baseTooltips[id] = tooltip;
             tooltips[id] = tooltip;
             applyTooltip(id);
@@ -440,8 +446,8 @@ function recomputeTabSubtitles() {
   const subs = computeDisambiguators(items);
   for (const item of items) {
     let sub = subs.get(item.id) || "";
-    if (!sub && tabChapterFlags[item.id] && item.ancestors.length > 0) {
-      sub = item.ancestors[item.ancestors.length - 1];
+    if (!sub && tabChapterFlags[item.id]) {
+      sub = tabChapterParents[item.id] || (item.ancestors.length > 0 ? item.ancestors[item.ancestors.length - 1] : "");
     }
     const view = tabViews.get(item.id);
     if (view && view.subtitle !== sub) view.subtitle = sub;
@@ -470,6 +476,7 @@ function ensureTabChapterFlag(id, params = null, force = false) {
       if (!dv?.getPanel(id)) return;
       const val = r?.own?.is_chapter?.[0] ?? r?.derived?.is_chapter?.[0] ?? null;
       tabChapterFlags[id] = val === "on";
+      if (!tabChapterFlags[id]) delete tabChapterParents[id];
       recomputeTabSubtitles();
     })
     .catch(() => {});
@@ -1176,6 +1183,7 @@ export async function init(element, h) {
       dropActivation(panel.id);
       delete tabTreePaths[panel.id];
       delete tabChapterFlags[panel.id];
+      delete tabChapterParents[panel.id];
     }
     if (wasActive) lastActiveId = null;
 

@@ -3246,12 +3246,178 @@ pub struct ChapterDto {
     depth: usize,
 }
 
+/// Resolved display title of a document/node outside the directory tree.
+/// `title` is the node's own display title; `parent` is `Some(...)` when the
+/// node (directly or via inheritance) has `is_chapter = on` and has a parent
+/// node whose display title should accompany it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct DisplayTitle {
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+impl DisplayTitle {
+    pub(crate) fn pretty(&self) -> String {
+        match self.parent.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) if !self.title.is_empty() => format!("{} - {}", p, self.title),
+            Some(p) => p.to_string(),
+            None => self.title.clone(),
+        }
+    }
+}
+
+impl AppState {
+    /// Whether `is_chapter` is effectively enabled for `(l, book_id, path)`
+    /// (checking the node's own `.meta.json` / `props.db` first, then inherited
+    /// values from ancestor folders/notes/navigation groups).
+    pub(crate) fn node_is_chapter(&self, l: &Library, book_id: Option<&str>, path: &str) -> bool {
+        if l.kind == "zim" {
+            return false;
+        }
+        let mut own_val: Option<String> = if l.kind == "folder" && l.writable {
+            self.folder(l)
+                .ok()
+                .and_then(|f| f.dir_meta_own_dims(path).get("is_chapter").and_then(|v| v.first()).cloned())
+        } else {
+            None
+        };
+        if let Ok(local_own) = self.props.get(&l.id, book_id, path) {
+            if let Some(v) = local_own.get("is_chapter").and_then(|v| v.first()) {
+                own_val = Some(v.clone());
+            }
+        }
+        if let Some(v) = own_val {
+            return v == "on";
+        }
+        let mut derived_val: Option<String> = if l.kind == "folder" {
+            self.folder(l).ok().and_then(|f| {
+                let m = if l.writable { f.dir_meta_inherited_dims(path) } else { f.dir_meta_dims(path) };
+                m.and_then(|d| d.get("is_chapter").and_then(|v| v.first()).cloned())
+            })
+        } else {
+            None
+        };
+        if book_id.is_some() || !path.is_empty() {
+            if let Ok(overlay) = index_cmds::index_overlay(self, l) {
+                let inherited = if l.kind == "folder" {
+                    self.folder(l).ok().map(|f| f.inherited_properties(path, &overlay)).unwrap_or_default()
+                } else {
+                    let parents: Vec<(String, String)> = match l.kind.as_str() {
+                        "cbeta" | "html" if path.starts_with("@nav/") => {
+                            let mut current = "@nav".to_string();
+                            let mut parts: Vec<_> = path.trim_start_matches("@nav/").split('/').collect();
+                            parts.pop();
+                            parts
+                                .into_iter()
+                                .map(|part| {
+                                    current.push('/');
+                                    current.push_str(part);
+                                    (String::new(), current.clone())
+                                })
+                                .collect()
+                        }
+                        "cbeta" | "html" => overlay.nav_ancestors(book_id.unwrap_or(path)),
+                        "notes" => self
+                            .notes(l)
+                            .ok()
+                            .and_then(|s| s.rows().ok())
+                            .and_then(|rows| rows.into_iter().find(|r| r.id.to_string() == path))
+                            .map(|r| r.ancestors.into_iter().map(|id| (String::new(), id.to_string())).collect())
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    overlay.merged(&parents)
+                };
+                if let Some(v) = inherited.get("is_chapter").and_then(|v| v.first()) {
+                    derived_val = Some(v.clone());
+                }
+            }
+        }
+        derived_val.as_deref() == Some("on")
+    }
+
+    /// Resolve a node's immediate parent display title when `is_chapter` is
+    /// effectively enabled, or `None` otherwise.
+    pub(crate) fn chapter_parent_title(&self, l: &Library, book_id: Option<&str>, path: &str) -> Option<String> {
+        if !self.node_is_chapter(l, book_id, path) {
+            return None;
+        }
+        match l.kind.as_str() {
+            "folder" => {
+                let f = self.folder(l).ok()?;
+                let parent_rel = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                let name = if parent_rel.is_empty() {
+                    l.title.clone()
+                } else {
+                    f.display_title(parent_rel)
+                };
+                Some(name).filter(|s| !s.is_empty())
+            }
+            "notes" => {
+                let store = self.notes(l).ok()?;
+                let id: i64 = path.parse().ok()?;
+                let folders = store.folders_of(id).ok()?;
+                folders
+                    .last()
+                    .cloned()
+                    .or_else(|| Some(l.title.clone()))
+                    .filter(|s| !s.is_empty())
+            }
+            "cbeta" | "html" => {
+                let overlay = index_cmds::index_overlay(self, l).ok()?;
+                let nav_key = book_id.unwrap_or(path);
+                let ancestors = overlay.nav_ancestors(nav_key);
+                ancestors
+                    .last()
+                    .and_then(|(_, p)| p.strip_prefix("@nav/"))
+                    .and_then(|s| s.rsplit('/').next())
+                    .map(String::from)
+                    .or_else(|| Some(l.title.clone()))
+                    .filter(|s| !s.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve a node's live display title and optional chapter parent title,
+    /// falling back to `fallback_title` if the node cannot be read from source.
+    pub(crate) fn resolve_display_title(
+        &self,
+        l: &Library,
+        book_id: Option<&str>,
+        path: &str,
+        fallback_title: &str,
+    ) -> DisplayTitle {
+        let live_title = match l.kind.as_str() {
+            "folder" if !path.is_empty() => self
+                .folder(l)
+                .ok()
+                .filter(|f| f.abs(path).is_ok_and(|p| p.exists()))
+                .map(|f| f.display_title(path))
+                .filter(|t| !t.is_empty()),
+            "notes" if !path.is_empty() => path
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| self.notes(l).ok().and_then(|s| s.get(id).ok().flatten()))
+                .map(|n| n.title)
+                .filter(|t| !t.is_empty()),
+            _ => None,
+        };
+        let title = live_title.unwrap_or_else(|| fallback_title.to_string());
+        let parent = self.chapter_parent_title(l, book_id, path);
+        DisplayTitle { title, parent }
+    }
+}
+
 #[derive(Serialize)]
 pub struct ReaderDto {
     lib: String,
     kind: String,
     book_id: Option<String>,
     title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_title: Option<String>,
     author: String,
     path: String,
     juan: u16,
@@ -3358,7 +3524,7 @@ pub async fn open_node(
         let plain = z.article(i, None)?;
         let (ranges, hits, first_hit_lb) = hits_of(&plain.search_view(), query.as_deref(), phrase);
         let a = z.article(i, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
-        return Ok(ReaderDto { lib: l.id.clone(), kind: l.kind.clone(), book_id: None, title, author: String::new(), path: path.clone(), juan: 0, label: String::new(), volumes: vec![],
+        return Ok(ReaderDto { lib: l.id.clone(), kind: l.kind.clone(), book_id: None, title, parent_title: None, author: String::new(), path: path.clone(), juan: 0, label: String::new(), volumes: vec![],
             chapters: a.headings.iter().map(|h| ChapterDto { title: h.text.clone(), path: path.clone(), lb: Some(h.lb.clone()), depth: h.level.saturating_sub(1) as usize }).collect(),
             lines: line_view(&a.text, &ranges), html: a.html.unwrap_or_default(), hits, first_hit_lb, raw: None, writable: false, stamp: None, view_extra: view_extra(&path), content_type: String::new(), attribution: a.attribution });
     }
@@ -3368,6 +3534,7 @@ pub async fn open_node(
         let path = path.ok_or("没有指定笔记")?;
         let id: i64 = path.parse().map_err(|_| format!("不是笔记：{}", path))?;
         let note = store.get(id)?.ok_or("笔记不存在")?;
+        let parent_title = state.chapter_parent_title(&l, None, &path);
         if note.content_type == smart_library_core::mindmap::TYPE || note.content_type == smart_library_core::whiteboard::TYPE {
             // a mind map or a whiteboard: the reader shows it with its own component
             return Ok(ReaderDto {
@@ -3375,6 +3542,7 @@ pub async fn open_node(
                 kind: l.kind.clone(),
                 book_id: None,
                 title: note.title.clone(),
+                parent_title,
                 author: store.folders_of(id)?.join(" / "),
                 path: path.clone(),
                 juan: 0,
@@ -3402,6 +3570,7 @@ pub async fn open_node(
             kind: l.kind.clone(),
             book_id: None,
             title: note.title.clone(),
+            parent_title,
             author: store.folders_of(id)?.join(" / "),
             path: path.clone(),
             juan: 0,
@@ -3454,11 +3623,13 @@ pub async fn open_node(
                 Some(t) => Some(t),
                 None => Some(f.read_raw(&path)?),
             };
+            let parent_title = state.chapter_parent_title(&l, None, &path);
             return Ok(ReaderDto {
                 lib: l.id.clone(),
                 kind: l.kind.clone(),
                 book_id: None,
                 title: f.display_title(&path),
+                parent_title,
                 author: path.rsplit_once('/').map(|(d, _)| d.replace('/', " / ")).unwrap_or_default(),
                 path: path.clone(),
                 juan: 0,
@@ -3481,12 +3652,14 @@ pub async fn open_node(
         let (ranges, hits, first_hit_lb) = hits_of(&plain.text, query.as_deref(), phrase);
         let a = f.article(&path, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
         let title = f.display_title(&path);
+        let parent_title = state.chapter_parent_title(&l, None, &path);
         let dir = path.rsplit_once('/').map(|(d, _)| d.replace('/', " / ")).unwrap_or_default();
         return Ok(ReaderDto {
             lib: l.id.clone(),
             kind: l.kind.clone(),
             book_id: None,
             title,
+            parent_title,
             author: dir,
             path: path.clone(),
             juan: 0,
@@ -3534,11 +3707,13 @@ pub async fn open_node(
         let (ranges, hits, first_hit_lb) = hits_of(&plain.text, query.as_deref(), phrase);
         let a = bc.article(&path, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
         let siblings = t.siblings(&path);
+        let parent_title = state.chapter_parent_title(&l, None, &path);
         return Ok(ReaderDto {
             lib: l.id.clone(),
             kind: l.kind.clone(),
             book_id: None,
             title: leaf.title.clone(),
+            parent_title,
             author: if a.meta.authors.is_empty() {
                 leaf.folders.join(" / ")
             } else {
@@ -3598,11 +3773,13 @@ pub async fn open_node(
     if let Some(toc) = bc.outline(&book_id) {
         flatten_chapters(&toc.chapters, 0, &mut chapters);
     }
+    let parent_title = state.chapter_parent_title(&l, Some(&book_id), &vol.path);
     Ok(ReaderDto {
         lib: l.id.clone(),
         kind: l.kind.clone(),
         book_id: Some(book_id.clone()),
         title: book.title.clone(),
+        parent_title,
         author: book.author_info.clone(),
         path: vol.path.clone(),
         juan: vol.idx,
@@ -6996,6 +7173,46 @@ mod library_id_tests {
         let meta = folder::read_library_meta(&root);
         assert_eq!(meta.id.as_deref(), Some("public-notes"));
         assert_eq!(meta.title.as_deref(), Some("公共笔记库"));
+
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn resolve_display_title_uses_chapter_parent_and_respects_override() {
+        let tmp = std::env::temp_dir().join(format!("sl_display_title_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("books");
+        std::fs::create_dir_all(root.join("book1")).unwrap();
+        std::fs::write(root.join("book1/00.md"), "序言\n").unwrap();
+        std::fs::write(root.join("book1/appendix.md"), "附录\n").unwrap();
+        std::fs::write(
+            root.join("book1/.meta.json"),
+            r#"{"." : {"title": "大圆满心性休息", "is_chapter": true}, "list": [{"name": "00.md", "title": "序"}, {"name": "appendix.md", "title": "独立附录", "is_chapter": false}]}"#,
+        )
+        .unwrap();
+
+        let lib = Library {
+            id: "books-lib".into(),
+            kind: "folder".into(),
+            title: "典籍".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            writable: true,
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        state.libraries.write().unwrap().push(lib.clone());
+
+        let ch = state.resolve_display_title(&lib, None, "book1/00.md", "fallback");
+        assert_eq!(ch.title, "序");
+        assert_eq!(ch.parent.as_deref(), Some("大圆满心性休息"));
+        assert_eq!(ch.pretty(), "大圆满心性休息 - 序");
+
+        let ov = state.resolve_display_title(&lib, None, "book1/appendix.md", "fallback");
+        assert_eq!(ov.title, "独立附录");
+        assert_eq!(ov.parent, None);
+        assert_eq!(ov.pretty(), "独立附录");
 
         drop(state);
         std::fs::remove_dir_all(&tmp).unwrap();
