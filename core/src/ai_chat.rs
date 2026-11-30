@@ -236,6 +236,34 @@ impl AiChatStore {
         .map_err(err)
     }
 
+    /// Fallback lookup strictly for unmigrated legacy rows (`node_id = ''`) at `(lib, path)`.
+    /// Never matches sessions already bound to another `node_id`.
+    pub fn latest_for_legacy_doc(&self, lib: &str, path: &str) -> Result<Option<AiSession>, String> {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, updated
+             FROM ai_sessions WHERE lib = ?1 AND node_id = '' AND path = ?2 ORDER BY updated DESC, id DESC LIMIT 1",
+            params![lib, path],
+            |r| {
+                Ok(AiSession {
+                    id: r.get(0)?,
+                    scope_kind: r.get(1)?,
+                    lib: r.get(2)?,
+                    node_id: r.get(3)?,
+                    path: r.get(4)?,
+                    book_id: r.get(5)?,
+                    title: r.get(6)?,
+                    doc_title: r.get(7)?,
+                    messages_json: r.get(8)?,
+                    refs_json: r.get(9)?,
+                    updated: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(err)
+    }
+
     /// List session summaries; when `lib` and `path` are given (non-empty),
     /// only sessions for that document are returned; otherwise all sessions.
     pub fn list_sessions(&self, lib: Option<&str>, path: Option<&str>, limit: usize) -> Result<Vec<AiSessionSummary>, String> {
@@ -301,6 +329,52 @@ impl AiChatStore {
             })
             .map_err(err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    /// Fallback listing strictly for unmigrated legacy rows (`node_id = ''`) at `(lib, path)`.
+    pub fn list_for_legacy_doc(
+        &self,
+        lib: &str,
+        path: &str,
+        limit: usize,
+    ) -> Result<Vec<AiSessionSummary>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT id, scope_kind, lib, node_id, path, book_id, title, doc_title, updated
+                 FROM ai_sessions WHERE lib = ?1 AND node_id = '' AND path = ?2 ORDER BY updated DESC, id DESC LIMIT ?3",
+            )
+            .map_err(err)?;
+        let rows = st
+            .query_map(params![lib, path, limit as i64], |r| {
+                Ok(AiSessionSummary {
+                    id: r.get(0)?,
+                    scope_kind: r.get(1)?,
+                    lib: r.get(2)?,
+                    node_id: r.get(3)?,
+                    path: r.get(4)?,
+                    book_id: r.get(5)?,
+                    title: r.get(6)?,
+                    doc_title: r.get(7)?,
+                    updated: r.get(8)?,
+                })
+            })
+            .map_err(err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
+    /// Return distinct library IDs that still have unmigrated (`node_id = ''`) document sessions.
+    pub fn unmigrated_libs(&self) -> Vec<String> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) = c.prepare(
+            "SELECT DISTINCT lib FROM ai_sessions WHERE node_id = '' AND lib != '' AND path != ''",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
     }
 
     pub fn delete_session(&self, id: i64) -> Result<(), String> {

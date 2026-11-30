@@ -152,6 +152,9 @@ impl SnapshotStore {
         };
         let mut updated = 0usize;
         for (lib, doc_id) in rows {
+            if doc_id.is_empty() || crate::node_id::is_hashed_node_id(&doc_id) {
+                continue;
+            }
             let Some(nid) = resolver(&lib, None, &doc_id).filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -171,6 +174,31 @@ impl SnapshotStore {
         }
         tx.commit().map_err(err)?;
         Ok(updated)
+    }
+
+    /// Return distinct library IDs that still have potentially unmigrated non-deleted
+    /// snapshots (e.g. folder paths skipped while the library was offline).
+    pub fn unmigrated_libs(&self) -> Vec<String> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) =
+            c.prepare("SELECT DISTINCT lib, doc_id FROM snapshots WHERE kind != 'deleted'")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        else {
+            return Vec::new();
+        };
+        let mut libs = std::collections::BTreeSet::new();
+        for (lib, doc_id) in rows.flatten() {
+            if !doc_id.is_empty()
+                && !crate::node_id::is_hashed_node_id(&doc_id)
+                && !doc_id.chars().all(|ch| ch.is_ascii_digit())
+            {
+                libs.insert(lib);
+            }
+        }
+        libs.into_iter().collect()
     }
 
     fn read_policy_locked(c: &Connection) -> Result<SnapshotPolicy, String> {

@@ -155,6 +155,9 @@ impl AppState {
         smart_library_core::dynasty::set_user(&std::fs::read_to_string(config_dir.join("dynasties.txt")).unwrap_or_default());
         smart_library_core::pinyin::set_user(&std::fs::read_to_string(config_dir.join("pinyin.txt")).unwrap_or_default());
         let data_dir_for_history = data_dir.join("history.db");
+        // Snapshot pre-nodeId SQLite databases BEFORE opening them so no `init()`
+        // schema rewrite or deduplication can alter files prior to backup.
+        node_cmds::snapshot_pre_nodeid_backup_if_needed(&config_dir, &data_dir);
         let window_file = data_dir.join("window.json");
         let window_state = std::fs::read_to_string(&window_file)
             .ok()
@@ -348,11 +351,13 @@ impl AppState {
             return Ok(f.clone());
         }
         let f = Arc::new(FolderLibrary::open(Path::new(&lib.source), filter_of(lib))?.with_writable(lib.writable));
+        // Insert into cache BEFORE sidecar_load / queue_folder_property_changes so
+        // downstream `index_overlay -> resolve_from_node_id -> folder()` never recurses.
+        self.folders.write().unwrap().insert(lib.id.clone(), f.clone());
         if lib.writable {
             let _ = self.sidecar_load(lib); // a bad file leaves what we have
         }
         let _ = self.queue_folder_property_changes(lib, &f);
-        self.folders.write().unwrap().insert(lib.id.clone(), f.clone());
         Ok(f)
     }
 
@@ -2952,7 +2957,9 @@ pub async fn restore_deleted_note(lib: String, id: i64, state: State<'_, AppStat
             }
             if !m.tags.is_empty() {
                 let title = store.get(nid)?.map(|n| n.title).unwrap_or_default();
-                state.marks.set_node_tags(&lib, None, &path, &title, &lib_title, &m.tags)?;
+                state
+                    .marks
+                    .set_node_tags_by_id(&lib, &path, None, &path, &title, &lib_title, &m.tags)?;
             }
         }
     }

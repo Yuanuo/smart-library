@@ -41,6 +41,66 @@ fn err(e: rusqlite::Error) -> String {
     format!("历史记录出错：{}", e)
 }
 
+/// Merge two JSON object strings (`keep` takes precedence over `fallback`).
+fn merge_extra_json(keep: Option<&str>, fallback: Option<&str>) -> Option<String> {
+    match (keep, fallback) {
+        (Some(k), Some(f)) => {
+            let mut merged = serde_json::from_str::<Value>(f)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            if let Some(ko) = serde_json::from_str::<Value>(k)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+            {
+                for (key, val) in ko {
+                    merged.insert(key, val);
+                }
+            }
+            if merged.is_empty() {
+                Some(k.to_string())
+            } else {
+                serde_json::to_string(&Value::Object(merged)).ok().or_else(|| Some(k.to_string()))
+            }
+        }
+        (Some(k), None) => Some(k.to_string()),
+        (None, Some(f)) => Some(f.to_string()),
+        (None, None) => None,
+    }
+}
+
+/// Merge `src_id` into `dst_id` (preserving `dst`'s fields when present,
+/// filling missing `lb`/`mode`/`extra`, summing `visits`, taking max `opened`),
+/// then delete `src_id`.
+fn merge_history_rows(tx: &Connection, dst_id: i64, src_id: i64) -> Result<(), String> {
+    let (d_lb, d_mode, d_opened, d_visits, d_extra): (Option<String>, Option<String>, i64, i64, Option<String>) = tx
+        .query_row(
+            "SELECT lb, mode, opened, visits, extra FROM history WHERE id = ?1",
+            params![dst_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(err)?;
+    let (s_lb, s_mode, s_opened, s_visits, s_extra): (Option<String>, Option<String>, i64, i64, Option<String>) = tx
+        .query_row(
+            "SELECT lb, mode, opened, visits, extra FROM history WHERE id = ?1",
+            params![src_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(err)?;
+    let merged_lb = d_lb.filter(|s| !s.is_empty()).or(s_lb);
+    let merged_mode = d_mode.filter(|s| !s.is_empty()).or(s_mode);
+    let merged_opened = d_opened.max(s_opened);
+    let merged_visits = d_visits.saturating_add(s_visits);
+    let merged_extra = merge_extra_json(d_extra.as_deref(), s_extra.as_deref());
+    tx.execute(
+        "UPDATE history SET lb = ?2, mode = ?3, opened = ?4, visits = ?5, extra = ?6 WHERE id = ?1",
+        params![dst_id, merged_lb, merged_mode, merged_opened, merged_visits, merged_extra],
+    )
+    .map_err(err)?;
+    tx.execute("DELETE FROM history WHERE id = ?1", params![src_id]).map_err(err)?;
+    Ok(())
+}
+
 impl History {
     pub fn open(path: &Path) -> Result<History, String> {
         if let Some(dir) = path.parent() {
@@ -111,12 +171,49 @@ impl History {
             tx.commit().map_err(err)?;
         }
 
-        // Deduplicate any pre-existing duplicate `(lib, node_id)` rows before creating the unique index.
+        // Losslessly merge any pre-existing duplicate `(lib, node_id)` rows (keeping the most
+        // recently opened row as primary) before creating the unique index.
+        {
+            let tx = conn.transaction().map_err(err)?;
+            let dup_groups: Vec<(String, String)> = {
+                let mut st = tx
+                    .prepare(
+                        "SELECT lib, node_id FROM history WHERE node_id != ''
+                         GROUP BY lib, node_id HAVING COUNT(*) > 1",
+                    )
+                    .map_err(err)?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(err)?;
+                rows
+            };
+            for (lib, nid) in dup_groups {
+                let ids: Vec<i64> = {
+                    let mut st = tx
+                        .prepare(
+                            "SELECT id FROM history WHERE lib = ?1 AND node_id = ?2
+                             ORDER BY opened DESC, id DESC",
+                        )
+                        .map_err(err)?;
+                    let rows = st
+                        .query_map(params![lib, nid], |r| r.get::<_, i64>(0))
+                        .map_err(err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(err)?;
+                    rows
+                };
+                if let Some((&keep_id, rest)) = ids.split_first() {
+                    for &drop_id in rest {
+                        merge_history_rows(&tx, keep_id, drop_id)?;
+                    }
+                }
+            }
+            tx.commit().map_err(err)?;
+        }
         conn.execute_batch(
-            "DELETE FROM history WHERE node_id != '' AND id NOT IN (
-                 SELECT MAX(id) FROM history WHERE node_id != '' GROUP BY lib, node_id
-             );
-             CREATE INDEX IF NOT EXISTS history_node ON history(lib, node_id);
+            "CREATE INDEX IF NOT EXISTS history_node ON history(lib, node_id);
              CREATE UNIQUE INDEX IF NOT EXISTS history_by_node
                  ON history(lib, node_id) WHERE node_id != '';
              CREATE UNIQUE INDEX IF NOT EXISTS history_legacy_path
@@ -134,6 +231,18 @@ impl History {
     pub fn set_user_version(&self, v: u32) -> Result<(), String> {
         let c = self.conn.lock().unwrap();
         c.execute_batch(&format!("PRAGMA user_version = {v};")).map_err(err)
+    }
+
+    /// Libraries that still have unmigrated (`node_id = ''`) history rows.
+    pub fn unmigrated_libs(&self) -> Vec<String> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) = c.prepare("SELECT DISTINCT lib FROM history WHERE node_id = ''") else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
     }
 
     /// A document was opened, keyed strictly by `(lib, node_id)` so a new node
@@ -310,25 +419,29 @@ impl History {
             let Some(nid) = resolver(&lib, book_id.as_deref(), &path).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let exists: bool = tx
+            let legacy_id: Option<i64> = tx
                 .query_row(
-                    "SELECT 1 FROM history WHERE lib = ?1 AND node_id = ?2 LIMIT 1",
-                    params![lib, nid],
-                    |_| Ok(true),
+                    "SELECT id FROM history WHERE lib = ?1 AND node_id = '' AND path = ?2 LIMIT 1",
+                    params![lib, path],
+                    |r| r.get(0),
                 )
                 .optional()
-                .map_err(err)?
-                .unwrap_or(false);
-            if exists {
-                tx.execute(
-                    "DELETE FROM history WHERE lib = ?1 AND node_id = '' AND path = ?2",
-                    params![lib, path],
-                )
                 .map_err(err)?;
+            let Some(src_id) = legacy_id else { continue };
+            let target_id: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM history WHERE lib = ?1 AND node_id = ?2 LIMIT 1",
+                    params![lib, nid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(err)?;
+            if let Some(dst_id) = target_id {
+                merge_history_rows(&tx, dst_id, src_id)?;
             } else {
                 tx.execute(
-                    "UPDATE history SET node_id = ?3 WHERE lib = ?1 AND node_id = '' AND path = ?2",
-                    params![lib, path, nid],
+                    "UPDATE history SET node_id = ?2 WHERE id = ?1",
+                    params![src_id, nid],
                 )
                 .map_err(err)?;
             }
@@ -643,5 +756,41 @@ mod tests {
         let remaining = h.list("", 10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].node_id, "n1111111111111111");
+    }
+
+    #[test]
+    fn migrate_to_node_ids_merges_legacy_row_into_existing_node_row() {
+        let h = History::memory().unwrap();
+        // Legacy unmigrated row (e.g. library was offline during startup migration)
+        h.touch("lib", "doc.md", None, "旧标题").unwrap();
+        h.set_progress("lib", "doc.md", "128", Some("para")).unwrap();
+        h.patch_extra("lib", "doc.md", &serde_json::json!({ "zoom": 1.5, "keep": true }), None).unwrap();
+
+        // After the library comes back online, the user opens the doc before migration runs,
+        // creating a new row with `node_id` set (no lb/mode yet, different extra key).
+        h.touch_node("lib", "n1111111111111111", "doc.md", None, "新标题").unwrap();
+        h.patch_extra_node("lib", "n1111111111111111", "doc.md", &serde_json::json!({ "zoom": 2.0 }), None).unwrap();
+
+        assert_eq!(h.unmigrated_libs(), vec!["lib".to_string()]);
+        let updated = h
+            .migrate_to_node_ids(Some("lib"), |_, _, p| {
+                if p == "doc.md" { Some("n1111111111111111".into()) } else { None }
+            })
+            .unwrap();
+        assert_eq!(updated, 1);
+        assert!(h.unmigrated_libs().is_empty());
+
+        let rows = h.list("", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.node_id, "n1111111111111111");
+        assert_eq!(row.visits, 2, "visits must be summed across merged rows");
+        assert_eq!(row.lb.as_deref(), Some("128"), "missing lb must be filled from legacy row");
+        assert_eq!(row.mode.as_deref(), Some("para"), "missing mode must be filled from legacy row");
+        assert_eq!(
+            row.extra,
+            Some(serde_json::json!({ "zoom": 2.0, "keep": true })),
+            "extra JSON must merge keys with newer row winning conflicts"
+        );
     }
 }

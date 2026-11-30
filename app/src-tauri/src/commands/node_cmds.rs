@@ -38,6 +38,57 @@ pub struct ResolvedNodeDto {
     pub resolved: bool,
 }
 
+/// Snapshot pre-nodeId SQLite DBs and JSON state into `<data_dir>/.pre-nodeid-backup`
+/// **before** any DB is opened or schema-migrated (e.g., before `History::init` rebuilds
+/// `history.db`). No-op if the backup directory already exists or all existing DBs are
+/// already at their target `user_version`.
+pub(crate) fn snapshot_pre_nodeid_backup_if_needed(config_dir: &Path, data_dir: &Path) {
+    let bak_dir = data_dir.join(".pre-nodeid-backup");
+    if bak_dir.exists() {
+        return;
+    }
+    let db_targets: &[(&str, u32)] = &[
+        ("history.db", smart_library_core::history::SCHEMA_VERSION),
+        ("marks.db", smart_library_core::marks::SCHEMA_VERSION),
+        ("props.db", smart_library_core::props::SCHEMA_VERSION),
+        ("ai_chat.db", smart_library_core::ai_chat::SCHEMA_VERSION),
+        ("snapshots.db", smart_library_core::snapshots::SCHEMA_VERSION),
+    ];
+    let any_needs_migration = db_targets.iter().any(|(name, target)| {
+        let p = data_dir.join(name);
+        if !p.is_file() {
+            return false;
+        }
+        smart_library_core::backup::sqlite_user_version(&p).unwrap_or(0) < (*target as i64)
+    });
+    if !any_needs_migration {
+        return;
+    }
+    if std::fs::create_dir_all(&bak_dir).is_err() {
+        return;
+    }
+    for (db_name, _) in db_targets {
+        let src = data_dir.join(db_name);
+        if src.is_file() {
+            let dst = bak_dir.join(db_name);
+            if let Err(e) = smart_library_core::backup::snapshot_sqlite(&src, &dst) {
+                eprintln!(
+                    "pre-nodeid SQLite snapshot failed for {db_name}, falling back to copy: {e}"
+                );
+                let _ = std::fs::copy(&src, &dst);
+            }
+        }
+    }
+    let ws_src = data_dir.join("workspace.json");
+    if ws_src.is_file() {
+        let _ = std::fs::copy(&ws_src, bak_dir.join("workspace.json"));
+    }
+    let settings_src = config_dir.join("settings.json");
+    if settings_src.is_file() {
+        let _ = std::fs::copy(&settings_src, bak_dir.join("settings.json"));
+    }
+}
+
 impl AppState {
     pub(crate) fn virtual_tree_path(&self, lib_id: &str) -> PathBuf {
         self.data_dir.join("repos").join(lib_id).join(VIRTUAL_TREE_FILE)
@@ -92,12 +143,24 @@ impl AppState {
         if report.changed || !vt_path.is_file() {
             vt.save(&vt_path)?;
         }
+        let pending = vt.pending_rekeys().to_vec();
         let mut rekey_err: Option<String> = None;
-        for (old_id, new_id) in &report.rekey_pairs {
-            if let Err(e) = self.rekey_node_id_all_dbs(&lib.id, old_id, new_id) {
-                eprintln!("{e}");
-                rekey_err.get_or_insert(e);
+        let mut cleared_any = false;
+        for (old_id, new_id) in pending {
+            match self.rekey_node_id_all_dbs(&lib.id, &old_id, &new_id) {
+                Ok(()) => {
+                    if vt.mark_rekey_done(&old_id, &new_id) {
+                        cleared_any = true;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    rekey_err.get_or_insert(e);
+                }
             }
+        }
+        if cleared_any {
+            vt.save(&vt_path)?;
         }
         self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
         if let Some(e) = rekey_err {
@@ -430,14 +493,22 @@ impl AppState {
                         .get(&lib.id)
                         .and_then(|idx| idx.rel_for_id(&lookup_id).map(str::to_string))
                     {
-                        return Some(ResolvedTarget {
-                            lib: lib.id,
-                            node_id: lookup_id,
-                            book_id: None,
-                            path: rel,
-                        });
+                        // Verify on disk that `rel` still belongs to `lookup_id` so an external
+                        // move/replacement at the old path never returns a stale file.
+                        let still_valid = self
+                            .folder(&lib)
+                            .ok()
+                            .is_some_and(|f| f.stored_node_id(&rel).as_deref() == Some(lookup_id.as_str()));
+                        if still_valid {
+                            return Some(ResolvedTarget {
+                                lib: lib.id,
+                                node_id: lookup_id,
+                                book_id: None,
+                                path: rel,
+                            });
+                        }
                     }
-                    // Refresh once in case of external edits
+                    // Refresh once in case of external edits, moves, or replacements
                     self.refresh_folder_node_index(&lib);
                     let rel = self
                         .folder_node_indexes
@@ -530,40 +601,33 @@ impl AppState {
             self.ai_chat.user_version().unwrap_or(0) < smart_library_core::ai_chat::SCHEMA_VERSION;
 
         if !(need_marks || need_props || need_history || need_snapshots || need_ai) {
+            // Even after all 5 DBs reached `user_version >= 1`, libraries that were
+            // offline during initial startup migration may still have unmigrated rows.
+            // Auto-retry any such library once its source path is back online.
+            let mut pending_libs = std::collections::BTreeSet::new();
+            pending_libs.extend(self.marks.unmigrated_libs());
+            pending_libs.extend(self.history.unmigrated_libs());
+            pending_libs.extend(self.ai_chat.unmigrated_libs());
+            pending_libs.extend(self.props.unmigrated_libs());
+            pending_libs.extend(self.snapshots.unmigrated_libs());
+            for lib_id in pending_libs {
+                let Ok(l) = self.library(&lib_id) else { continue };
+                let online = match l.kind.as_str() {
+                    "folder" => Path::new(&l.source).is_dir(),
+                    "cbeta" | "html" => Path::new(&l.source).exists(),
+                    "zim" => Path::new(&l.source).is_file(),
+                    _ => true,
+                };
+                if online {
+                    self.migrate_library_node_ids(&lib_id);
+                }
+            }
             return;
         }
 
-        // 1. Consistent safety snapshot before migration (VACUUM INTO for SQLite DBs
-        //    so WAL-mode databases like `snapshots.db` are captured consistently).
-        let bak_dir = self.data_dir.join(".pre-nodeid-backup");
-        if !bak_dir.exists() {
-            if std::fs::create_dir_all(&bak_dir).is_ok() {
-                for db_name in [
-                    "history.db",
-                    "marks.db",
-                    "props.db",
-                    "ai_chat.db",
-                    "snapshots.db",
-                ] {
-                    let src = self.data_dir.join(db_name);
-                    if src.is_file() {
-                        let dst = bak_dir.join(db_name);
-                        if let Err(e) = smart_library_core::backup::snapshot_sqlite(&src, &dst) {
-                            eprintln!("pre-nodeid SQLite snapshot failed for {db_name}, falling back to copy: {e}");
-                            let _ = std::fs::copy(&src, &dst);
-                        }
-                    }
-                }
-                let ws_src = self.data_dir.join("workspace.json");
-                if ws_src.is_file() {
-                    let _ = std::fs::copy(&ws_src, bak_dir.join("workspace.json"));
-                }
-                let settings_src = self.config_dir.join("settings.json");
-                if settings_src.is_file() {
-                    let _ = std::fs::copy(&settings_src, bak_dir.join("settings.json"));
-                }
-            }
-        }
+        // 1. Consistent safety snapshot before migration (also called in AppState::new
+        //    before opening any DB; kept here as an idempotent guard for tests/direct calls).
+        snapshot_pre_nodeid_backup_if_needed(&self.config_dir, &self.data_dir);
 
         // 2. Sync online read-only folder VirtualTrees and writable folder indexes.
         let libs = self.libraries.read().unwrap().clone();
@@ -1065,6 +1129,265 @@ mod tests {
         chapter_dims.insert("is_chapter".into(), vec!["off".into()]);
         state.props.set_by_id(&lib.id, &file_nid, &chapter_dims).unwrap();
         assert!(!state.node_is_chapter(&lib, None, "专题/文章.md"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn folder_first_load_with_indexed_nodeid_props_does_not_recurse() {
+        let root = make_tmp("folder_no_recurse");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("rw_src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.md"), "# A\nhello\n").unwrap();
+
+        let state = AppState::new(cfg.clone(), data.clone());
+        let lib = Library {
+            id: "rw-rec".into(),
+            kind: "folder".into(),
+            title: "递归测试".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Populate a dummy index directory and a node_id prop so `queue_folder_property_changes`
+        // enters `index_overlay -> resolve_from_node_id` on cold start.
+        let idx_dir = data.join("repos").join(&lib.id).join("index");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let mut dims = smart_library_core::props::Dims::new();
+        dims.insert("tags".into(), vec!["测试".into()]);
+        state.props.set_by_id(&lib.id, "n1111111111111111", &dims).unwrap();
+
+        // Cold-loading `state.folder(&lib)` must complete without stack overflow.
+        let f = state.folder(&lib).unwrap();
+        assert_eq!(f.root.as_path(), src.as_path());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_folder_node_index_refreshes_after_external_move_and_replace() {
+        let root = make_tmp("stale_index_refresh");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("rw_src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.md"), "# Old A\n").unwrap();
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "rw-move".into(),
+            kind: "folder".into(),
+            title: "外部移动测试".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Assign ID to `a.md` and warm up `folder_node_indexes`.
+        let folder = state.folder(&lib).unwrap();
+        folder.assign_node_ids(false).unwrap();
+        let old_id = folder.stored_node_id("a.md").unwrap();
+        state.ensure_folder_node_index(&lib).unwrap();
+        assert_eq!(
+            state.resolve_from_node_id(&lib.id, &old_id).map(|t| t.path),
+            Some("a.md".into())
+        );
+
+        // Simulate external move of `a.md` -> `b.md` (carrying its ID in `.meta.json`)
+        // and a brand new file placed at `a.md` with a different ID.
+        fs::rename(src.join("a.md"), src.join("b.md")).unwrap();
+        fs::write(src.join("a.md"), "# Brand New A\n").unwrap();
+        let meta_path = src.join(".meta.json");
+        let new_id = "n9999999999999999";
+        let meta_json = serde_json::json!({
+            "list": [
+                { "name": "a.md", "id": new_id },
+                { "name": "b.md", "id": old_id }
+            ]
+        });
+        fs::write(&meta_path, serde_json::to_vec_pretty(&meta_json).unwrap()).unwrap();
+
+        // Without manually refreshing `folder_node_indexes`, resolving `old_id` must detect
+        // the mismatch at `a.md`, refresh the index, and resolve to `b.md`.
+        let resolved = state.resolve_from_node_id(&lib.id, &old_id).unwrap();
+        assert_eq!(resolved.path, "b.md");
+        assert_eq!(resolved.node_id, old_id);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ai_session_fallback_does_not_hijack_other_node_at_same_path() {
+        let store = smart_library_core::ai_chat::AiChatStore::memory().unwrap();
+        // Old node at `a.md` has a session with its own `node_id`.
+        store
+            .save_session_with_node(
+                None,
+                "doc",
+                "lib1",
+                "n1111111111111111",
+                "a.md",
+                None,
+                "旧文档会话",
+                "旧文档",
+                "[]",
+                "[]",
+            )
+            .unwrap();
+        // A new node at recycled path `a.md` has no sessions of its own:
+        assert!(store.latest_for_node("lib1", "n2222222222222222").unwrap().is_none());
+        // Legacy fallback must only match `node_id = ''`, NEVER `n1111111111111111`.
+        assert!(store.latest_for_legacy_doc("lib1", "a.md").unwrap().is_none());
+        assert!(store.list_for_legacy_doc("lib1", "a.md", 10).unwrap().is_empty());
+
+        // An unmigrated legacy session (`node_id = ''`) IS still returned by legacy fallback.
+        store
+            .save_session_with_node(
+                None,
+                "doc",
+                "lib1",
+                "",
+                "a.md",
+                None,
+                "遗留会话",
+                "旧文档",
+                "[]",
+                "[]",
+            )
+            .unwrap();
+        assert_eq!(
+            store.latest_for_legacy_doc("lib1", "a.md").unwrap().unwrap().title,
+            "遗留会话"
+        );
+        assert_eq!(store.unmigrated_libs(), vec!["lib1".to_string()]);
+    }
+
+    #[test]
+    fn virtual_tree_pending_rekeys_persist_and_clear_on_retry() {
+        let root = make_tmp("vt_pending_rekeys");
+        let vt_path = root.join("virtual-tree.json");
+
+        let mut vt = VirtualTree::default();
+        let r1 = vt.sync_with_entries(vec![smart_library_core::folder::FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: None,
+            size: 10,
+            mtime: 100,
+        }]);
+        assert!(r1.rekey_pairs.is_empty());
+        let old_id = vt.id_for_rel("a.md").unwrap().to_string();
+
+        // `.meta.json` later assigns an authoritative ID.
+        let r2 = vt.sync_with_entries(vec![smart_library_core::folder::FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: Some("n2222222222222222".into()),
+            size: 10,
+            mtime: 100,
+        }]);
+        assert_eq!(r2.rekey_pairs, vec![(old_id.clone(), "n2222222222222222".into())]);
+        assert_eq!(vt.pending_rekeys(), &[(old_id.clone(), "n2222222222222222".into())]);
+
+        // Persist before DB rekey completes (simulating partial failure / crash) and reload.
+        vt.save(&vt_path).unwrap();
+        let mut reloaded = VirtualTree::load(&vt_path);
+        assert_eq!(
+            reloaded.pending_rekeys(),
+            &[(old_id.clone(), "n2222222222222222".into())]
+        );
+
+        // Next sync with no disk changes must still retain pending_rekeys until marked done.
+        let r3 = reloaded.sync_with_entries(vec![smart_library_core::folder::FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: Some("n2222222222222222".into()),
+            size: 10,
+            mtime: 100,
+        }]);
+        assert!(r3.rekey_pairs.is_empty());
+        assert_eq!(
+            reloaded.pending_rekeys(),
+            &[(old_id.clone(), "n2222222222222222".into())]
+        );
+
+        assert!(reloaded.mark_rekey_done(&old_id, "n2222222222222222"));
+        assert!(reloaded.pending_rekeys().is_empty());
+        reloaded.save(&vt_path).unwrap();
+        assert!(VirtualTree::load(&vt_path).pending_rekeys().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn startup_migration_auto_retries_restored_offline_library() {
+        let root = make_tmp("auto_retry_offline");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("offline_src");
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "offline-lib".into(),
+            kind: "folder".into(),
+            title: "离线恢复测试".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Seed legacy unmigrated history & mark while the folder is offline.
+        state.history.touch(&lib.id, "note.md", None, "笔记").unwrap();
+        state
+            .marks
+            .add(
+                &smart_library_core::marks::MarkNew {
+                    kind: "bookmark".into(),
+                    lib: lib.id.clone(),
+                    node_id: String::new(),
+                    book_id: None,
+                    path: "note.md".into(),
+                    doc_title: "笔记".into(),
+                    lib_title: lib.title.clone(),
+                    lb: None,
+                    quote: String::new(),
+                    note: String::new(),
+                    author: String::new(),
+                },
+                &[],
+            )
+            .unwrap();
+
+        // First startup migration runs while offline: DBs reach user_version=1,
+        // but offline rows remain unmigrated (`node_id = ''`).
+        state.run_startup_node_id_migration();
+        assert_eq!(state.history.unmigrated_libs(), vec![lib.id.clone()]);
+        assert_eq!(state.marks.unmigrated_libs(), vec![lib.id.clone()]);
+
+        // Source folder comes back online at its original path with an authoritative `.meta.json` ID.
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("note.md"), "# Note\n").unwrap();
+        fs::write(
+            src.join(".meta.json"),
+            r#"{"list":[{"name":"note.md","id":"n7777777777777777"}]}"#,
+        )
+        .unwrap();
+
+        // Next startup automatically detects unmigrated rows for the now-online library and migrates them.
+        state.run_startup_node_id_migration();
+        assert!(state.history.unmigrated_libs().is_empty());
+        assert!(state.marks.unmigrated_libs().is_empty());
+        let hist = state.history.list("", 10).unwrap();
+        assert_eq!(hist[0].node_id, "n7777777777777777");
 
         let _ = fs::remove_dir_all(&root);
     }

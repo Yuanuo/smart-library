@@ -253,6 +253,8 @@ struct VirtualTreeDisk {
     nodes: BTreeMap<String, VirtualNode>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_rekeys: Vec<(String, String)>,
 }
 
 /// Result of syncing a read-only folder's `VirtualTree` with disk.
@@ -281,6 +283,9 @@ pub struct VirtualTree {
     /// generated `smartlib://open?lib=...&node=<old_id>` links keep resolving
     /// after `.meta.json` introduces authoritative IDs.
     aliases: BTreeMap<String, String>,
+    /// Unfinished `(old_id, new_id)` DB rekey pairs that failed on a previous
+    /// sync and must be retried on subsequent syncs until all personal DBs succeed.
+    pending_rekeys: Vec<(String, String)>,
 }
 
 static VT_SALT: AtomicU64 = AtomicU64::new(1);
@@ -327,6 +332,7 @@ impl VirtualTree {
             nodes: disk.nodes,
             rel_to_id,
             aliases: disk.aliases,
+            pending_rekeys: disk.pending_rekeys,
         }
     }
 
@@ -339,6 +345,7 @@ impl VirtualTree {
             version: VIRTUAL_TREE_VERSION,
             nodes: self.nodes.clone(),
             aliases: self.aliases.clone(),
+            pending_rekeys: self.pending_rekeys.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&disk)
             .map_err(|e| format!("序列化 virtual-tree 失败：{}", e))?;
@@ -377,6 +384,18 @@ impl VirtualTree {
     /// synced.
     pub fn alias_target(&self, id: &str) -> Option<&str> {
         self.aliases.get(id).map(String::as_str)
+    }
+
+    pub fn pending_rekeys(&self) -> &[(String, String)] {
+        &self.pending_rekeys
+    }
+
+    /// Remove a completed `(old_id, new_id)` rekey pair from the retry queue.
+    pub fn mark_rekey_done(&mut self, old_id: &str, new_id: &str) -> bool {
+        let before = self.pending_rekeys.len();
+        self.pending_rekeys
+            .retain(|(o, n)| !(o == old_id && n == new_id));
+        self.pending_rekeys.len() != before
     }
 
     pub fn rel_for_id(&self, id: &str) -> Option<&str> {
@@ -566,8 +585,10 @@ impl VirtualTree {
         }
         report.removed = unmatched_removed.len().saturating_sub(matched_removed.len());
 
-        // Maintain `old_id -> canonical_meta_id` alias chain for deep-link continuity.
+        // Maintain `old_id -> canonical_meta_id` alias chain for deep-link continuity,
+        // and queue new rekey pairs durably until all personal DBs finish rekeying.
         let mut next_aliases = self.aliases.clone();
+        let mut next_pending = self.pending_rekeys.clone();
         for (old_id, new_id) in &report.rekey_pairs {
             if old_id == new_id {
                 continue;
@@ -578,12 +599,23 @@ impl VirtualTree {
                 }
             }
             next_aliases.insert(old_id.clone(), new_id.clone());
+            // Update any chained pending rekey target old_x -> old_id to old_x -> new_id
+            for (_, dst) in &mut next_pending {
+                if dst == old_id {
+                    *dst = new_id.clone();
+                }
+            }
+            if !next_pending.iter().any(|(o, n)| o == old_id && n == new_id) {
+                next_pending.push((old_id.clone(), new_id.clone()));
+            }
         }
         // Keep historical aliases even if the target file temporarily disappears,
         // only dropping self-loops or aliases whose old ID became a live node again.
         next_aliases.retain(|k, v| k != v && !new_nodes.contains_key(k));
 
-        report.changed = new_nodes != self.nodes || next_aliases != self.aliases;
+        report.changed = new_nodes != self.nodes
+            || next_aliases != self.aliases
+            || next_pending != self.pending_rekeys;
         let mut rel_to_id = HashMap::with_capacity(new_nodes.len());
         for (id, n) in &new_nodes {
             rel_to_id.insert(n.rel.clone(), id.clone());
@@ -591,6 +623,7 @@ impl VirtualTree {
         self.nodes = new_nodes;
         self.rel_to_id = rel_to_id;
         self.aliases = next_aliases;
+        self.pending_rekeys = next_pending;
         report
     }
 }

@@ -337,7 +337,7 @@ pub async fn ai_session_latest(
             return Ok(Some(to_session_dto(s)));
         }
     }
-    Ok(state.ai_chat.latest_for_doc(&lib, &path)?.map(to_session_dto))
+    Ok(state.ai_chat.latest_for_legacy_doc(&lib, &path)?.map(to_session_dto))
 }
 
 #[tauri::command]
@@ -349,18 +349,27 @@ pub async fn ai_session_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<AiSessionSummaryDto>, String> {
     let lim = limit.unwrap_or(100).clamp(1, 500);
-    let rows = if let (Some(l), Some(nid)) = (
-        lib.as_deref().filter(|s| !s.is_empty()),
-        node_id.as_deref().filter(|s| !s.is_empty()),
-    ) {
+    let lib_opt = lib.as_deref().filter(|s| !s.is_empty());
+    let path_opt = path.as_deref().filter(|s| !s.is_empty());
+    let resolved_nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| match (lib_opt, path_opt) {
+            (Some(l), Some(p)) => state.resolve_to_node_id(l, None, p),
+            _ => None,
+        });
+    let rows = if let (Some(l), Some(nid)) = (lib_opt, resolved_nid.as_deref()) {
         let by_id = state.ai_chat.list_for_node(l, nid, lim)?;
         if !by_id.is_empty() {
             by_id
+        } else if let Some(p) = path_opt {
+            state.ai_chat.list_for_legacy_doc(l, p, lim)?
         } else {
-            state.ai_chat.list_sessions(Some(l), path.as_deref(), lim)?
+            Vec::new()
         }
+    } else if let (Some(l), Some(p)) = (lib_opt, path_opt) {
+        state.ai_chat.list_for_legacy_doc(l, p, lim)?
     } else {
-        state.ai_chat.list_sessions(lib.as_deref(), path.as_deref(), lim)?
+        state.ai_chat.list_sessions(lib_opt, path_opt, lim)?
     };
     Ok(rows
         .into_iter()

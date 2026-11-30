@@ -158,6 +158,17 @@ fn make_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
     Ok(TempDirGuard(dir))
 }
 
+pub fn sqlite_user_version(src: &Path) -> Option<i64> {
+    let conn = rusqlite::Connection::open_with_flags(
+        src,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+        .ok()
+}
+
 pub fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     if dst.exists() {
         let _ = fs::remove_file(dst);

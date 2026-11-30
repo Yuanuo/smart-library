@@ -654,6 +654,9 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
                     Some(old) => {
                         let cur = folder_snapshot_map(&f, &files, &overlay);
                         let delta = FolderDelta::between(&old, &cur);
+                        if l.writable && (!delta.added.is_empty() || !delta.removed.is_empty() || !delta.metadata.is_empty()) {
+                            state.refresh_folder_node_index(&l);
+                        }
                         (
                             delta.added.len(),
                             delta.modified.len() + delta.metadata.len(),

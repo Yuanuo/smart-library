@@ -320,6 +320,40 @@ impl Props {
         Ok(updated)
     }
 
+    /// Return distinct library IDs that still have potentially unmigrated rows in
+    /// `node_props` or `node_alias` (e.g. from a library that was offline during
+    /// initial startup migration).
+    pub fn unmigrated_libs(&self) -> Vec<String> {
+        let c = self.conn.lock().unwrap();
+        let mut libs = std::collections::BTreeSet::new();
+        for sql in [
+            "SELECT DISTINCT lib, book_id, path FROM node_props",
+            "SELECT DISTINCT lib, book_id, path FROM node_alias",
+        ] {
+            let Ok(mut st) = c.prepare(sql) else { continue };
+            let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let (lib, book_id, path) = row;
+                if !book_id.is_empty()
+                    || (!path.is_empty()
+                        && !crate::node_id::is_hashed_node_id(&path)
+                        && !path.chars().all(|ch| ch.is_ascii_digit()))
+                {
+                    libs.insert(lib);
+                }
+            }
+        }
+        libs.into_iter().collect()
+    }
+
     /// The properties set on one node (not those of its ancestors).
     pub fn get(&self, lib: &str, book_id: Option<&str>, path: &str) -> Result<Dims, String> {
         let c = self.conn.lock().unwrap();

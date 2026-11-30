@@ -307,6 +307,20 @@ impl Marks {
         rows.collect::<Result<Vec<_>, _>>().map_err(err)
     }
 
+    /// Return distinct library IDs that still have unmigrated (`node_id = ''`) rows.
+    pub fn unmigrated_libs(&self) -> Vec<String> {
+        let c = self.conn.lock().unwrap();
+        let Ok(mut st) =
+            c.prepare("SELECT DISTINCT lib FROM marks WHERE node_id = '' AND lib != ''")
+        else {
+            return Vec::new();
+        };
+        let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        rows.filter_map(Result::ok).collect()
+    }
+
     pub fn library_of(&self, id: i64) -> Result<Option<String>, String> {
         self.conn.lock().unwrap().query_row(
             "SELECT lib FROM marks WHERE id = ?1", params![id], |r| r.get(0),
