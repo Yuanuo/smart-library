@@ -16,6 +16,7 @@ pub struct AiSessionDto {
     pub id: i64,
     pub scope_kind: String,
     pub lib: String,
+    pub node_id: String,
     pub path: String,
     pub book_id: Option<String>,
     pub title: String,
@@ -30,6 +31,7 @@ pub struct AiSessionSummaryDto {
     pub id: i64,
     pub scope_kind: String,
     pub lib: String,
+    pub node_id: String,
     pub path: String,
     pub book_id: Option<String>,
     pub title: String,
@@ -242,6 +244,7 @@ fn to_session_dto(s: smart_library_core::ai_chat::AiSession) -> AiSessionDto {
         id: s.id,
         scope_kind: s.scope_kind,
         lib: s.lib,
+        node_id: s.node_id,
         path: s.path,
         book_id: s.book_id,
         title: s.title,
@@ -258,6 +261,7 @@ pub async fn ai_session_save(
     id: Option<i64>,
     scope_kind: String,
     lib: Option<String>,
+    node_id: Option<String>,
     path: Option<String>,
     book_id: Option<String>,
     title: String,
@@ -266,11 +270,24 @@ pub async fn ai_session_save(
     refs_json: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
-    state.ai_chat.save_session(
+    let lib_str = lib.as_deref().unwrap_or("");
+    let path_str = path.as_deref().unwrap_or("");
+    let resolved_nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if !lib_str.is_empty() && !path_str.is_empty() {
+                state.resolve_to_node_id(lib_str, book_id.as_deref(), path_str)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    state.ai_chat.save_session_with_node(
         id,
         &scope_kind,
-        lib.as_deref().unwrap_or(""),
-        path.as_deref().unwrap_or(""),
+        lib_str,
+        &resolved_nid,
+        path_str,
         book_id.as_deref(),
         &title,
         doc_title.as_deref().unwrap_or(""),
@@ -285,7 +302,20 @@ pub async fn ai_session_get(id: i64, state: State<'_, AppState>) -> Result<Optio
 }
 
 #[tauri::command]
-pub async fn ai_session_latest(lib: String, path: String, state: State<'_, AppState>) -> Result<Option<AiSessionDto>, String> {
+pub async fn ai_session_latest(
+    lib: String,
+    path: String,
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Option<AiSessionDto>, String> {
+    let nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib, None, &path));
+    if let Some(nid) = nid {
+        if let Some(s) = state.ai_chat.latest_for_node(&lib, &nid)? {
+            return Ok(Some(to_session_dto(s)));
+        }
+    }
     Ok(state.ai_chat.latest_for_doc(&lib, &path)?.map(to_session_dto))
 }
 
@@ -293,18 +323,31 @@ pub async fn ai_session_latest(lib: String, path: String, state: State<'_, AppSt
 pub async fn ai_session_list(
     lib: Option<String>,
     path: Option<String>,
+    node_id: Option<String>,
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<AiSessionSummaryDto>, String> {
-    let rows = state
-        .ai_chat
-        .list_sessions(lib.as_deref(), path.as_deref(), limit.unwrap_or(100).clamp(1, 500))?;
+    let lim = limit.unwrap_or(100).clamp(1, 500);
+    let rows = if let (Some(l), Some(nid)) = (
+        lib.as_deref().filter(|s| !s.is_empty()),
+        node_id.as_deref().filter(|s| !s.is_empty()),
+    ) {
+        let by_id = state.ai_chat.list_for_node(l, nid, lim)?;
+        if !by_id.is_empty() {
+            by_id
+        } else {
+            state.ai_chat.list_sessions(Some(l), path.as_deref(), lim)?
+        }
+    } else {
+        state.ai_chat.list_sessions(lib.as_deref(), path.as_deref(), lim)?
+    };
     Ok(rows
         .into_iter()
         .map(|s| AiSessionSummaryDto {
             id: s.id,
             scope_kind: s.scope_kind,
             lib: s.lib,
+            node_id: s.node_id,
             path: s.path,
             book_id: s.book_id,
             title: s.title,

@@ -105,6 +105,9 @@ pub struct AppState {
     sources: RwLock<HashMap<String, Arc<Bookcase>>>,
     html: RwLock<HashMap<String, Arc<HtmlTree>>>,
     folders: RwLock<HashMap<String, Arc<FolderLibrary>>>,
+    folder_node_indexes: RwLock<HashMap<String, smart_library_core::folder::FolderNodeIndex>>,
+    virtual_trees: RwLock<HashMap<String, smart_library_core::node_id::VirtualTree>>,
+    cbeta_nav_ids: RwLock<HashMap<String, Arc<smart_library_core::node_id::NavIdMap>>>,
     zims: RwLock<HashMap<String, ZimEntry>>,
     notes: RwLock<HashMap<String, Arc<NotesStore>>>,
     /// read-write folder libraries: the stamp of each open file as last read or
@@ -193,6 +196,9 @@ impl AppState {
             sources: RwLock::new(HashMap::new()),
             html: RwLock::new(HashMap::new()),
             folders: RwLock::new(HashMap::new()),
+            folder_node_indexes: RwLock::new(HashMap::new()),
+            virtual_trees: RwLock::new(HashMap::new()),
+            cbeta_nav_ids: RwLock::new(HashMap::new()),
             zims: RwLock::new(HashMap::new()),
             notes: RwLock::new(HashMap::new()),
             stamps: Mutex::new(HashMap::new()),
@@ -243,6 +249,7 @@ impl AppState {
                     }
                 }
             }
+            state.run_startup_node_id_migration();
         }
         state
     }
@@ -556,6 +563,9 @@ impl AppState {
             return;
         }
         let swap = |p: &str| if p == from { to.to_string() } else { format!("{}{}", to, &p[from.len()..]) };
+        if let Some(idx) = self.folder_node_indexes.write().unwrap().get_mut(lib) {
+            idx.rekey_rel(from, to);
+        }
         let _ = self.props.rekey(lib, from, to);
         let _ = self.marks.rekey(lib, from, to, title);
         let _ = self.history.rekey(lib, from, to, title);
@@ -1808,6 +1818,7 @@ pub async fn relink_library(id: String, path: String, state: State<'_, AppState>
     if let Some(bookcase) = bookcase {
         state.sources.write().unwrap().insert(path, bookcase);
     }
+    state.migrate_library_node_ids(&id);
     Ok(status_of(&state))
 }
 
@@ -2528,6 +2539,7 @@ pub async fn rename_note(lib: String, id: String, title: String, state: State<'_
 
 #[tauri::command]
 pub async fn save_note(lib: String, id: String, content: String, expected_stamp: Option<String>, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let content = state.upgrade_smartlib_links_on_save(&lib, &content);
     if let Some(f) = rw_folder(&state, &lib)? {
         let key = format!("{}|{}", lib, id);
         let mut stamps = state.stamps.lock().unwrap();
@@ -2564,7 +2576,19 @@ pub async fn create_folder_file(
     state: State<'_, AppState>,
 ) -> Result<NewNoteDto, String> {
     let f = rw_folder(&state, &lib)?.ok_or("只有读写模式的外部文件夹可以这样新建")?;
+    let pre_meta = state.library(&lib).ok().map(|l| {
+        let pre = index_cmds::capture_meta_stamps(&state, &l, &[parent.as_str()]);
+        (l, pre)
+    });
     let rel = f.create(&parent, title.as_deref(), folder::EditKind::parse(kind.as_deref().unwrap_or("md")))?;
+    if let Some(nid) = f.stored_node_id(&rel) {
+        if let Some(idx) = state.folder_node_indexes.write().unwrap().get_mut(&lib) {
+            idx.upsert(nid, rel.clone());
+        }
+    }
+    if let Some((l, pre)) = pre_meta {
+        index_cmds::sync_folder_meta_only(&state, &l, &pre);
+    }
     state.mark_dirty(&lib, [rel.clone()]);
     state.titles.write().unwrap().remove(&lib);
     let mut chain = Vec::new();
@@ -2589,10 +2613,6 @@ pub async fn create_folder_dir(lib: String, parent: String, name: String, state:
         (l, pre)
     });
     let rel = f.create_dir(&parent, &name)?;
-    if let Some((l, pre)) = pre_meta {
-        index_cmds::sync_folder_meta_only(&state, &l, &pre);
-    }
-    state.titles.write().unwrap().remove(&lib);
     let mut chain = Vec::new();
     let mut cur = String::new();
     for part in rel.split('/') {
@@ -2602,6 +2622,20 @@ pub async fn create_folder_dir(lib: String, parent: String, name: String, state:
         cur.push_str(part);
         chain.push(cur.clone());
     }
+    if let Some(idx) = state.folder_node_indexes.write().unwrap().get_mut(&lib) {
+        for c in &chain {
+            if let Some(nid) = f.stored_node_id(c) {
+                idx.upsert(nid, c.clone());
+            }
+        }
+    }
+    if let Some((l, mut pre)) = pre_meta {
+        for c in &chain {
+            pre.entry(c.clone()).or_insert(None);
+        }
+        index_cmds::sync_folder_meta_only(&state, &l, &pre);
+    }
+    state.titles.write().unwrap().remove(&lib);
     Ok(NewNoteDto { lib, id: rel, chain })
 }
 
@@ -2965,6 +2999,9 @@ pub async fn move_note(
 #[derive(Serialize)]
 pub struct NodeDto {
     title: String,
+    /// unified library-scoped node ID
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
     /// CBETA: the book the leaf points to
     book_id: Option<String>,
     /// CBETA: first volume of a part of a big book (`T0220a`)
@@ -2988,10 +3025,20 @@ pub struct NodeDto {
     children: Vec<NodeDto>,
 }
 
-fn node_dto(bc: &Bookcase, html: Option<&HtmlTree>, nav_file: Option<&str>, n: &NavNode) -> NodeDto {
+fn node_dto(
+    bc: &Bookcase,
+    html: Option<&HtmlTree>,
+    nav_ids: Option<&smart_library_core::node_id::NavIdMap>,
+    nav_file: Option<&str>,
+    key_prefix: &str,
+    idx: usize,
+    n: &NavNode,
+) -> NodeDto {
+    let key = format!("{key_prefix}/{idx}");
     match n {
         NavNode::Folder { title, children } => NodeDto {
             title: title.clone(),
+            node_id: nav_ids.and_then(|m| m.id_for_key(&key).map(str::to_string)),
             book_id: None,
             start: None,
             toc: None,
@@ -3002,24 +3049,38 @@ fn node_dto(bc: &Bookcase, html: Option<&HtmlTree>, nav_file: Option<&str>, n: &
             lazy: false,
             mind: false,
             board: false,
-            children: children.iter().map(|c| node_dto(bc, html, nav_file, c)).collect(),
+            children: children
+                .iter()
+                .enumerate()
+                .map(|(i, c)| node_dto(bc, html, nav_ids, nav_file, &key, i, c))
+                .collect(),
         },
         NavNode::Leaf { href, text, children, .. } => {
-            let children = children.iter().map(|c| node_dto(bc, html, nav_file, c)).collect();
+            let children = children
+                .iter()
+                .enumerate()
+                .map(|(i, c)| node_dto(bc, html, nav_ids, nav_file, &key, i, c))
+                .collect();
             if let Some(t) = html {
                 let p = href.split('#').next().unwrap_or("");
+                let leaf_path = t.leaf(p).map(|l| l.path.clone());
+                let nid = leaf_path
+                    .as_deref()
+                    .map(smart_library_core::node_id::derived_html_article_id)
+                    .or_else(|| nav_ids.and_then(|m| m.id_for_key(&key).map(str::to_string)));
                 return NodeDto {
                     title: text.clone(),
+                    node_id: nid,
                     book_id: None,
                     start: None,
                     toc: None,
                     nav: None,
-                    path: t.leaf(p).map(|l| l.path.clone()),
+                    path: leaf_path,
                     href: Some(href.clone()),
                     rel: None,
                     lazy: false,
                     mind: false,
-            board: false,
+                    board: false,
                     children,
                 };
             }
@@ -3028,12 +3089,31 @@ fn node_dto(bc: &Bookcase, html: Option<&HtmlTree>, nav_file: Option<&str>, n: &
                 .as_ref()
                 .filter(|e| e.start.is_none())
                 .and_then(|e| bc.book_source_path(&e.book_id));
+            let nid = entry
+                .as_ref()
+                .map(|e| {
+                    if let Some(st) = &e.start {
+                        smart_library_core::node_id::cbeta_node_id(Some(&e.book_id), st)
+                            .unwrap_or_else(|| e.book_id.clone())
+                    } else {
+                        e.book_id.clone()
+                    }
+                })
+                .or_else(|| {
+                    let p = href.split('#').next().unwrap_or("");
+                    if !p.is_empty() && !p.starts_with("XML/") {
+                        Some(smart_library_core::node_id::derived_cbeta_help_id(p))
+                    } else {
+                        nav_ids.and_then(|m| m.id_for_key(&key).map(str::to_string))
+                    }
+                });
             NodeDto {
                 title: match &entry {
                     Some(e) if !e.cloned => format!("{} {}", e.book_id, e.title),
                     Some(e) => e.title.clone(),
                     None => text.clone(),
                 },
+                node_id: nid,
                 book_id: entry.as_ref().map(|e| e.book_id.clone()),
                 start: entry.as_ref().and_then(|e| e.start.clone()),
                 toc,
@@ -3043,7 +3123,7 @@ fn node_dto(bc: &Bookcase, html: Option<&HtmlTree>, nav_file: Option<&str>, n: &
                 rel: None,
                 lazy: false,
                 mind: false,
-            board: false,
+                board: false,
                 children,
             }
         }
@@ -3055,7 +3135,17 @@ fn navigation_nodes(state: &AppState, l: &Library) -> Result<Vec<NodeDto>, Strin
     let html = if l.kind == "html" { Some(state.html_tree(l)?) } else { None };
     let doc = bc.nav(&l.tree)?;
     let nav_file = bc.trees.iter().find(|t| t.id == l.tree).map(|t| t.file.clone());
-    Ok(doc.items.iter().map(|n| node_dto(&bc, html.as_deref(), nav_file.as_deref(), n)).collect())
+    let cbeta_nav = if l.kind == "cbeta" { state.cbeta_nav_ids(l) } else { None };
+    let nav_ids = html
+        .as_deref()
+        .map(|h| &h.nav_ids)
+        .or_else(|| cbeta_nav.as_deref());
+    Ok(doc
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, n)| node_dto(&bc, html.as_deref(), nav_ids, nav_file.as_deref(), "", i, n))
+        .collect())
 }
 
 fn navigation_ancestors(nodes: &[NodeDto]) -> HashMap<String, Vec<(String, String)>> {
@@ -3067,11 +3157,22 @@ fn navigation_ancestors(nodes: &[NodeDto]) -> HashMap<String, Vec<(String, Strin
                 let keys: &mut Vec<_> = map.entry(doc.clone()).or_default();
                 for ancestor in ancestors.iter() { if !keys.contains(ancestor) { keys.push(ancestor.clone()); } }
             }
-            let prop_key = if let Some(path) = &n.path { (String::new(), path.clone()) }
+            let pushed_legacy = if let Some(path) = &n.path { (String::new(), path.clone()) }
                 else if let Some(book) = &n.book_id { (book.clone(), String::new()) }
                 else { (String::new(), format!("@nav{key}")) };
-            ancestors.push(prop_key);
+            ancestors.push(pushed_legacy.clone());
+            let mut pushed_nid = false;
+            if let Some(nid) = &n.node_id {
+                let nid_key = (String::new(), nid.clone());
+                if nid_key != pushed_legacy {
+                    ancestors.push(nid_key);
+                    pushed_nid = true;
+                }
+            }
             walk(&n.children, &key, ancestors, map);
+            if pushed_nid {
+                ancestors.pop();
+            }
             ancestors.pop();
         }
     }
@@ -3080,10 +3181,18 @@ fn navigation_ancestors(nodes: &[NodeDto]) -> HashMap<String, Vec<(String, Strin
 }
 
 fn nav_targets(state: &AppState, l: &Library, path: &str) -> Result<HashSet<String>, String> {
+    let resolved_at_nav = if path.starts_with("nav_") {
+        state
+            .resolve_from_node_id(&l.id, path)
+            .map(|t| t.path)
+            .unwrap_or_else(|| path.to_string())
+    } else {
+        path.to_string()
+    };
     let nodes = navigation_nodes(state, l)?;
     let mut list = nodes.as_slice();
     let mut selected = None;
-    for part in path.strip_prefix("@nav/").ok_or("目录节点 ID 无效")?.split('/') {
+    for part in resolved_at_nav.strip_prefix("@nav/").ok_or("目录节点 ID 无效")?.split('/') {
         let index: usize = part.parse().map_err(|_| "目录节点 ID 无效")?;
         let node = list.get(index).ok_or("目录节点不存在")?;
         selected = Some(node);
@@ -3119,6 +3228,7 @@ fn note_nodes(n: &NotesStore, parent: Option<i64>) -> Result<Vec<NodeDto>, Strin
         .into_iter()
         .map(|r| NodeDto {
             title: r.title,
+            node_id: Some(r.id.to_string()),
             book_id: None,
             start: None,
             toc: None,
@@ -3134,18 +3244,20 @@ fn note_nodes(n: &NotesStore, parent: Option<i64>) -> Result<Vec<NodeDto>, Strin
         .collect())
 }
 
-fn folder_nodes(f: &FolderLibrary, rel: &str) -> Result<Vec<NodeDto>, String> {
-    Ok(folder_entry_nodes(f.children(rel)?))
+fn folder_nodes(state: &AppState, l: &Library, f: &FolderLibrary, rel: &str) -> Result<Vec<NodeDto>, String> {
+    Ok(folder_entry_nodes(state, &l.id, f.children(rel)?))
 }
 
-fn folder_entry_nodes(entries: Vec<folder::FolderEntry>) -> Vec<NodeDto> {
+fn folder_entry_nodes(state: &AppState, lib_id: &str, entries: Vec<folder::FolderEntry>) -> Vec<NodeDto> {
     entries
         .into_iter()
         .map(|e| {
             // in read-write mode a map or board shows with its own icon
             let kind = if !e.is_dir { folder::EditKind::of(&e.name) } else { None };
+            let nid = state.resolve_to_node_id(lib_id, None, &e.rel);
             NodeDto {
                 title: e.title,
+                node_id: nid,
                 book_id: None,
                 start: None,
                 toc: None,
@@ -3175,7 +3287,7 @@ pub async fn folder_directory(lib: String, rel: String, state: State<'_, AppStat
         return Err("只有文件夹知识库提供磁盘目录信息".into());
     }
     let (entries, excluded) = state.folder(&l)?.children_with_exclusions(&rel)?;
-    Ok(FolderDirectoryDto { nodes: folder_entry_nodes(entries), excluded })
+    Ok(FolderDirectoryDto { nodes: folder_entry_nodes(&state, &l.id, entries), excluded })
 }
 
 /// One level of a folder library, loaded when its folder is opened.
@@ -3188,7 +3300,7 @@ pub async fn folder_children(lib: String, rel: String, state: State<'_, AppState
         return note_nodes(&n, parent);
     }
     let f = state.folder(&l)?;
-    folder_nodes(&f, &rel)
+    folder_nodes(&state, &l, &f, &rel)
 }
 
 #[tauri::command]
@@ -3201,16 +3313,27 @@ pub async fn tree(lib: String, state: State<'_, AppState>) -> Result<Vec<NodeDto
     }
     if l.kind == "folder" {
         let f = state.folder(&l)?;
-        return folder_nodes(&f, "");
+        return folder_nodes(&state, &l, &f, "");
     }
     let bc = state.bookcase_of(&l)?;
     let nav_file = bc.trees.iter().find(|t| t.id == l.tree).map(|t| t.file.clone());
     if l.kind == "html" {
         let t = state.html_tree(&l)?;
-        Ok(t.nav.items.iter().map(|n| node_dto(&bc, Some(&t), nav_file.as_deref(), n)).collect())
+        Ok(t.nav
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, n)| node_dto(&bc, Some(&t), Some(&t.nav_ids), nav_file.as_deref(), "", i, n))
+            .collect())
     } else {
         let doc = bc.nav(&l.tree)?;
-        Ok(doc.items.iter().map(|n| node_dto(&bc, None, nav_file.as_deref(), n)).collect())
+        let cbeta_nav = state.cbeta_nav_ids(&l);
+        Ok(doc
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, n)| node_dto(&bc, None, cbeta_nav.as_deref(), nav_file.as_deref(), "", i, n))
+            .collect())
     }
 }
 
@@ -3414,6 +3537,7 @@ impl AppState {
 pub struct ReaderDto {
     lib: String,
     kind: String,
+    node_id: String,
     book_id: Option<String>,
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3507,13 +3631,52 @@ pub async fn open_node(
     lib: String,
     book_id: Option<String>,
     path: Option<String>,
+    node_id: Option<String>,
     query: Option<String>,
     phrase: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<ReaderDto, String> {
     let l = state.library(&lib)?;
+    let (book_id, path) = if let Some(nid) = node_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(t) = state.resolve_from_node_id(&l.id, nid) {
+            (
+                t.book_id.or(book_id),
+                if !t.path.is_empty() { Some(t.path) } else { path },
+            )
+        } else {
+            (book_id, path)
+        }
+    } else {
+        (book_id, path)
+    };
+    let mut dto = open_node_inner(&l, book_id, path, query, phrase, &state)?;
+    let nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&dto.lib, dto.book_id.as_deref(), &dto.path))
+        .unwrap_or_default();
+    if dto.view_extra.is_none() && !nid.is_empty() {
+        dto.view_extra = state.history.get_extra_node(&dto.lib, &nid).ok().flatten();
+    }
+    dto.node_id = nid;
+    Ok(dto)
+}
+
+fn open_node_inner(
+    l: &Library,
+    book_id: Option<String>,
+    path: Option<String>,
+    query: Option<String>,
+    phrase: Option<bool>,
+    state: &AppState,
+) -> Result<ReaderDto, String> {
     let asset_prefix = format!("{}{}/", ASSET_PREFIX, l.id);
-    let view_extra = |p: &str| state.history.get_extra(&l.id, p).ok().flatten();
+    let view_extra_book = book_id.clone();
+    let view_extra = |p: &str| {
+        state
+            .resolve_to_node_id(&l.id, view_extra_book.as_deref(), p)
+            .and_then(|nid| state.history.get_extra_node(&l.id, &nid).ok().flatten())
+            .or_else(|| state.history.get_extra(&l.id, p).ok().flatten())
+    };
 
     if l.kind == "zim" {
         let path = path.ok_or("没有指定文章")?;
@@ -3524,7 +3687,7 @@ pub async fn open_node(
         let plain = z.article(i, None)?;
         let (ranges, hits, first_hit_lb) = hits_of(&plain.search_view(), query.as_deref(), phrase);
         let a = z.article(i, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
-        return Ok(ReaderDto { lib: l.id.clone(), kind: l.kind.clone(), book_id: None, title, parent_title: None, author: String::new(), path: path.clone(), juan: 0, label: String::new(), volumes: vec![],
+        return Ok(ReaderDto { lib: l.id.clone(), kind: l.kind.clone(), node_id: String::new(), book_id: None, title, parent_title: None, author: String::new(), path: path.clone(), juan: 0, label: String::new(), volumes: vec![],
             chapters: a.headings.iter().map(|h| ChapterDto { title: h.text.clone(), path: path.clone(), lb: Some(h.lb.clone()), depth: h.level.saturating_sub(1) as usize }).collect(),
             lines: line_view(&a.text, &ranges), html: a.html.unwrap_or_default(), hits, first_hit_lb, raw: None, writable: false, stamp: None, view_extra: view_extra(&path), content_type: String::new(), attribution: a.attribution });
     }
@@ -3540,6 +3703,7 @@ pub async fn open_node(
             return Ok(ReaderDto {
                 lib: l.id.clone(),
                 kind: l.kind.clone(),
+                node_id: String::new(),
                 book_id: None,
                 title: note.title.clone(),
                 parent_title,
@@ -3568,6 +3732,7 @@ pub async fn open_node(
         return Ok(ReaderDto {
             lib: l.id.clone(),
             kind: l.kind.clone(),
+            node_id: String::new(),
             book_id: None,
             title: note.title.clone(),
             parent_title,
@@ -3627,6 +3792,7 @@ pub async fn open_node(
             return Ok(ReaderDto {
                 lib: l.id.clone(),
                 kind: l.kind.clone(),
+                node_id: String::new(),
                 book_id: None,
                 title: f.display_title(&path),
                 parent_title,
@@ -3657,6 +3823,7 @@ pub async fn open_node(
         return Ok(ReaderDto {
             lib: l.id.clone(),
             kind: l.kind.clone(),
+            node_id: String::new(),
             book_id: None,
             title,
             parent_title,
@@ -3711,6 +3878,7 @@ pub async fn open_node(
         return Ok(ReaderDto {
             lib: l.id.clone(),
             kind: l.kind.clone(),
+            node_id: String::new(),
             book_id: None,
             title: leaf.title.clone(),
             parent_title,
@@ -3777,6 +3945,7 @@ pub async fn open_node(
     Ok(ReaderDto {
         lib: l.id.clone(),
         kind: l.kind.clone(),
+        node_id: String::new(),
         book_id: Some(book_id.clone()),
         title: book.title.clone(),
         parent_title,
@@ -3897,9 +4066,10 @@ pub async fn raw_source(
 
 #[derive(Serialize)]
 pub struct NodeIdDto {
-    /// tab id: `<lib>|<path>`
+    /// tab id: `<lib>|<node_id>` (falls back to `<lib>|<path>` if node_id unavailable)
     tab: String,
     lib: String,
+    node_id: String,
     book_id: Option<String>,
     path: String,
     /// tab title, e.g. `妙法蓮華經 卷一`
@@ -4315,52 +4485,71 @@ pub async fn open_external_window(url: String, ai_on: Option<bool>, app: AppHand
 }
 
 /// Which document a request means (the first readable volume of a book when
-/// `path` is absent), without reading it: the tab id is `<lib>|<path>`.
+/// `path` is absent), without reading it: the tab id is `<lib>|<node_id>`.
 #[tauri::command]
 pub async fn resolve_node(
     lib: String,
     book_id: Option<String>,
     path: Option<String>,
+    node_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<NodeIdDto, String> {
     let l = state.library(&lib)?;
+    let (book_id, path) = if let Some(nid) = node_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(t) = state.resolve_from_node_id(&l.id, nid) {
+            (
+                t.book_id.or(book_id),
+                if !t.path.is_empty() { Some(t.path) } else { path },
+            )
+        } else {
+            (book_id, path)
+        }
+    } else {
+        (book_id, path)
+    };
+    let make_dto = |book_id: Option<String>, path: String, title: String| -> NodeIdDto {
+        let nid = node_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| state.resolve_to_node_id(&l.id, book_id.as_deref(), &path))
+            .unwrap_or_default();
+        let key = if !nid.is_empty() { nid.as_str() } else { path.as_str() };
+        NodeIdDto {
+            tab: format!("{}|{}", l.id, key),
+            lib: l.id.clone(),
+            node_id: nid,
+            book_id,
+            path,
+            title,
+        }
+    };
     if l.kind == "zim" {
         let path = path.ok_or("没有指定文章")?;
         let z = state.zim(&l)?;
         let z = z.lock().unwrap();
         let i = z.entry_index(&path).ok_or("ZIM 文章不存在")?;
-        return Ok(NodeIdDto { tab: format!("{}|{}", l.id, path), lib: l.id.clone(), book_id: None, path, title: z.entries[i].title.clone() });
+        let title = z.entries[i].title.clone();
+        drop(z);
+        return Ok(make_dto(None, path, title));
     }
     if l.kind == "notes" {
         let path = path.ok_or("没有指定笔记")?;
         let id: i64 = path.parse().map_err(|_| format!("不是笔记：{}", path))?;
         let note = state.notes(&l)?.get(id)?.ok_or("笔记不存在")?;
-        return Ok(NodeIdDto { tab: format!("{}|{}", l.id, path), lib: l.id.clone(), book_id: None, path, title: note.title });
+        return Ok(make_dto(None, path, note.title));
     }
     if l.kind == "folder" {
         let path = path.ok_or("没有指定文件")?;
         let title = state.folder(&l).map(|f| f.display_title(&path)).unwrap_or_else(|_| {
             folder::title_of(path.rsplit('/').next().unwrap_or(&path)).to_string()
         });
-        return Ok(NodeIdDto {
-            tab: format!("{}|{}", l.id, path),
-            lib: l.id.clone(),
-            book_id: None,
-            title,
-            path,
-        });
+        return Ok(make_dto(None, path, title));
     }
     if l.kind == "html" {
         let t = state.html_tree(&l)?;
         let path = path.ok_or("没有指定文章")?;
         let leaf = t.leaf(&path).ok_or_else(|| format!("目录里没有这篇文章：{}", path))?;
-        return Ok(NodeIdDto {
-            tab: format!("{}|{}", l.id, path),
-            lib: l.id.clone(),
-            book_id: None,
-            path: path.clone(),
-            title: leaf.title.clone(),
-        });
+        return Ok(make_dto(None, path, leaf.title.clone()));
     }
     let bc = state.bookcase_of(&l)?;
     let book_id = book_id.ok_or("没有指定经号")?;
@@ -4371,13 +4560,7 @@ pub async fn resolve_node(
         None => vols.iter().find(|v| v.exists),
     }
     .ok_or_else(|| format!("{} 没有可读的卷", book_id))?;
-    Ok(NodeIdDto {
-        tab: format!("{}|{}", l.id, vol.path),
-        lib: l.id.clone(),
-        book_id: Some(book_id.clone()),
-        path: vol.path.clone(),
-        title: format!("{} {}", book.title, vol.label),
-    })
+    Ok(make_dto(Some(book_id.clone()), vol.path.clone(), format!("{} {}", book.title, vol.label)))
 }
 
 // ------------------------------------------------------------ search
@@ -5606,7 +5789,7 @@ pub async fn ai_doc_book_refs(
     denied_libs: &std::collections::HashSet<String>,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let dto = open_node(lib.clone(), book_id.clone(), path.clone(), None, None, state.clone()).await?;
+    let dto = open_node(lib.clone(), book_id.clone(), path.clone(), None, None, None, state.clone()).await?;
     let owned_lines: Vec<(String, String)> = dto
         .lines
         .iter()
@@ -5725,6 +5908,7 @@ pub struct MarkDto {
     lib_title: String,
     /// the library is still bound (the mark can be opened)
     available: bool,
+    node_id: String,
     path: String,
     book_id: Option<String>,
     lb: Option<String>,
@@ -5750,6 +5934,7 @@ pub async fn mark_add(
     kind: String,
     lib: String,
     path: String,
+    node_id: Option<String>,
     book_id: Option<String>,
     lb: Option<String>,
     quote: String,
@@ -5759,12 +5944,39 @@ pub async fn mark_add(
     tags: String,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
-    let lib_title = state.library(&lib)?.title;
+    let lib_info = state.library(&lib)?;
+    let lib_id = lib_info.id.clone();
+    let resolved_nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib_id, book_id.as_deref(), &path))
+        .unwrap_or_default();
+    let resolved_path = if !path.is_empty() {
+        path
+    } else if !resolved_nid.is_empty() {
+        state
+            .resolve_from_node_id(&lib_id, &resolved_nid)
+            .map(|t| t.path)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let id = state.marks.add(
-        &MarkNew { kind, lib: lib.clone(), path, book_id, lb, quote, note, doc_title, lib_title, author },
+        &MarkNew {
+            kind,
+            lib: lib_id.clone(),
+            node_id: resolved_nid,
+            path: resolved_path,
+            book_id,
+            lb,
+            quote,
+            note,
+            doc_title,
+            lib_title: lib_info.title,
+            author,
+        },
         &parse_tags(&tags),
     )?;
-    state.sidecar_sync(&lib);
+    state.sidecar_sync(&lib_id);
     Ok(id)
 }
 
@@ -5790,6 +6002,7 @@ pub async fn mark_list(
     tag: Option<String>,
     text: Option<String>,
     lib: Option<String>,
+    node_id: Option<String>,
     path: Option<String>,
     book_id: Option<String>,
     kinds: Option<Vec<String>>,
@@ -5797,11 +6010,18 @@ pub async fn mark_list(
     state: State<'_, AppState>,
 ) -> Result<Vec<MarkDto>, String> {
     let libs = state.libraries.read().unwrap().clone();
+    let lib_clean = lib.filter(|l| !l.is_empty()).map(|l| state.library(&l).map(|x| x.id).unwrap_or(l));
+    let resolved_nid = node_id.filter(|s| !s.is_empty()).or_else(|| {
+        let l = lib_clean.as_deref()?;
+        let p = path.as_deref()?;
+        state.resolve_to_node_id(l, book_id.as_deref(), p)
+    });
     let rows = state.marks.list(
         &MarkFilter {
             tag: tag.filter(|t| !t.is_empty()),
             text: text.unwrap_or_default(),
-            lib: lib.filter(|l| !l.is_empty()),
+            lib: lib_clean,
+            node_id: resolved_nid,
             path,
             book_id,
             kinds: kinds.unwrap_or_default(),
@@ -5812,16 +6032,33 @@ pub async fn mark_list(
         .into_iter()
         .map(|m| {
             let l = find_library(&libs, &m.lib);
+            let lib_id = l.map(|l| l.id.clone()).unwrap_or_else(|| m.lib.clone());
+            let nid = if !m.node_id.is_empty() {
+                m.node_id.clone()
+            } else {
+                state
+                    .resolve_to_node_id(&lib_id, m.book_id.as_deref(), &m.path)
+                    .unwrap_or_default()
+            };
+            let live_path = if !nid.is_empty() {
+                state
+                    .resolve_from_node_id(&lib_id, &nid)
+                    .map(|t| t.path)
+                    .unwrap_or_else(|| m.path.clone())
+            } else {
+                m.path.clone()
+            };
             let dt = l
-                .map(|lib| state.resolve_display_title(lib, m.book_id.as_deref(), &m.path, &m.doc_title))
+                .map(|lib| state.resolve_display_title(lib, m.book_id.as_deref(), &live_path, &m.doc_title))
                 .unwrap_or_else(|| DisplayTitle { title: m.doc_title.clone(), parent: None });
             MarkDto {
                 available: l.is_some(),
                 lib_title: l.map(|l| l.title.clone()).unwrap_or(m.lib_title),
                 id: m.id,
                 kind: m.kind,
-                lib: l.map(|l| l.id.clone()).unwrap_or(m.lib),
-                path: m.path,
+                lib: lib_id,
+                node_id: nid,
+                path: live_path,
                 book_id: m.book_id,
                 lb: m.lb,
                 quote: m.quote,
@@ -5842,8 +6079,23 @@ pub async fn mark_tags(state: State<'_, AppState>) -> Result<Vec<TagCountDto>, S
 }
 
 #[tauri::command]
-pub async fn node_tags_get(lib: String, book_id: Option<String>, path: String, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+pub async fn node_tags_get(
+    lib: String,
+    book_id: Option<String>,
+    path: String,
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
     let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
+    let nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib, book_id.as_deref(), &path));
+    if let Some(nid) = nid {
+        let by_id = state.marks.node_tags_by_id(&lib, &nid)?;
+        if !by_id.is_empty() {
+            return Ok(by_id);
+        }
+    }
     state.marks.node_tags(&lib, book_id.as_deref(), &path)
 }
 
@@ -5852,12 +6104,35 @@ pub async fn node_tags_set(
     lib: String,
     book_id: Option<String>,
     path: String,
+    node_id: Option<String>,
     doc_title: String,
     tags: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let resolved = state.library(&lib)?;
-    state.marks.set_node_tags(&resolved.id, book_id.as_deref(), &path, &doc_title, &resolved.title, &parse_tags(&tags))?;
+    let nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&resolved.id, book_id.as_deref(), &path))
+        .unwrap_or_default();
+    let live_path = if !path.is_empty() {
+        path
+    } else if !nid.is_empty() {
+        state
+            .resolve_from_node_id(&resolved.id, &nid)
+            .map(|t| t.path)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    state.marks.set_node_tags_by_id(
+        &resolved.id,
+        &nid,
+        book_id.as_deref(),
+        &live_path,
+        &doc_title,
+        &resolved.title,
+        &parse_tags(&tags),
+    )?;
     state.sidecar_sync(&resolved.id);
     Ok(())
 }
@@ -5964,24 +6239,38 @@ pub async fn props_get(lib: String, book_id: Option<String>, path: String, state
             if props::is_dim(&dim) || dim == "index_content" || dim == "is_chapter" { derived.insert(dim, values); }
         }
     }
+    let node_id = state.resolve_to_node_id(&l.id, book_id.as_deref(), &path);
     let mut own = if l.kind == "folder" && l.writable {
         state.folder(&l)?.dir_meta_own_dims(&path)
     } else {
         Dims::new()
     };
-    for (k, v) in state.props.get(&lib, book_id.as_deref(), &path)? {
-        own.insert(k, v);
+    if let Some(nid) = node_id.as_deref() {
+        for (k, v) in state.props.get_by_id(&l.id, nid)? {
+            own.insert(k, v);
+        }
     }
-    let node_id = if l.kind == "folder" && !path.is_empty() {
-        state.folder(&l).ok().and_then(|f| f.stored_node_id(&path))
-    } else {
-        None
-    };
+    for (k, v) in state.props.get(&l.id, book_id.as_deref(), &path)? {
+        own.entry(k).or_insert(v);
+    }
+    let tags = node_id
+        .as_deref()
+        .and_then(|nid| state.marks.node_tags_by_id(&l.id, nid).ok())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| state.marks.node_tags(&l.id, book_id.as_deref(), &path).unwrap_or_default());
+    let mut aliases = state.folder_node_aliases(&l, book_id.as_deref(), &path);
+    if aliases.is_empty() {
+        if let Some(nid) = node_id.as_deref() {
+            if let Ok(a) = state.props.aliases_by_id(&l.id, nid) {
+                aliases = a;
+            }
+        }
+    }
     Ok(PropsDto {
         own,
         derived,
-        tags: state.marks.node_tags(&lib, book_id.as_deref(), &path).unwrap_or_default(),
-        aliases: state.folder_node_aliases(&l, book_id.as_deref(), &path),
+        tags,
+        aliases,
         node_id,
     })
 }
@@ -6020,6 +6309,7 @@ pub async fn props_values(lib: String, state: State<'_, AppState>) -> Result<Has
 pub struct RecentDto {
     lib: String,
     lib_title: String,
+    node_id: String,
     path: String,
     book_id: Option<String>,
     title: String,
@@ -6033,29 +6323,80 @@ pub struct RecentDto {
 }
 
 #[tauri::command]
-pub async fn recent_touch(lib: String, path: String, book_id: Option<String>, title: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.history.touch(&lib, &path, book_id.as_deref(), &title)
+pub async fn recent_touch(
+    lib: String,
+    path: String,
+    node_id: Option<String>,
+    book_id: Option<String>,
+    title: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let lib_id = state.library(&lib).map(|l| l.id).unwrap_or(lib);
+    let nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib_id, book_id.as_deref(), &path))
+        .unwrap_or_default();
+    let live_path = if !path.is_empty() {
+        path
+    } else if !nid.is_empty() {
+        state.resolve_from_node_id(&lib_id, &nid).map(|t| t.path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    state.history.touch_node(&lib_id, &nid, &live_path, book_id.as_deref(), &title)
 }
 
 #[tauri::command]
-pub async fn recent_bump(lib: String, path: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.history.bump(&lib, &path)
+pub async fn recent_bump(
+    lib: String,
+    path: String,
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let lib_id = state.library(&lib).map(|l| l.id).unwrap_or(lib);
+    if let Some(nid) = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib_id, None, &path))
+    {
+        let _ = state.history.bump_node(&lib_id, &nid);
+    }
+    state.history.bump(&lib_id, &path)
 }
 
 #[tauri::command]
-pub async fn recent_progress(lib: String, path: String, lb: String, mode: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
-    state.history.set_progress(&lib, &path, &lb, mode.as_deref())
+pub async fn recent_progress(
+    lib: String,
+    path: String,
+    node_id: Option<String>,
+    lb: String,
+    mode: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let lib_id = state.library(&lib).map(|l| l.id).unwrap_or(lib);
+    if let Some(nid) = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib_id, None, &path))
+    {
+        let _ = state.history.set_progress_node(&lib_id, &nid, &lb, mode.as_deref());
+    }
+    state.history.set_progress(&lib_id, &path, &lb, mode.as_deref())
 }
 
 #[tauri::command]
 pub async fn recent_patch_extra(
     lib: String,
     path: String,
+    node_id: Option<String>,
     patch: serde_json::Value,
     title: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.history.patch_extra(&lib, &path, &patch, title.as_deref())
+    let lib_id = state.library(&lib).map(|l| l.id).unwrap_or(lib);
+    let nid = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib_id, None, &path))
+        .unwrap_or_default();
+    state.history.patch_extra_node(&lib_id, &nid, &path, &patch, title.as_deref())
 }
 
 #[tauri::command]
@@ -6067,11 +6408,22 @@ pub async fn recent_list(filter: Option<String>, limit: Option<usize>, state: St
         .into_iter()
         .filter_map(|e| {
             let l = find_library(&libs, &e.lib)?;
-            let dt = state.resolve_display_title(l, e.book_id.as_deref(), &e.path, &e.title);
+            let nid = if !e.node_id.is_empty() {
+                e.node_id.clone()
+            } else {
+                state.resolve_to_node_id(&l.id, e.book_id.as_deref(), &e.path).unwrap_or_default()
+            };
+            let live_path = if !nid.is_empty() {
+                state.resolve_from_node_id(&l.id, &nid).map(|t| t.path).unwrap_or_else(|| e.path.clone())
+            } else {
+                e.path.clone()
+            };
+            let dt = state.resolve_display_title(l, e.book_id.as_deref(), &live_path, &e.title);
             Some(RecentDto {
                 lib_title: l.title.clone(),
                 lib: l.id.clone(),
-                path: e.path,
+                node_id: nid,
+                path: live_path,
                 book_id: e.book_id,
                 title: dt.title,
                 parent_title: dt.parent,
@@ -6101,8 +6453,15 @@ pub async fn opened_set(lib: String, state: State<'_, AppState>) -> Result<Opene
 }
 
 #[tauri::command]
-pub async fn recent_remove(lib: String, path: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.history.remove(&lib, &path)
+pub async fn recent_remove(lib: String, path: String, node_id: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
+    let lib_id = state.library(&lib).map(|l| l.id).unwrap_or(lib);
+    if let Some(nid) = node_id
+        .filter(|s| !s.is_empty())
+        .or_else(|| state.resolve_to_node_id(&lib_id, None, &path))
+    {
+        let _ = state.history.remove_node(&lib_id, &nid);
+    }
+    state.history.remove(&lib_id, &path)
 }
 
 #[tauri::command]
@@ -6311,6 +6670,10 @@ pub use dict_cmds::*;
 mod backup_cmds;
 pub use backup_cmds::*;
 
+#[path = "commands/node_cmds.rs"]
+mod node_cmds;
+pub use node_cmds::*;
+
 // ------------------------------------------------------------ snapshots
 
 impl AppState {
@@ -6344,7 +6707,12 @@ pub(crate) fn read_writable_raw(state: &AppState, lib: &str, id: &str) -> Result
 #[tauri::command]
 pub async fn list_snapshots(lib: String, doc_id: String, state: State<'_, AppState>) -> Result<Vec<SnapshotMeta>, String> {
     let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
-    state.snapshots.list(&lib, &doc_id)
+    let key = if state.resolve_from_node_id(&lib, &doc_id).is_some() {
+        doc_id
+    } else {
+        state.resolve_to_node_id(&lib, None, &doc_id).unwrap_or(doc_id)
+    };
+    state.snapshots.list(&lib, &key)
 }
 
 #[tauri::command]
@@ -6357,7 +6725,13 @@ pub async fn create_snapshot(
     state: State<'_, AppState>,
 ) -> Result<SnapshotMeta, String> {
     let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
-    let (_, ctype, stored_raw) = read_writable_raw(&state, &lib, &doc_id)?;
+    let (live_path, store_key) = if let Some(t) = state.resolve_from_node_id(&lib, &doc_id) {
+        (t.path, t.node_id)
+    } else {
+        let nid = state.resolve_to_node_id(&lib, None, &doc_id).unwrap_or_else(|| doc_id.clone());
+        (doc_id, nid)
+    };
+    let (_, ctype, stored_raw) = read_writable_raw(&state, &lib, &live_path)?;
     let body = content.unwrap_or(stored_raw);
     let kind_str = kind.as_deref().unwrap_or("manual");
     let label_str = label.unwrap_or_else(|| {
@@ -6367,7 +6741,7 @@ pub async fn create_snapshot(
             "手动快照".to_string()
         }
     });
-    state.snapshots.create(&lib, &doc_id, kind_str, &label_str, &ctype, &body)
+    state.snapshots.create(&lib, &store_key, kind_str, &label_str, &ctype, &body)
 }
 
 #[tauri::command]
@@ -6384,7 +6758,11 @@ pub async fn restore_snapshot(id: i64, state: State<'_, AppState>) -> Result<Sna
     if rec.kind == "deleted" {
         return Err("已删除的笔记请在知识库的「回收站…」里恢复".into());
     }
-    save_note(rec.lib.clone(), rec.doc_id.clone(), rec.content.clone(), None, state).await?;
+    let live_path = state
+        .resolve_from_node_id(&rec.lib, &rec.doc_id)
+        .map(|t| t.path)
+        .unwrap_or_else(|| rec.doc_id.clone());
+    save_note(rec.lib.clone(), live_path, rec.content.clone(), None, state).await?;
     Ok(rec)
 }
 
@@ -6494,7 +6872,7 @@ mod library_id_tests {
     #[test]
     fn navigation_groups_inherit_properties_and_descendants_override() {
         fn node(path: Option<&str>, children: Vec<NodeDto>) -> NodeDto {
-            NodeDto { title: "".into(), book_id: None, start: None, toc: None, nav: None, path: path.map(str::to_string), href: None, rel: None, lazy: false, mind: false, board: false, children }
+            NodeDto { title: "".into(), node_id: None, book_id: None, start: None, toc: None, nav: None, path: path.map(str::to_string), href: None, rel: None, lazy: false, mind: false, board: false, children }
         }
         let nodes = vec![node(None, vec![node(Some("article"), vec![node(Some("child"), vec![])])])];
         let props = Props::memory().unwrap();
@@ -7428,6 +7806,7 @@ mod library_id_tests {
             &smart_library_core::marks::MarkNew {
                 kind: "bookmark".into(),
                 lib: lib.id.clone(),
+                node_id: String::new(),
                 path: "专题/文章.md".into(),
                 book_id: None,
                 lb: Some("1".into()),

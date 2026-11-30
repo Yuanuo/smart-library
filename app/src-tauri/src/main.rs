@@ -259,6 +259,7 @@ fn main() {
             commands::folder_file_stamp,
             commands::raw_source,
             commands::resolve_node,
+            commands::resolve_nodes,
             commands::resolve_zim_link,
             commands::open_external_url,
             commands::open_external_window,

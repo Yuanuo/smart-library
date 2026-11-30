@@ -625,7 +625,12 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
                     // recorded the new stamps in the snapshot, so read it again
                     // and those folders are not counted as metadata changes.
                     old_snapshot = load_folder_snapshot(&dir);
+                    state.refresh_folder_node_index(&l);
                 }
+            } else {
+                // Read-only folder / Git clone: sync persistent VirtualTree
+                // (adopts any `.meta.json` IDs and rekeys personal DBs if needed).
+                let _ = state.sync_readonly_virtual_tree(&l);
             }
             // Flush any pending in-app edits before comparing with the index
             state.flush_dirty(std::slice::from_ref(&l));
@@ -1024,16 +1029,26 @@ pub async fn props_set(
     } else {
         HashMap::new()
     };
+    let prop_nid = state
+        .resolve_to_node_id(&l.id, book_id.as_deref(), &path)
+        .unwrap_or_default();
     if l.kind == "folder" {
         let f = state.folder(&l)?;
         if l.writable {
             f.set_dir_meta_dims(&path, &dims)?;
-            state.props.set(&lib, book_id.as_deref(), &path, &Dims::new())?;
+            state.props.set(&l.id, book_id.as_deref(), &path, &Dims::new())?;
+            if !prop_nid.is_empty() {
+                state.props.set_by_id(&l.id, &prop_nid, &Dims::new())?;
+            }
+        } else if !prop_nid.is_empty() {
+            state.props.set_by_id(&l.id, &prop_nid, &dims)?;
         } else {
-            state.props.set(&lib, book_id.as_deref(), &path, &dims)?;
+            state.props.set(&l.id, book_id.as_deref(), &path, &dims)?;
         }
+    } else if !prop_nid.is_empty() {
+        state.props.set_by_id(&l.id, &prop_nid, &dims)?;
     } else {
-        state.props.set(&lib, book_id.as_deref(), &path, &dims)?;
+        state.props.set(&l.id, book_id.as_deref(), &path, &dims)?;
     }
     if let Some(names) = aliases {
         if l.kind == "folder" {
@@ -1042,21 +1057,30 @@ pub async fn props_set(
                 f.set_dir_meta_aliases(&path, &names)?;
                 state
                     .props
-                    .set_aliases(&lib, book_id.as_deref(), &path, &[])?;
+                    .set_aliases(&l.id, book_id.as_deref(), &path, &[])?;
+                if !prop_nid.is_empty() {
+                    state.props.set_aliases_by_id(&l.id, &prop_nid, &[])?;
+                }
             } else {
                 let meta_aliases = f.dir_meta_own_aliases(&path);
                 let local_only: Vec<String> = names
                     .into_iter()
                     .filter(|a| !meta_aliases.iter().any(|m| m == a.trim()))
                     .collect();
-                state
-                    .props
-                    .set_aliases(&lib, book_id.as_deref(), &path, &local_only)?;
+                if !prop_nid.is_empty() {
+                    state.props.set_aliases_by_id(&l.id, &prop_nid, &local_only)?;
+                } else {
+                    state
+                        .props
+                        .set_aliases(&l.id, book_id.as_deref(), &path, &local_only)?;
+                }
             }
+        } else if !prop_nid.is_empty() {
+            state.props.set_aliases_by_id(&l.id, &prop_nid, &names)?;
         } else {
             state
                 .props
-                .set_aliases(&lib, book_id.as_deref(), &path, &names)?;
+                .set_aliases(&l.id, book_id.as_deref(), &path, &names)?;
         }
         state.titles.write().unwrap().remove(&lib); // the quick search reads them again
         // open documents resolve 《…》 against the title list; make them look again

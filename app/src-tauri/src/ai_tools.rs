@@ -774,7 +774,8 @@ pub async fn exec_tool_with_policy(
                 .unwrap_or(30)
                 .clamp(1, 200) as usize;
             let tags = commands::mark_tags(state.clone()).await.unwrap_or_default();
-            match commands::mark_list(tag, text, lib, None, None, None, Some(limit), state).await {
+            let node_id = arg_nonempty(&args, "node_id");
+            match commands::mark_list(tag, text, lib, node_id, None, None, None, Some(limit), state).await {
                 Ok(marks) => {
                     let mut marks_v = serde_json::to_value(marks).unwrap_or(json!([]));
                     if let Some(arr) = marks_v.as_array_mut() {
@@ -793,11 +794,13 @@ pub async fn exec_tool_with_policy(
             if let Err(e) = check_lib_allowed(policy, &lib) {
                 return err_res(e);
             }
-            let Some(path) = arg_nonempty(&args, "path") else {
-                return err_res("缺少必填参数 path");
-            };
+            let path = arg_nonempty(&args, "path").unwrap_or_default();
+            let node_id = arg_nonempty(&args, "node_id");
+            if path.is_empty() && node_id.is_none() {
+                return err_res("缺少必填参数 path 或 node_id");
+            }
             let book_id = arg_nonempty(&args, "book_id");
-            match commands::node_tags_get(lib, book_id, path, state).await {
+            match commands::node_tags_get(lib, book_id, path, node_id, state).await {
                 Ok(tags) => ok_json(json!({ "tags": tags })),
                 Err(e) => err_res(e),
             }
@@ -841,13 +844,15 @@ pub async fn exec_tool_with_policy(
             if let Err(e) = check_lib_allowed(policy, &lib) {
                 return err_res(e);
             }
-            let Some(path) = arg_nonempty(&args, "path") else {
-                return err_res("缺少必填参数 path");
-            };
-            let doc_title = arg_nonempty(&args, "doc_title").unwrap_or_else(|| path.clone());
+            let path = arg_nonempty(&args, "path").unwrap_or_default();
+            let node_id = arg_nonempty(&args, "node_id");
+            if path.is_empty() && node_id.is_none() {
+                return err_res("缺少必填参数 path 或 node_id");
+            }
+            let doc_title = arg_nonempty(&args, "doc_title").unwrap_or_else(|| if !path.is_empty() { path.clone() } else { node_id.clone().unwrap_or_default() });
             let tags = arg_str(&args, "tags").unwrap_or("").to_string();
             let book_id = arg_nonempty(&args, "book_id");
-            match commands::node_tags_set(lib.clone(), book_id, path.clone(), doc_title, tags.clone(), state).await {
+            match commands::node_tags_set(lib.clone(), book_id, path.clone(), node_id, doc_title, tags.clone(), state).await {
                 Ok(()) => ok_mutated(json!({ "ok": true, "lib": lib, "path": path, "tags": tags }), lib, Some(path)),
                 Err(e) => err_res(e),
             }
@@ -860,19 +865,22 @@ pub async fn exec_tool_with_policy(
             if let Err(e) = check_lib_allowed(policy, &lib) {
                 return err_res(e);
             }
-            let Some(path) = arg_nonempty(&args, "path") else {
-                return err_res("缺少必填参数 path");
-            };
+            let path = arg_nonempty(&args, "path").unwrap_or_default();
+            let node_id = arg_nonempty(&args, "node_id");
+            if path.is_empty() && node_id.is_none() {
+                return err_res("缺少必填参数 path 或 node_id");
+            }
             let book_id = arg_nonempty(&args, "book_id");
-            let doc_title = arg_nonempty(&args, "doc_title").unwrap_or_else(|| path.clone());
+            let doc_title = arg_nonempty(&args, "doc_title").unwrap_or_else(|| if !path.is_empty() { path.clone() } else { node_id.clone().unwrap_or_default() });
             let quote = arg_str(&args, "quote").unwrap_or("").to_string();
             let note = arg_str(&args, "note").unwrap_or("").to_string();
             let tags = arg_str(&args, "tags").unwrap_or("").to_string();
-            let kind = if quote.trim().is_empty() { "bookmark" } else { "note" }.to_string();
+            let kind = if quote.trim().is_empty() { "bookmark" } else { "clip" }.to_string();
             match commands::mark_add(
                 kind,
                 lib.clone(),
                 path.clone(),
+                node_id,
                 book_id,
                 None,
                 quote,
