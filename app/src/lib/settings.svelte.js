@@ -77,6 +77,15 @@ export const SELECT_LOOKUP_MODES = [
   ["off", "关闭"],
 ];
 
+// Scope cleared when solo-selecting a search facet item ("仅" button or
+// Ctrl/Cmd+click): `dimension` only replaces selections within the current
+// facet tab; `all` clears every other facet dimension too (keeping search
+// range intact).
+export const FACET_SOLO_SCOPES = [
+  ["dimension", "仅当前维度"],
+  ["all", "全部筛选维度"],
+];
+
 const WEIGHTS = {
   std: { body: 400, strong: 700, stroke: 0, strongStroke: 0 },
   mid: { body: 500, strong: 800, stroke: 0.012, strongStroke: 0.012 },
@@ -144,6 +153,7 @@ const DEFAULTS = {
   externalLink: "window", // window | ask | browser
   quickLimit: 200, // title quick search: results per batch
   quickPinyin: false, // title quick search: allow matching by pinyin (full or initials)
+  facetSoloScope: "dimension", // search facet solo-select scope: dimension | all (never clears search range)
   gitAutoPull: false, // auto git pull --ff-only when a remote Git library has updates and local tree is clean
   dailyOn: true, // the sentence of the day
   dailySources: [], // its sources (search range items); none = every library
@@ -191,6 +201,9 @@ function normalize(parsed) {
   }
   if (!SELECT_LOOKUP_MODES.some(([v]) => v === raw.selectLookup)) {
     raw.selectLookup = "ctrl";
+  }
+  if (!FACET_SOLO_SCOPES.some(([v]) => v === raw.facetSoloScope)) {
+    raw.facetSoloScope = "dimension";
   }
   if (!Array.isArray(raw.aiPresets) || !raw.aiPresets.length) {
     raw.aiPresets = [{ ...DEFAULT_AI_PRESET }];

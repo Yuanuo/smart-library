@@ -150,6 +150,18 @@
     s.filters = { ...s.filters, [root]: [...cur] };
     changed();
   }
+  function selectOnly(root, name) {
+    const cur = selected(root);
+    if (settings.facetSoloScope === "all") {
+      const otherSelected = Object.entries(s.filters).some(([k, vs]) => k !== root && vs?.length > 0);
+      const alreadySolo = cur.length === 1 && cur[0] === name && !otherSelected;
+      s.filters = alreadySolo ? {} : { [root]: [name] };
+    } else {
+      const alreadySolo = cur.length === 1 && cur[0] === name;
+      s.filters = { ...s.filters, [root]: alreadySolo ? [] : [name] };
+    }
+    changed();
+  }
   function clearDim(root) {
     s.filters = { ...s.filters, [root]: [] };
     changed();
@@ -431,7 +443,7 @@
           onadd={(items) => addScopes(items, true)} onremove={removeScope} onclear={() => updateScopes([])} />
       {:else if facet}
         {#key facet.root}
-          <FacetPane {facet} selected={selected(facet.root)} ontoggle={(n) => toggle(facet.root, n)} onclear={() => clearDim(facet.root)} />
+          <FacetPane {facet} selected={selected(facet.root)} ontoggle={(n) => toggle(facet.root, n)} onsolo={(n) => selectOnly(facet.root, n)} onclear={() => clearDim(facet.root)} />
         {/key}
       {:else}
         <p class="muted hint">点「搜索」后，这里列出可以用来过滤的{DIMENSIONS.map((d) => d[1]).join("、")}。</p>

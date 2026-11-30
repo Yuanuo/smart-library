@@ -5,10 +5,11 @@
   // typing, sorted by count or by pinyin, and (by pinyin) jumped to by letter.
   import { onMount } from "svelte";
   import { kv } from "./kv.svelte.js";
+  import { MOD_KEY } from "./platform.js";
   import * as api from "./api.js";
   import ContextMenu from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
-  let { facet, selected = [], ontoggle, onclear } = $props();
+  let { facet, selected = [], ontoggle, onsolo = null, onclear } = $props();
 
   // periods are ordered by the first year of the table of periods (names and other names)
   const isPeriod = $derived(facet.root === "/period");
@@ -172,11 +173,17 @@
     <div class="list" bind:this={box} bind:clientHeight={height} onscroll={(e) => (scrollTop = e.currentTarget.scrollTop)}>
       <div class="space" style="height: {rows.length * ROW}px">
         {#each shown as r, i (r.name)}
-          <label class="row" class:child={r.child} class:top={twoLevel && !r.child && !text.trim()} class:zero={r.count === 0} style="top: {(start + i) * ROW}px" title={r.name}>
-            <input type="checkbox" checked={sel.has(r.name)} onchange={() => ontoggle(r.name)} />
-            <span class="name">{r.label}</span>
+          <div class="row" class:child={r.child} class:top={twoLevel && !r.child && !text.trim()} class:zero={r.count === 0} style="top: {(start + i) * ROW}px" title={r.name}>
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+            <label class="row-main" onclick={(e) => { if (onsolo && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onsolo(r.name); } }}>
+              <input type="checkbox" checked={sel.has(r.name)} onchange={() => ontoggle(r.name)} />
+              <span class="name">{r.label}</span>
+            </label>
+            {#if onsolo}
+              <button type="button" class="solo" title={`仅选此项（或 ${MOD_KEY}+点击）`} aria-label={`仅选 ${r.label}`} onclick={() => onsolo(r.name)}>仅</button>
+            {/if}
             <span class="n">{r.count}</span>
-          </label>
+          </div>
         {/each}
       </div>
       {#if !rows.length}
@@ -209,14 +216,24 @@
   .space { position: relative; }
   .row {
     position: absolute; left: 0; right: 0; height: 28px; display: flex; align-items: center; gap: 6px;
-    padding: 0 8px; border-bottom: 1px dashed var(--line); font-size: 14px; cursor: pointer; box-sizing: border-box;
+    padding: 0 8px; border-bottom: 1px dashed var(--line); font-size: 14px; box-sizing: border-box;
   }
   .row:hover { background: var(--accent-soft); }
   .row.child { padding-left: 28px; font-size: 13px; }
   .row.top { font-weight: 600; }
   .row.zero { opacity: 0.55; }
-  .row input { flex: none; margin: 0; }
+  .row-main {
+    flex: 1; min-width: 0; height: 100%; display: flex; align-items: center; gap: 6px; cursor: pointer;
+  }
+  .row-main input { flex: none; margin: 0; }
   .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .solo {
+    display: none; flex: none; align-items: center; justify-content: center;
+    height: 19px; padding: 0 5px; font-size: 11px; line-height: 1;
+    color: var(--accent); background: var(--paper); border: 1px solid var(--line); border-radius: 3px;
+  }
+  .row:hover .solo, .row:focus-within .solo { display: inline-flex; }
+  .solo:hover { border-color: var(--accent); background: var(--accent-soft); }
   .n { flex: none; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .none { padding: 8px 12px; }
   .letters {

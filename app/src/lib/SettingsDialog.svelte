@@ -4,7 +4,7 @@
   import { onMount, onDestroy, tick, untrack } from "svelte";
   import * as api from "./api.js";
   import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-  import { settings, update, reset, UI_FONTS, READER_FONTS, WEIGHT_LEVELS, SELECT_LOOKUP_MODES, DEFAULT_AI_PRESET, READER_CUSTOM_CSS_TEMPLATE, activeAiPreset, toBackendAiConfig } from "./settings.svelte.js";
+  import { settings, update, reset, UI_FONTS, READER_FONTS, WEIGHT_LEVELS, SELECT_LOOKUP_MODES, FACET_SOLO_SCOPES, DEFAULT_AI_PRESET, READER_CUSTOM_CSS_TEMPLATE, activeAiPreset, toBackendAiConfig } from "./settings.svelte.js";
   import { SHORTCUT_DEFS, getShortcut, comboParts, eventToCombo, setShortcutRecording } from "./shortcuts.js";
   import { MOD_KEY } from "./platform.js";
   import DialogHeader from "./DialogHeader.svelte";
@@ -909,7 +909,18 @@
         {:else if activeTab === "search"}
           <div class="sec-head">
             <h3>搜索</h3>
-            <p class="muted">调整标题快搜的加载数量与拼音匹配。</p>
+            <p class="muted">调整全文搜索筛选、标题快搜加载数量与拼音匹配。</p>
+          </div>
+          <div class="card">
+            <div class="row">
+              <span>仅选此项范围</span>
+              <div class="seg" role="group" aria-label="仅选此项范围">
+                {#each FACET_SOLO_SCOPES as [v, label]}
+                  <button class:on={settings.facetSoloScope === v} onclick={() => update({ facetSoloScope: v })}>{label}</button>
+                {/each}
+              </div>
+            </div>
+            <p class="muted hint card-note">在全文搜索左侧筛选列表中点击「仅」或按住 {MOD_KEY} 点击某一项时，排除其余已选项的范围。两种模式都会保留「搜索范围」设定。</p>
           </div>
           <div class="card">
             <div class="row">
