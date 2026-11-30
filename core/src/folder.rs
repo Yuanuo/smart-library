@@ -2892,7 +2892,17 @@ fn apply_dims_to_json_obj(
         obj.remove(dim);
     }
     obj.remove("index_content");
+    obj.remove("is_chapter");
+    obj.remove("isChapter");
     for (dim, vals) in dims {
+        if dim == "is_chapter" {
+            if let Some(v) = vals.first() {
+                if v == "on" || v == "off" {
+                    obj.insert(dim.clone(), serde_json::Value::Bool(v == "on"));
+                }
+            }
+            continue;
+        }
         let value = match vals.as_slice() {
             [] => serde_json::Value::Array(Vec::new()),
             [one] => serde_json::Value::String(one.clone()),
@@ -2909,6 +2919,32 @@ fn apply_dims_to_json_obj(
 fn parse_dims_obj(fields: &serde_json::Map<String, serde_json::Value>) -> crate::props::Dims {
     let mut raw = crate::props::Dims::new();
     for (dim, v) in fields {
+        if dim == "is_chapter" || dim == "isChapter" {
+            let normalized = match v {
+                serde_json::Value::Bool(true) => Some("on"),
+                serde_json::Value::Bool(false) => Some("off"),
+                serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" => Some("on"),
+                    "off" | "false" => Some("off"),
+                    _ => None,
+                },
+                serde_json::Value::Array(arr) => arr.first().and_then(|x| match x {
+                    serde_json::Value::Bool(true) => Some("on"),
+                    serde_json::Value::Bool(false) => Some("off"),
+                    serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                        "on" | "true" => Some("on"),
+                        "off" | "false" => Some("off"),
+                        _ => None,
+                    },
+                    _ => None,
+                }),
+                _ => None,
+            };
+            if let Some(val) = normalized {
+                raw.insert("is_chapter".into(), vec![val.to_string()]);
+            }
+            continue;
+        }
         if !crate::props::is_dim(dim) && dim != "index_content" {
             continue;
         }
@@ -4353,6 +4389,56 @@ mod tests {
         let meta2 = read_library_meta(&d);
         assert_eq!(meta2.id.as_deref(), Some("my-git-lib"));
         assert_eq!(meta2.title.as_deref(), Some("重命名后的库"));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn is_chapter_round_trips_and_inherits_in_dir_meta() {
+        let d = tmp("is-chapter-meta");
+        std::fs::create_dir_all(d.join("大圆满心性休息")).unwrap();
+        std::fs::write(d.join("大圆满心性休息/00 序.md"), "序言\n").unwrap();
+        std::fs::write(d.join("大圆满心性休息/01 附录.md"), "附录\n").unwrap();
+
+        let lib = FolderLibrary::open(&d, FolderFilter::default()).unwrap().with_writable(true);
+        let mut book_dims = crate::props::Dims::new();
+        book_dims.insert("is_chapter".into(), vec!["on".into()]);
+        lib.set_dir_meta_dims("大圆满心性休息", &book_dims).unwrap();
+
+        // Stored as clean boolean in `.meta.json` and read back as `"on"`.
+        let raw = std::fs::read_to_string(d.join("大圆满心性休息").join(DIR_META_FILE)).unwrap();
+        assert!(raw.contains(r#""is_chapter": true"#), "unexpected meta json: {raw}");
+        assert_eq!(
+            lib.dir_meta_own_dims("大圆满心性休息").get("is_chapter"),
+            Some(&vec!["on".to_string()])
+        );
+
+        // Child inherits `is_chapter` from parent folder's `.meta.json`.
+        assert_eq!(
+            lib.dir_meta_inherited_dims("大圆满心性休息/00 序.md")
+                .and_then(|m| m.get("is_chapter").cloned()),
+            Some(vec!["on".to_string()])
+        );
+        assert_eq!(
+            lib.dir_meta_dims("大圆满心性休息/00 序.md")
+                .and_then(|m| m.get("is_chapter").cloned()),
+            Some(vec!["on".to_string()])
+        );
+
+        // Hand-edited camelCase `isChapter: false` overrides inherited value.
+        std::fs::write(
+            d.join("大圆满心性休息").join(DIR_META_FILE),
+            r#"{"." : {"isChapter": true}, "list": [{"name": "01 附录.md", "isChapter": false}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lib.dir_meta_own_dims("大圆满心性休息").get("is_chapter"),
+            Some(&vec!["on".to_string()])
+        );
+        assert_eq!(
+            lib.dir_meta_own_dims("大圆满心性休息/01 附录.md").get("is_chapter"),
+            Some(&vec!["off".to_string()])
+        );
 
         let _ = std::fs::remove_dir_all(&d);
     }

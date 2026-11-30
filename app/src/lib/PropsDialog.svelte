@@ -75,6 +75,7 @@
   let aliases = $state([]);
   let aliases0 = "";
   let indexContent = $state("inherit");
+  let isChapter = $state("inherit");
   let loading = $state(true);
   let busy = $state(false);
   let error = $state("");
@@ -88,6 +89,7 @@
       nodeId = r.node_id ?? null;
       derived = r.derived;
       indexContent = r.own.index_content?.[0] ?? "inherit";
+      isChapter = r.own.is_chapter?.[0] ?? "inherit";
       for (const [d] of ALL_DIMS) {
         const own = r.own[d];
         rows[d] = own ? { values: [...own], own: true } : { values: [...(r.derived[d] ?? [])], own: false };
@@ -162,6 +164,7 @@
         if (r.own && norm(r.values) !== norm(derived[d] ?? [])) dims[d] = r.values;
       }
       if (indexContent !== "inherit") dims.index_content = [indexContent];
+      if (isChapter !== "inherit") dims.is_chapter = [isChapter];
       const res = await api.propsSet(lib, bookId, path, dims, aliases.join("\u0001") !== aliases0 ? aliases : null);
       suggestionCache.delete(lib);
       onsaved?.(res);
@@ -269,6 +272,17 @@
                   {/if}
                 </div>
               {/if}
+            </div>
+          </div>
+          <div class="row">
+            <span class="lab">章节</span>
+            <div class="field">
+              <select bind:value={isChapter}>
+                <option value="inherit">{#if derived.is_chapter?.[0] === "on"}继承上级（当前：标签页附带父节点名）{:else if derived.is_chapter?.[0] === "off"}继承上级（当前：仅显示自身名）{:else}继承上级（默认：仅显示自身名）{/if}</option>
+                <option value="on">标签页附带父节点名（如：序 所属书名）</option>
+                <option value="off">仅显示自身名</option>
+              </select>
+              <p class="muted hint">开启后，工作区标签页会以浅色副标题显示父节点名称；设在文件夹上时，其下子节点自动继承。</p>
             </div>
           </div>
         </fieldset>
@@ -434,6 +448,7 @@
   .row:last-of-type { margin-bottom: 4px; }
   .lab { width: 44px; flex: none; padding-top: 7px; font-size: 14px; line-height: 1.4; }
   .field { flex: 1; min-width: 0; }
+  .field select { width: 100%; box-sizing: border-box; }
   .ro-input {
     width: 100%;
     box-sizing: border-box;

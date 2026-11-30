@@ -42,6 +42,7 @@ let draftCheckSeq = 0;
 let tooltips = {}; // tab -> tooltip of its tab (title, author, path)
 let baseTooltips = {}; // tab -> base tooltip before appending tree path
 let tabTreePaths = {}; // tab -> string[] segments [libTitle, ..., docTitle]
+let tabChapterFlags = {}; // tab -> boolean (show immediate parent name as subtitle)
 const tabViews = new Map(); // tab -> reactive { icon, title, subtitle } for WorkspaceTab
 let states = {}; // tab -> the reactive state of its panel (for notes changed from outside)
 const readerClose = new Map(); // panel id -> editor and the original Dockview close action
@@ -437,8 +438,12 @@ function recomputeTabSubtitles() {
     items.push({ id: p.id, title: p.title || "", ancestors: ancestorsForTab(p) });
   }
   const subs = computeDisambiguators(items);
-  for (const [id, sub] of subs) {
-    const view = tabViews.get(id);
+  for (const item of items) {
+    let sub = subs.get(item.id) || "";
+    if (!sub && tabChapterFlags[item.id] && item.ancestors.length > 0) {
+      sub = item.ancestors[item.ancestors.length - 1];
+    }
+    const view = tabViews.get(item.id);
     if (view && view.subtitle !== sub) view.subtitle = sub;
   }
 }
@@ -454,6 +459,31 @@ function ensureTabTreePath(id, params = null) {
       recomputeTabSubtitles();
     })
     .catch(() => {});
+}
+
+function ensureTabChapterFlag(id, params = null, force = false) {
+  if (!id || (!force && id in tabChapterFlags) || isSearchTab(id) || isAiChatTab(id) || isFolderTab(id) || id === "search") return;
+  const st = states[id] || params;
+  if (!st?.lib || st.path == null) return;
+  api.propsGet(st.lib, st.bookId ?? null, st.path)
+    .then((r) => {
+      if (!dv?.getPanel(id)) return;
+      const val = r?.own?.is_chapter?.[0] ?? r?.derived?.is_chapter?.[0] ?? null;
+      tabChapterFlags[id] = val === "on";
+      recomputeTabSubtitles();
+    })
+    .catch(() => {});
+}
+
+export function refreshLibraryTabProps(lib) {
+  if (!dv) return;
+  for (const p of dv.panels) {
+    if (isSearchTab(p.id) || isAiChatTab(p.id) || isFolderTab(p.id) || p.id === "search") continue;
+    const st = states[p.id] || p.params;
+    if (!lib || st?.lib === lib) {
+      ensureTabChapterFlag(p.id, st, true);
+    }
+  }
 }
 
 function tabRenderer() {
@@ -487,12 +517,14 @@ function tabRenderer() {
         },
       });
       ensureTabTreePath(panelId, params.params);
+      ensureTabChapterFlag(panelId, params.params);
       recomputeTabSubtitles();
     },
     update(event) {
       if (!panelId || !tabState) return;
       tabState.icon = iconForTab(panelId, event.params);
       ensureTabTreePath(panelId, event.params);
+      ensureTabChapterFlag(panelId, event.params);
       recomputeTabSubtitles();
     },
     dispose() {
@@ -1131,7 +1163,10 @@ export async function init(element, h) {
   });
   dv.onDidAddPanel((panel) => {
     refreshEmpty();
-    if (panel?.id) ensureTabTreePath(panel.id, panel.params);
+    if (panel?.id) {
+      ensureTabTreePath(panel.id, panel.params);
+      ensureTabChapterFlag(panel.id, panel.params);
+    }
     recomputeTabSubtitles();
   });
   dv.onDidRemovePanel((panel) => {
@@ -1140,6 +1175,7 @@ export async function init(element, h) {
     if (panel?.id) {
       dropActivation(panel.id);
       delete tabTreePaths[panel.id];
+      delete tabChapterFlags[panel.id];
     }
     if (wasActive) lastActiveId = null;
 

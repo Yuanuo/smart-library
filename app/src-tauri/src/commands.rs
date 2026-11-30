@@ -5759,7 +5759,7 @@ pub async fn props_get(lib: String, book_id: Option<String>, path: String, state
             overlay.merged(&parents)
         };
         for (dim, values) in inherited {
-            if props::is_dim(&dim) || dim == "index_content" { derived.insert(dim, values); }
+            if props::is_dim(&dim) || dim == "index_content" || dim == "is_chapter" { derived.insert(dim, values); }
         }
     }
     let mut own = if l.kind == "folder" && l.writable {

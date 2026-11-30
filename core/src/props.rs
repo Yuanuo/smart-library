@@ -46,7 +46,7 @@ fn two_level(dim: &str) -> bool {
 pub fn clean(dims: &Dims) -> Dims {
     let mut out = Dims::new();
     for (dim, values) in dims {
-        if dim == "index_content" {
+        if dim == "index_content" || dim == "is_chapter" {
             if let Some(value) = values.first().filter(|v| *v == "on" || *v == "off") {
                 out.insert(dim.clone(), vec![value.clone()]);
             }
@@ -408,6 +408,9 @@ pub(crate) fn apply_index_dims(doc: &mut IndexDoc, dims: Dims) {
     for (dim, values) in dims {
         if dim == "index_content" {
             if values.first().is_some_and(|v| v == "off") { doc.text.clear(); }
+            continue;
+        }
+        if dim == "is_chapter" {
             continue;
         }
         doc.facets.retain(|f| f.first().map(String::as_str) != Some(dim.as_str()));
