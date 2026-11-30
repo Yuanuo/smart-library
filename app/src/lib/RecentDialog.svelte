@@ -50,7 +50,7 @@
   }
 
   async function remove(it) {
-    await api.recentRemove(it.lib, it.path).catch(() => {});
+    await api.recentRemove(it.lib, it.path, it.node_id || null).catch(() => {});
     items = items.filter((x) => x !== it);
   }
 

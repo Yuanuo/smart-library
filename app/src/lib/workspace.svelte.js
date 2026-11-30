@@ -1252,11 +1252,11 @@ export async function init(element, h) {
       }
     }
     if (!restoring && !isFolderTab(panel?.id) && panel?.params?.lib && panel?.params?.path != null) {
-      const { lib, path } = panel.params;
+      const { lib, path, nodeId } = panel.params;
       const tabId = panel.id;
       queueMicrotask(() => {
         if (!popouts[tabId]) {
-          api.recentBump(lib, path).then(() => emit("data-changed").catch(() => {})).catch(() => {});
+          api.recentBump(lib, path, nodeId || null).then(() => emit("data-changed").catch(() => {})).catch(() => {});
         }
       });
     }
@@ -1280,10 +1280,12 @@ export async function init(element, h) {
     }
     const resolveLib = (id) => (typeof id === "string" ? fallbackMap.get(id) ?? id : id);
 
-    // When upgrading from workspace v2 (lib|path) to v3 (lib|nodeId), batch-resolve
-    // all persisted document references once via backend `resolve_nodes`.
+    // When upgrading from workspace v2 (lib|path) to v3 (lib|nodeId), or retrying
+    // unresolved entries left over from a previous startup while a library was
+    // offline, batch-resolve any document references still missing `nodeId`.
     const v2TabMap = new Map(); // oldTabId -> { tab, nodeId, path, bookId }
-    if (saved.version === 2) {
+    {
+      const isV2 = saved.version === 2;
       const reqs = [];
       const seenReq = new Set();
       const enqueue = (lib, path, bookId = null) => {
@@ -1296,18 +1298,22 @@ export async function init(element, h) {
       };
       for (const k of Object.keys(saved.progress || {})) {
         const sep = k.indexOf("|");
-        if (sep > 0) enqueue(k.slice(0, sep), k.slice(sep + 1));
+        if (sep <= 0) continue;
+        const rest = k.slice(sep + 1);
+        if (isV2 || (!/^n[0-9a-f]{16}$/i.test(rest) && (rest.includes("/") || rest.includes("\\") || rest.includes(".")))) {
+          enqueue(k.slice(0, sep), rest);
+        }
       }
       for (const x of saved.viewHistory || []) {
-        if (x && x.kind !== "folder" && x.lib && x.path) enqueue(x.lib, x.path, x.bookId);
+        if (x && x.kind !== "folder" && x.lib && x.path && !x.nodeId) enqueue(x.lib, x.path, x.bookId);
       }
       for (const p of Object.values(saved.layout?.panels || {})) {
-        if (p?.params?.lib && p?.params?.path && p?.params?.kind !== "folder") {
+        if (p?.params?.lib && p?.params?.path && p?.params?.kind !== "folder" && !p?.params?.nodeId) {
           enqueue(p.params.lib, p.params.path, p.params.bookId);
         }
       }
       for (const w of Object.values(saved.popouts || {})) {
-        if (w?.lib && w?.path) enqueue(w.lib, w.path, w.bookId);
+        if (w?.lib && w?.path && !w?.nodeId) enqueue(w.lib, w.path, w.bookId);
       }
       if (reqs.length > 0) {
         const resolved = await api.resolveNodes(reqs).catch(() => []);
@@ -1357,7 +1363,7 @@ export async function init(element, h) {
               title: x.title || "",
             };
           }
-          const upgraded = v2TabMap.get(`${x.lib}|${x.path}`);
+          const upgraded = !x.nodeId ? v2TabMap.get(`${x.lib}|${x.path}`) : null;
           const nodeId = x.nodeId || upgraded?.nodeId || null;
           return {
             tab: `${x.lib}|${nodeId || x.path}`,
@@ -1382,7 +1388,10 @@ export async function init(element, h) {
           const nextPanels = {};
           for (const [pid, p] of Object.entries(cloned.panels)) {
             if (p?.params?.lib) p.params.lib = resolveLib(p.params.lib);
-            const up = p?.params?.lib && p?.params?.path ? v2TabMap.get(`${p.params.lib}|${p.params.path}`) : null;
+            const up =
+              p?.params?.lib && p?.params?.path && !p?.params?.nodeId
+                ? v2TabMap.get(`${p.params.lib}|${p.params.path}`)
+                : null;
             if (up) {
               p.params.nodeId = up.nodeId;
               p.params.path = up.path;
@@ -1425,10 +1434,10 @@ export async function init(element, h) {
       if (lib && !known.has(lib)) panel.api.close();
     }
     restoring = false;
-    if (saved.version === 2) scheduleSave();
+    if (saved.version === 2 || v2TabMap.size > 0) scheduleSave();
     for (const [tab, w] of Object.entries(saved.popouts || {})) {
       const nextLib = resolveLib(w.lib);
-      const up = w?.path ? v2TabMap.get(`${nextLib}|${w.path}`) : null;
+      const up = w?.path && !w?.nodeId ? v2TabMap.get(`${nextLib}|${w.path}`) : null;
       if (known.has(nextLib)) {
         await createPopout({
           tab: up?.tab ?? remapTabId(tab),
