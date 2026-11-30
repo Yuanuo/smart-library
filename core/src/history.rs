@@ -53,9 +53,10 @@ impl History {
         Self::init(Connection::open_in_memory().map_err(err)?)
     }
 
-    fn init(conn: Connection) -> Result<History, String> {
+    fn init(mut conn: Connection) -> Result<History, String> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS history (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                  lib TEXT NOT NULL,
                  node_id TEXT NOT NULL DEFAULT '',
                  path TEXT NOT NULL,
@@ -65,8 +66,7 @@ impl History {
                  mode TEXT,
                  opened INTEGER NOT NULL,
                  visits INTEGER NOT NULL DEFAULT 1,
-                 extra TEXT,
-                 PRIMARY KEY (lib, path)
+                 extra TEXT
              );
              CREATE INDEX IF NOT EXISTS history_opened ON history(opened DESC);",
         )
@@ -74,8 +74,55 @@ impl History {
         // Upgrade older databases that don't yet have `extra` or `node_id`.
         let _ = conn.execute("ALTER TABLE history ADD COLUMN extra TEXT", []);
         let _ = conn.execute("ALTER TABLE history ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", []);
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS history_node ON history(lib, node_id);")
+
+        // Rebuild legacy tables that still have `PRIMARY KEY (lib, path)` so two
+        // distinct `node_id`s that share a recycled path never collide or steal
+        // each other's reading progress.
+        let table_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'history'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        if table_sql.contains("PRIMARY KEY (lib, path)") {
+            let tx = conn.transaction().map_err(err)?;
+            tx.execute_batch(
+                "CREATE TABLE history_v2 (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     lib TEXT NOT NULL,
+                     node_id TEXT NOT NULL DEFAULT '',
+                     path TEXT NOT NULL,
+                     book_id TEXT,
+                     title TEXT NOT NULL,
+                     lb TEXT,
+                     mode TEXT,
+                     opened INTEGER NOT NULL,
+                     visits INTEGER NOT NULL DEFAULT 1,
+                     extra TEXT
+                 );
+                 INSERT INTO history_v2 (lib, node_id, path, book_id, title, lb, mode, opened, visits, extra)
+                 SELECT lib, node_id, path, book_id, title, lb, mode, opened, visits, extra FROM history;
+                 DROP TABLE history;
+                 ALTER TABLE history_v2 RENAME TO history;
+                 CREATE INDEX IF NOT EXISTS history_opened ON history(opened DESC);",
+            )
             .map_err(err)?;
+            tx.commit().map_err(err)?;
+        }
+
+        // Deduplicate any pre-existing duplicate `(lib, node_id)` rows before creating the unique index.
+        conn.execute_batch(
+            "DELETE FROM history WHERE node_id != '' AND id NOT IN (
+                 SELECT MAX(id) FROM history WHERE node_id != '' GROUP BY lib, node_id
+             );
+             CREATE INDEX IF NOT EXISTS history_node ON history(lib, node_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS history_by_node
+                 ON history(lib, node_id) WHERE node_id != '';
+             CREATE UNIQUE INDEX IF NOT EXISTS history_legacy_path
+                 ON history(lib, path) WHERE node_id = '';",
+        )
+        .map_err(err)?;
         Ok(History { conn: Mutex::new(conn) })
     }
 
@@ -89,7 +136,8 @@ impl History {
         c.execute_batch(&format!("PRAGMA user_version = {v};")).map_err(err)
     }
 
-    /// A document was opened, keyed by `(lib, node_id)`.
+    /// A document was opened, keyed strictly by `(lib, node_id)` so a new node
+    /// at a recycled path never hijacks an older node's reading state.
     pub fn touch_node(
         &self,
         lib: &str,
@@ -113,8 +161,7 @@ impl History {
         if updated == 0 {
             c.execute(
                 "INSERT INTO history (lib, node_id, path, book_id, title, opened)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(lib, path) DO UPDATE SET node_id = ?2, book_id = ?4, title = ?5, opened = ?6, visits = visits + 1",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![lib, node_id, path, book_id, title, ts],
             )
             .map_err(err)?;
@@ -122,24 +169,22 @@ impl History {
         Ok(())
     }
 
-    pub fn bump_node(&self, lib: &str, node_id: &str) -> Result<(), String> {
+    pub fn bump_node(&self, lib: &str, node_id: &str) -> Result<usize, String> {
         let c = self.conn.lock().unwrap();
         c.execute(
             "UPDATE history SET opened = ?3 WHERE lib = ?1 AND node_id = ?2",
             params![lib, node_id, now()],
         )
-        .map_err(err)?;
-        Ok(())
+        .map_err(err)
     }
 
-    pub fn set_progress_node(&self, lib: &str, node_id: &str, lb: &str, mode: Option<&str>) -> Result<(), String> {
+    pub fn set_progress_node(&self, lib: &str, node_id: &str, lb: &str, mode: Option<&str>) -> Result<usize, String> {
         let c = self.conn.lock().unwrap();
         c.execute(
             "UPDATE history SET lb = ?3, mode = COALESCE(?4, mode) WHERE lib = ?1 AND node_id = ?2",
             params![lib, node_id, lb, mode],
         )
-        .map_err(err)?;
-        Ok(())
+        .map_err(err)
     }
 
     pub fn get_extra_node(&self, lib: &str, node_id: &str) -> Result<Option<Value>, String> {
@@ -193,8 +238,7 @@ impl History {
                 .map_err(err)?;
         } else if let Some(t) = title {
             c.execute(
-                "INSERT INTO history (lib, node_id, path, title, opened, extra) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(lib, path) DO UPDATE SET node_id = ?2, extra = ?6",
+                "INSERT INTO history (lib, node_id, path, title, opened, extra) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![lib, node_id, path, t, now(), next],
             )
             .map_err(err)?;
@@ -202,10 +246,10 @@ impl History {
         Ok(())
     }
 
-    pub fn remove_node(&self, lib: &str, node_id: &str) -> Result<(), String> {
+    pub fn remove_node(&self, lib: &str, node_id: &str) -> Result<usize, String> {
         let c = self.conn.lock().unwrap();
-        c.execute("DELETE FROM history WHERE lib = ?1 AND node_id = ?2", params![lib, node_id]).map_err(err)?;
-        Ok(())
+        c.execute("DELETE FROM history WHERE lib = ?1 AND node_id = ?2", params![lib, node_id])
+            .map_err(err)
     }
 
     /// Re-associate a node ID to a new authoritative ID (merging if target exists).
@@ -266,11 +310,28 @@ impl History {
             let Some(nid) = resolver(&lib, book_id.as_deref(), &path).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            tx.execute(
-                "UPDATE history SET node_id = ?3 WHERE lib = ?1 AND path = ?2",
-                params![lib, path, nid],
-            )
-            .map_err(err)?;
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM history WHERE lib = ?1 AND node_id = ?2 LIMIT 1",
+                    params![lib, nid],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(err)?
+                .unwrap_or(false);
+            if exists {
+                tx.execute(
+                    "DELETE FROM history WHERE lib = ?1 AND node_id = '' AND path = ?2",
+                    params![lib, path],
+                )
+                .map_err(err)?;
+            } else {
+                tx.execute(
+                    "UPDATE history SET node_id = ?3 WHERE lib = ?1 AND node_id = '' AND path = ?2",
+                    params![lib, path, nid],
+                )
+                .map_err(err)?;
+            }
             updated += 1;
         }
         if only_lib.is_none() {
@@ -281,13 +342,55 @@ impl History {
         Ok(updated)
     }
 
-    /// A document was opened: new entry, or move the old one to the top.
+    /// A document was opened (legacy path-only entry, `node_id = ''`).
     pub fn touch(&self, lib: &str, path: &str, book_id: Option<&str>, title: &str) -> Result<(), String> {
         let c = self.conn.lock().unwrap();
+        let ts = now();
+        let updated = c
+            .execute(
+                "UPDATE history SET title = ?3, book_id = ?4, opened = ?5, visits = visits + 1
+                 WHERE lib = ?1 AND node_id = '' AND path = ?2",
+                params![lib, path, title, book_id, ts],
+            )
+            .map_err(err)?;
+        if updated == 0 {
+            c.execute(
+                "INSERT INTO history (lib, node_id, path, book_id, title, opened) VALUES (?1, '', ?2, ?3, ?4, ?5)",
+                params![lib, path, book_id, title, ts],
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Legacy fallback that ONLY touches unmigrated rows (`node_id = ''`).
+    pub fn bump_legacy(&self, lib: &str, path: &str) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT INTO history (lib, path, book_id, title, opened) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(lib, path) DO UPDATE SET title = ?4, book_id = ?3, opened = ?5, visits = visits + 1",
-            params![lib, path, book_id, title, now()],
+            "UPDATE history SET opened = ?3 WHERE lib = ?1 AND node_id = '' AND path = ?2",
+            params![lib, path, now()],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    /// Legacy fallback that ONLY touches unmigrated rows (`node_id = ''`).
+    pub fn set_progress_legacy(&self, lib: &str, path: &str, lb: &str, mode: Option<&str>) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "UPDATE history SET lb = ?3, mode = COALESCE(?4, mode) WHERE lib = ?1 AND node_id = '' AND path = ?2",
+            params![lib, path, lb, mode],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
+    /// Legacy fallback that ONLY deletes unmigrated rows (`node_id = ''`).
+    pub fn remove_legacy(&self, lib: &str, path: &str) -> Result<(), String> {
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "DELETE FROM history WHERE lib = ?1 AND node_id = '' AND path = ?2",
+            params![lib, path],
         )
         .map_err(err)?;
         Ok(())
@@ -514,5 +617,31 @@ mod tests {
             h.get_extra("pub", "a/c.map.json").unwrap(),
             Some(serde_json::json!({ "mindmapDirection": 1 }))
         );
+    }
+
+    #[test]
+    fn distinct_node_ids_sharing_recycled_path_never_hijack_history() {
+        let h = History::memory().unwrap();
+        h.touch_node("lib", "n1111111111111111", "a.md", None, "旧文档").unwrap();
+        h.set_progress_node("lib", "n1111111111111111", "42", Some("para")).unwrap();
+
+        // A new node takes the recycled path `a.md`.
+        h.touch_node("lib", "n2222222222222222", "a.md", None, "新文档").unwrap();
+        h.set_progress_node("lib", "n2222222222222222", "5", Some("line")).unwrap();
+
+        let all = h.list("", 10).unwrap();
+        assert_eq!(all.len(), 2);
+        let old_row = all.iter().find(|e| e.node_id == "n1111111111111111").unwrap();
+        let new_row = all.iter().find(|e| e.node_id == "n2222222222222222").unwrap();
+        assert_eq!(old_row.lb.as_deref(), Some("42"));
+        assert_eq!(old_row.title, "旧文档");
+        assert_eq!(new_row.lb.as_deref(), Some("5"));
+        assert_eq!(new_row.title, "新文档");
+
+        // Removing the new node by ID must leave the old node intact.
+        assert_eq!(h.remove_node("lib", "n2222222222222222").unwrap(), 1);
+        let remaining = h.list("", 10).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].node_id, "n1111111111111111");
     }
 }

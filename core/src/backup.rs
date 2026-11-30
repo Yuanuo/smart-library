@@ -158,7 +158,7 @@ fn make_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
     Ok(TempDirGuard(dir))
 }
 
-fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
+pub fn snapshot_sqlite(src: &Path, dst: &Path) -> Result<(), String> {
     if dst.exists() {
         let _ = fs::remove_file(dst);
     }

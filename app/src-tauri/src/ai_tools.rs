@@ -672,6 +672,7 @@ pub async fn exec_tool_with_policy(
             }
             let path = arg_nonempty(&args, "path");
             let book_id = arg_nonempty(&args, "book_id");
+            let node_id = arg_nonempty(&args, "node_id");
             let offset = args
                 .get("offset")
                 .and_then(|v| v.as_u64())
@@ -681,7 +682,7 @@ pub async fn exec_tool_with_policy(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(6000)
                 .clamp(200, 60000) as usize;
-            match commands::ai_doc_text(lib, book_id, path, state).await {
+            match commands::ai_doc_text(lib, book_id, path, node_id, state).await {
                 Ok(mut dto) => {
                     let total_chars = dto.text.chars().count();
                     let slice: String = dto.text.chars().skip(offset).take(max_chars).collect();

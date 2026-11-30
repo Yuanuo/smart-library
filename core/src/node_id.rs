@@ -372,6 +372,13 @@ impl VirtualTree {
         }
     }
 
+    /// Return the forwarded target ID for a historical alias, even when the
+    /// library has since switched to writable mode and `nodes` is no longer
+    /// synced.
+    pub fn alias_target(&self, id: &str) -> Option<&str> {
+        self.aliases.get(id).map(String::as_str)
+    }
+
     pub fn rel_for_id(&self, id: &str) -> Option<&str> {
         let cid = self.canonical_id(id)?;
         self.nodes.get(cid).map(|n| n.rel.as_str())
@@ -572,7 +579,9 @@ impl VirtualTree {
             }
             next_aliases.insert(old_id.clone(), new_id.clone());
         }
-        next_aliases.retain(|k, v| !new_nodes.contains_key(k) && new_nodes.contains_key(v));
+        // Keep historical aliases even if the target file temporarily disappears,
+        // only dropping self-loops or aliases whose old ID became a live node again.
+        next_aliases.retain(|k, v| k != v && !new_nodes.contains_key(k));
 
         report.changed = new_nodes != self.nodes || next_aliases != self.aliases;
         let mut rel_to_id = HashMap::with_capacity(new_nodes.len());

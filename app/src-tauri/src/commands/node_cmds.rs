@@ -46,15 +46,31 @@ impl AppState {
     /// Re-associate `old_id` -> `new_id` across all 5 personal SQLite DBs.
     /// Used when a read-only folder gains an authoritative `.meta.json` ID
     /// for a node that previously had a `VirtualTree`-generated ID.
-    pub(crate) fn rekey_node_id_all_dbs(&self, lib_id: &str, old_id: &str, new_id: &str) {
+    pub(crate) fn rekey_node_id_all_dbs(&self, lib_id: &str, old_id: &str, new_id: &str) -> Result<(), String> {
         if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
-            return;
+            return Ok(());
         }
-        let _ = self.marks.rekey_node_id(lib_id, old_id, new_id);
-        let _ = self.props.rekey_node_id(lib_id, old_id, new_id);
-        let _ = self.history.rekey_node_id(lib_id, old_id, new_id);
-        let _ = self.snapshots.rekey_node_id(lib_id, old_id, new_id);
-        let _ = self.ai_chat.rekey_node_id(lib_id, old_id, new_id);
+        let mut errs = Vec::new();
+        if let Err(e) = self.marks.rekey_node_id(lib_id, old_id, new_id) {
+            errs.push(format!("marks: {e}"));
+        }
+        if let Err(e) = self.props.rekey_node_id(lib_id, old_id, new_id) {
+            errs.push(format!("props: {e}"));
+        }
+        if let Err(e) = self.history.rekey_node_id(lib_id, old_id, new_id) {
+            errs.push(format!("history: {e}"));
+        }
+        if let Err(e) = self.snapshots.rekey_node_id(lib_id, old_id, new_id) {
+            errs.push(format!("snapshots: {e}"));
+        }
+        if let Err(e) = self.ai_chat.rekey_node_id(lib_id, old_id, new_id) {
+            errs.push(format!("ai_chat: {e}"));
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("迁移节点 ID（{old_id} -> {new_id}）部分失败：{}", errs.join("；")))
+        }
     }
 
     /// Load/sync the persistent `VirtualTree` for a read-only folder library.
@@ -74,12 +90,19 @@ impl AppState {
         };
         let report = vt.sync_with_folder(&folder)?;
         if report.changed || !vt_path.is_file() {
-            let _ = vt.save(&vt_path);
+            vt.save(&vt_path)?;
         }
+        let mut rekey_err: Option<String> = None;
         for (old_id, new_id) in &report.rekey_pairs {
-            self.rekey_node_id_all_dbs(&lib.id, old_id, new_id);
+            if let Err(e) = self.rekey_node_id_all_dbs(&lib.id, old_id, new_id) {
+                eprintln!("{e}");
+                rekey_err.get_or_insert(e);
+            }
         }
         self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
+        if let Some(e) = rekey_err {
+            return Err(e);
+        }
         Ok(report)
     }
 
@@ -222,14 +245,22 @@ impl AppState {
                     {
                         return Some(id);
                     }
+                    if !Path::new(&lib.source).is_dir() {
+                        // Offline writable folder: do NOT fabricate a path hash because
+                        // `.meta.json` may hold a moved/random ID; leave unmigrated until relink.
+                        return None;
+                    }
                     if let Ok(folder) = self.folder(&lib) {
                         if let Some(id) = folder.stored_node_id(rel) {
                             let mut map = self.folder_node_indexes.write().unwrap();
                             map.entry(lib.id.clone()).or_default().upsert(id.clone(), rel.to_string());
                             return Some(id);
                         }
+                        if folder.abs(rel).ok().is_some_and(|p| p.exists()) {
+                            return Some(node_id::derived_folder_id(rel));
+                        }
                     }
-                    Some(node_id::derived_folder_id(rel))
+                    None
                 } else {
                     if let Some(id) = self
                         .virtual_trees
@@ -250,7 +281,12 @@ impl AppState {
                             return found;
                         }
                     }
-                    if Path::new(&lib.source).is_dir() && self.sync_readonly_virtual_tree(&lib).is_ok() {
+                    if !Path::new(&lib.source).is_dir() {
+                        // Offline read-only folder without a recorded VirtualTree entry:
+                        // do NOT fabricate a path hash; wait until relink.
+                        return None;
+                    }
+                    if self.sync_readonly_virtual_tree(&lib).is_ok() {
                         if let Some(id) = self
                             .virtual_trees
                             .read()
@@ -261,7 +297,7 @@ impl AppState {
                             return Some(id);
                         }
                     }
-                    Some(node_id::derived_folder_id(rel))
+                    None
                 }
             }
             _ => None,
@@ -364,16 +400,39 @@ impl AppState {
             "folder" => {
                 if lib.writable && lib.remote.is_empty() {
                     let _ = self.ensure_folder_node_index(&lib);
+                    // Also check historical alias forwarding from `virtual-tree.json` in case
+                    // this library was previously read-only and had `.meta.json` ID overrides.
+                    let lookup_id = {
+                        let vt_alias = self
+                            .virtual_trees
+                            .read()
+                            .unwrap()
+                            .get(&lib.id)
+                            .and_then(|vt| vt.alias_target(nid).map(str::to_string));
+                        if let Some(target) = vt_alias {
+                            target
+                        } else {
+                            let vt_path = self.virtual_tree_path(&lib.id);
+                            if vt_path.is_file() {
+                                let vt = VirtualTree::load(&vt_path);
+                                let target = vt.alias_target(nid).map(str::to_string);
+                                self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
+                                target.unwrap_or_else(|| nid.to_string())
+                            } else {
+                                nid.to_string()
+                            }
+                        }
+                    };
                     if let Some(rel) = self
                         .folder_node_indexes
                         .read()
                         .unwrap()
                         .get(&lib.id)
-                        .and_then(|idx| idx.rel_for_id(nid).map(str::to_string))
+                        .and_then(|idx| idx.rel_for_id(&lookup_id).map(str::to_string))
                     {
                         return Some(ResolvedTarget {
                             lib: lib.id,
-                            node_id: nid.to_string(),
+                            node_id: lookup_id,
                             book_id: None,
                             path: rel,
                         });
@@ -385,10 +444,10 @@ impl AppState {
                         .read()
                         .unwrap()
                         .get(&lib.id)
-                        .and_then(|idx| idx.rel_for_id(nid).map(str::to_string))?;
+                        .and_then(|idx| idx.rel_for_id(&lookup_id).map(str::to_string))?;
                     Some(ResolvedTarget {
                         lib: lib.id,
-                        node_id: nid.to_string(),
+                        node_id: lookup_id,
                         book_id: None,
                         path: rel,
                     })
@@ -474,22 +533,30 @@ impl AppState {
             return;
         }
 
-        // 1. Safety snapshot before migration (lightweight file copy, never overwrites existing backup).
+        // 1. Consistent safety snapshot before migration (VACUUM INTO for SQLite DBs
+        //    so WAL-mode databases like `snapshots.db` are captured consistently).
         let bak_dir = self.data_dir.join(".pre-nodeid-backup");
         if !bak_dir.exists() {
             if std::fs::create_dir_all(&bak_dir).is_ok() {
-                for name in [
+                for db_name in [
                     "history.db",
                     "marks.db",
                     "props.db",
                     "ai_chat.db",
                     "snapshots.db",
-                    "workspace.json",
                 ] {
-                    let src = self.data_dir.join(name);
+                    let src = self.data_dir.join(db_name);
                     if src.is_file() {
-                        let _ = std::fs::copy(&src, bak_dir.join(name));
+                        let dst = bak_dir.join(db_name);
+                        if let Err(e) = smart_library_core::backup::snapshot_sqlite(&src, &dst) {
+                            eprintln!("pre-nodeid SQLite snapshot failed for {db_name}, falling back to copy: {e}");
+                            let _ = std::fs::copy(&src, &dst);
+                        }
                     }
+                }
+                let ws_src = self.data_dir.join("workspace.json");
+                if ws_src.is_file() {
+                    let _ = std::fs::copy(&ws_src, bak_dir.join("workspace.json"));
                 }
                 let settings_src = self.config_dir.join("settings.json");
                 if settings_src.is_file() {
@@ -853,6 +920,23 @@ mod tests {
             Some(old_b.as_str()),
             "switching read-only folder to writable must preserve VirtualTree IDs of moved files"
         );
+        // Historical alias forwarding (`old_a -> meta_id_a`) must STILL resolve after switching to writable!
+        let via_old_rw = state.resolve_from_node_id(&rw_lib.id, &old_a).unwrap();
+        assert_eq!(via_old_rw.path, "专题/甲.md");
+        assert_eq!(via_old_rw.node_id, meta_id_a);
+
+        // Offline folder library must NOT fabricate a derived path hash
+        let offline = Library {
+            id: "offline-rw".into(),
+            kind: "folder".into(),
+            title: "离线库".into(),
+            source: root.join("does_not_exist").to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(offline);
+        assert_eq!(state.resolve_to_node_id("offline-rw", None, "a.md"), None);
 
         let _ = fs::remove_dir_all(&root);
     }

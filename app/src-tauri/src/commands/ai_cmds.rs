@@ -121,9 +121,30 @@ pub async fn ai_doc_text(
     lib: String,
     book_id: Option<String>,
     path: Option<String>,
+    node_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AiDocDto, String> {
     let l = state.library(&lib)?;
+    let (book_id, path) = if let Some(nid) = node_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(t) = state.resolve_from_node_id(&l.id, nid) {
+            (
+                t.book_id.or(book_id),
+                if !t.path.is_empty() { Some(t.path) } else { path },
+            )
+        } else {
+            let path_matches_nid = path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| state.resolve_to_node_id(&l.id, book_id.as_deref(), p))
+                .is_some_and(|cur| cur == nid);
+            if !path_matches_nid {
+                return Err(format!("找不到节点（{}）：文档可能已被删除或移动", nid));
+            }
+            (book_id, path)
+        }
+    } else {
+        (book_id, path)
+    };
     if l.kind == "zim" {
         let path = path.ok_or("没有指定文章")?;
         let z = state.zim(&l)?;

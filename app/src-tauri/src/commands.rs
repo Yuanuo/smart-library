@@ -2330,6 +2330,9 @@ pub async fn delete_folder_dir(lib: String, rel: String, state: State<'_, AppSta
         None
     };
     f.delete_dir(&rel)?;
+    if let Some(idx) = state.folder_node_indexes.write().unwrap().get_mut(&lib) {
+        idx.remove_rel(&rel);
+    }
     let prefix = format!("{}/", rel);
     {
         let mut stamps = state.stamps.lock().unwrap();
@@ -2388,6 +2391,9 @@ pub async fn trash_restore(lib: String, entry: String, state: State<'_, AppState
             })
         });
     let r = f.restore(&entry)?;
+    if let Ok(l) = state.library(&lib) {
+        state.refresh_folder_node_index(&l);
+    }
     // what came back must be indexed when the full-text search next runs
     let files = files_under(&f, &r.rel);
     state.mark_dirty(&lib, files.iter().cloned());
@@ -2795,6 +2801,9 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
     if let Some(f) = rw_folder(&state, &lib)? {
         // a file of a folder library goes to the trash inside `.smart-library`
         f.delete(&id)?;
+        if let Some(idx) = state.folder_node_indexes.write().unwrap().get_mut(&lib) {
+            idx.remove_rel(&id);
+        }
         state.mark_dirty(&lib, [id.clone()]);
         state.titles.write().unwrap().remove(&lib);
         state.stamps.lock().unwrap().remove(&format!("{}|{}", lib, id));
@@ -3717,6 +3726,15 @@ pub async fn open_node(
                 if !t.path.is_empty() { Some(t.path) } else { path },
             )
         } else {
+            // Never silently open a different file that now occupies the old path.
+            let path_matches_nid = path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| state.resolve_to_node_id(&l.id, book_id.as_deref(), p))
+                .is_some_and(|cur| cur == nid);
+            if !path_matches_nid {
+                return Err(format!("找不到节点（{}）：文档可能已被删除或移动", nid));
+            }
             (book_id, path)
         }
     } else {
@@ -4576,6 +4594,15 @@ pub async fn resolve_node(
                 if !t.path.is_empty() { Some(t.path) } else { path },
             )
         } else {
+            // Never silently open a different file that now occupies the old path.
+            let path_matches_nid = path
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .and_then(|p| state.resolve_to_node_id(&l.id, book_id.as_deref(), p))
+                .is_some_and(|cur| cur == nid);
+            if !path_matches_nid {
+                return Err(format!("找不到节点（{}）：文档可能已被删除或移动", nid));
+            }
             (book_id, path)
         }
     } else {
@@ -6432,9 +6459,12 @@ pub async fn recent_bump(
         .filter(|s| !s.is_empty())
         .or_else(|| state.resolve_to_node_id(&lib_id, None, &path))
     {
-        let _ = state.history.bump_node(&lib_id, &nid);
+        if state.history.bump_node(&lib_id, &nid)? > 0 {
+            return Ok(());
+        }
+        return state.history.bump_legacy(&lib_id, &path);
     }
-    state.history.bump(&lib_id, &path)
+    state.history.bump_legacy(&lib_id, &path)
 }
 
 #[tauri::command]
@@ -6451,9 +6481,12 @@ pub async fn recent_progress(
         .filter(|s| !s.is_empty())
         .or_else(|| state.resolve_to_node_id(&lib_id, None, &path))
     {
-        let _ = state.history.set_progress_node(&lib_id, &nid, &lb, mode.as_deref());
+        if state.history.set_progress_node(&lib_id, &nid, &lb, mode.as_deref())? > 0 {
+            return Ok(());
+        }
+        return state.history.set_progress_legacy(&lib_id, &path, &lb, mode.as_deref());
     }
-    state.history.set_progress(&lib_id, &path, &lb, mode.as_deref())
+    state.history.set_progress_legacy(&lib_id, &path, &lb, mode.as_deref())
 }
 
 #[tauri::command]
@@ -6533,9 +6566,12 @@ pub async fn recent_remove(lib: String, path: String, node_id: Option<String>, s
         .filter(|s| !s.is_empty())
         .or_else(|| state.resolve_to_node_id(&lib_id, None, &path))
     {
-        let _ = state.history.remove_node(&lib_id, &nid);
+        if state.history.remove_node(&lib_id, &nid)? > 0 {
+            return Ok(());
+        }
+        return state.history.remove_legacy(&lib_id, &path);
     }
-    state.history.remove(&lib_id, &path)
+    state.history.remove_legacy(&lib_id, &path)
 }
 
 #[tauri::command]
