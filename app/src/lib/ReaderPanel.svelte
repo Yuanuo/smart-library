@@ -24,7 +24,7 @@
   const loadMindMap = () => import("./MindMapView.svelte");
   const loadWhiteboard = () => import("./WhiteboardView.svelte");
 
-  let { p, onopen, onprogress, ontitle, onlocate = null, onaction = null, onai = null, ondocstate = null, getNodePath = null, tabMenuItems = null } = $props();
+  let { p, onopen, onprogress, ontitle, onrelocate = null, onlocate = null, onaction = null, onai = null, ondocstate = null, getNodePath = null, tabMenuItems = null } = $props();
 
   let vol = $state(null);
   let error = $state("");
@@ -94,7 +94,7 @@
   async function handleEditDoc({ mode, text }) {
     if (!vol || !vol.writable || vol.raw == null || !text?.trim()) return;
     const raw = getCurrentRawContent();
-    await api.createSnapshot(p.lib, p.path, "ai", "AI 修改前", raw).catch(() => {});
+    await api.createSnapshot(p.lib, p.nodeId || p.path, "ai", "AI 修改前", raw).catch(() => {});
     if (vol.content_type === "mindmap") {
       await mindRef?.applyAi?.({ mode, text });
     } else if (vol.content_type === "whiteboard") {
@@ -136,6 +136,7 @@
   let loadedStamp = null; // folder file stamp when last loaded or saved
   let checkingExternal = false;
   let loadSeq = 0;
+  let lastLoadedKey = "";
 
   function hasUnsavedEdits() {
     if (!vol?.writable) return false;
@@ -183,12 +184,21 @@
   $effect(() => {
     const { lib, bookId, path, query, phrase } = p;
     const reload = p.reload; // the note changed outside (a clipping was added)
+    const loadKey = `${lib}|${bookId ?? ""}|${path ?? ""}|${query ?? ""}|${!!phrase}|${reload}`;
+    if (loadKey === lastLoadedKey && untrack(() => vol != null)) return;
     const seq = ++loadSeq;
     api
       .openNode(lib, bookId, path, query || null, !!phrase, untrack(() => p.nodeId || null))
       .then((v) => {
         if (seq !== loadSeq) return;
-        if (v.node_id && untrack(() => p.nodeId) !== v.node_id) p.nodeId = v.node_id;
+        const resolvedPath = v.path || path;
+        const resolvedNid = v.node_id || untrack(() => p.nodeId) || null;
+        lastLoadedKey = `${lib}|${v.book_id ?? bookId ?? ""}|${resolvedPath ?? ""}|${query ?? ""}|${!!phrase}|${reload}`;
+        if (resolvedNid && untrack(() => p.nodeId) !== resolvedNid) p.nodeId = resolvedNid;
+        if (resolvedPath && resolvedPath !== path) {
+          p.path = resolvedPath;
+          onrelocate?.(resolvedPath, resolvedNid);
+        }
         const dirty = hasUnsavedEdits();
         const newStamp = v.stamp ?? null;
         vol = v;

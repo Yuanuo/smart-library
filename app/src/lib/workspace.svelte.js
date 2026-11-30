@@ -151,7 +151,7 @@ function recordProgress(tab, lb, mode) {
     const i = tab.indexOf("|");
     const lib = tab.slice(0, i);
     const key = tab.slice(i + 1);
-    const st = states[tab] || infos[tab];
+    const st = states[tab] || infos[tab] || popouts[tab];
     const path = st?.path ?? key;
     const nodeId = st?.nodeId ?? null;
     api.recentProgress(lib, path, lb, mode || null, nodeId).catch(() => {});
@@ -268,9 +268,21 @@ function readerRenderer() {
             }
           },
           onprogress: (lb, mode) => recordProgress(tab, lb, mode),
+          onrelocate: (nextPath, nextNodeId) => {
+            const id = panelApi.id;
+            if (panelApi?.params) {
+              panelApi.updateParameters({ path: nextPath, nodeId: nextNodeId ?? state.nodeId });
+            }
+            if (infos[id]) {
+              infos[id].path = nextPath;
+              if (nextNodeId) infos[id].nodeId = nextNodeId;
+              if (panelApi?.isActive) ws.current = { ...infos[id] };
+            }
+            scheduleSave();
+          },
           ontitle: (t, tooltip, meta) => {
             panelApi?.setTitle(t);
-            infos[panelApi.id] = { title: t, lib: state.lib, path: state.path, bookId: state.bookId, author: meta?.author || "", parentTitle: meta?.parentTitle || "" };
+            infos[panelApi.id] = { title: t, lib: state.lib, nodeId: state.nodeId ?? null, path: state.path, bookId: state.bookId, author: meta?.author || "", parentTitle: meta?.parentTitle || "" };
             if (panelApi?.isActive) ws.current = { ...infos[panelApi.id] };
             const id = panelApi.id;
             if (meta && "parentTitle" in meta) {
@@ -928,7 +940,7 @@ function popoutUrl(info) {
   return "/?popout=" + encodeURIComponent(JSON.stringify(info));
 }
 
-async function createPopout({ tab, lib, bookId, path, title }) {
+async function createPopout({ tab, lib, nodeId = null, bookId, path, title }) {
   const label = labelFor(tab);
   const existing = await WebviewWindow.getByLabel(label);
   if (existing) {
@@ -937,18 +949,21 @@ async function createPopout({ tab, lib, bookId, path, title }) {
   }
   const saved = progress[tab] || {};
   new WebviewWindow(label, {
-    url: popoutUrl({ tab, lib, bookId, path, lb: saved.lb || null, mode: saved.mode || defaultMode, title }),
+    url: popoutUrl({ tab, lib, nodeId, bookId, path, lb: saved.lb || null, mode: saved.mode || defaultMode, title }),
     title: `${title} — Smart Library`,
     width: 960,
     height: 860,
   });
-  popouts[tab] = { label, lib, bookId, path, title };
+  popouts[tab] = { label, lib, nodeId, bookId, path, title };
   scheduleSave();
 }
 
 async function popOut(panel) {
   const prm = panel.params || {};
-  const title = panel.title || prm.path;
+  const st = states[panel.id];
+  const nodeId = st?.nodeId ?? prm.nodeId ?? null;
+  const path = st?.path ?? prm.path;
+  const title = panel.title || path;
   try {
     await prepareClose([panel.id]);
   } catch (e) {
@@ -956,7 +971,7 @@ async function popOut(panel) {
     return;
   }
   closePrepared(panel);
-  await createPopout({ tab: panel.id, lib: prm.lib, bookId: prm.bookId, path: prm.path, title });
+  await createPopout({ tab: panel.id, lib: prm.lib, nodeId, bookId: prm.bookId, path, title });
 }
 
 /** A document's original file, read-only, in a window of its own. */
@@ -1000,20 +1015,27 @@ export async function popOutAiChat(id) {
 
 function listenToPopouts() {
   listen("popout-progress", (e) => recordProgress(e.payload.tab, e.payload.lb, e.payload.mode));
+  listen("popout-relocate", (e) => {
+    const w = popouts[e.payload.tab];
+    if (!w) return;
+    if (e.payload.path) w.path = e.payload.path;
+    if (e.payload.nodeId) w.nodeId = e.payload.nodeId;
+    scheduleSave();
+  });
   listen("popout-closed", (e) => {
     const w = popouts[e.payload.tab];
     readyPopouts.delete(e.payload.tab);
     delete popouts[e.payload.tab];
     scheduleSave();
     if (w) {
-      api.recentBump(w.lib, w.path).then(() => emit("data-changed").catch(() => {})).catch(() => {});
+      api.recentBump(w.lib, w.path, w.nodeId || null).then(() => emit("data-changed").catch(() => {})).catch(() => {});
     }
   });
   listen("popout-dock", (e) => {
     const q = e.payload;
     readyPopouts.delete(q.tab);
     delete popouts[q.tab];
-    openVolume({ lib: q.lib, bookId: q.bookId, path: q.path, lb: q.lb });
+    openVolume({ lib: q.lib, nodeId: q.nodeId || null, bookId: q.bookId, path: q.path, lb: q.lb });
   });
   listen("popout-ready", (e) => readyPopouts.add(e.payload.tab));
   listen("popout-open", async (e) => {

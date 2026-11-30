@@ -17,6 +17,7 @@
 
   let p = $state({
     lib: start.lib,
+    nodeId: start.nodeId || null,
     bookId: start.bookId,
     path: start.path,
     query: null,
@@ -69,7 +70,7 @@
     // shortcuts are carried out by the main window
     const offKeys = installShortcuts((type) => {
       // about this window's document: its tags and bookmark; closing closes this window
-      if (type === "tag" || type === "bookmark") return forward({ type, lb: lastLb, vol: { lib: start.lib, path: start.path, book_id: start.bookId, title, author: "" } });
+      if (type === "tag" || type === "bookmark") return forward({ type, lb: lastLb, vol: { lib: p.lib, node_id: p.nodeId, path: p.path, book_id: p.bookId, title, author: "" } });
       if (type === "close") return win.close();
       if (type === "props" || type === "locate" || type === "next-tab" || type === "prev-tab" || type === "nav-back" || type === "nav-forward") return;
       emit("popout-shortcut", { type, text: readerSelection().slice(0, 200) });
@@ -94,7 +95,7 @@
     const v = a.vol || {};
     emit("popout-action", {
       type: a.type, text: a.text, lb: a.lb, excerpt: a.excerpt,
-      vol: { lib: v.lib, path: v.path, book_id: v.book_id, title: v.title, label: v.label, author: v.author },
+      vol: { lib: v.lib, node_id: v.node_id || p.nodeId || null, path: v.path, book_id: v.book_id, title: v.title, label: v.label, author: v.author },
     });
   }
 
@@ -115,7 +116,7 @@
   }
 
   function dock() {
-    return finish("popout-dock", { tab: start.tab, lib: start.lib, path: start.path, bookId: start.bookId, lb: lastLb });
+    return finish("popout-dock", { tab: start.tab, lib: p.lib, nodeId: p.nodeId || null, path: p.path, bookId: p.bookId, lb: lastLb });
   }
 </script>
 
@@ -135,6 +136,9 @@
       onprogress={(lb, mode) => {
         lastLb = lb;
         emit("popout-progress", { tab: start.tab, lb, mode });
+      }}
+      onrelocate={(nextPath, nextNodeId) => {
+        emit("popout-relocate", { tab: start.tab, path: nextPath, nodeId: nextNodeId });
       }}
       ontitle={(t, tooltip, meta) => {
         const pretty = meta?.parentTitle ? `${meta.parentTitle} - ${t}` : t;
