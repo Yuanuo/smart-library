@@ -466,15 +466,19 @@ impl VirtualTree {
         let mut consumed_old_ids: HashSet<String> = HashSet::new();
 
         // Pass 1: authoritative `.meta.json` IDs win first.
+        // Do NOT mark `old_id` in `consumed_old_ids` when `old_id != meta_id`, so if the
+        // original file moved to another path (without `.meta.json`), Pass 3 can still
+        // match `old_id` to the moved file and avoid emitting a false `old_id -> meta_id` rekey.
         let mut without_meta: Vec<FolderNodeEntry> = Vec::new();
         let mut candidate_rekeys: Vec<(String, String)> = Vec::new();
         for entry in scanned {
             if let Some(meta_id) = entry.meta_id.as_ref().filter(|s| !s.is_empty()) {
                 if used.insert(meta_id.clone()) {
                     if let Some(old_id) = self.rel_to_id.get(&entry.rel) {
-                        consumed_old_ids.insert(old_id.clone());
                         if old_id != meta_id {
                             candidate_rekeys.push((old_id.clone(), meta_id.clone()));
+                        } else {
+                            consumed_old_ids.insert(old_id.clone());
                         }
                     }
                     consumed_old_ids.insert(meta_id.clone());
@@ -494,12 +498,33 @@ impl VirtualTree {
             without_meta.push(entry);
         }
 
-        // Pass 2: unchanged paths without `.meta.json` keep their existing ID.
+        // Pre-index `(size, mtime)` of `without_meta` files so Pass 2 can detect when
+        // an existing file at `entry.rel` actually moved to another path while a different
+        // file took over `entry.rel`.
+        let mut without_meta_sigs: HashMap<(u64, u64), usize> = HashMap::new();
+        for e in &without_meta {
+            if !e.is_dir && e.size > 0 && e.mtime > 0 {
+                *without_meta_sigs.entry((e.size, e.mtime)).or_insert(0) += 1;
+            }
+        }
+
+        // Pass 2: unchanged paths without `.meta.json` keep their existing ID, unless
+        // the file's `(size, mtime)` changed AND another file now carries the old `(size, mtime)`.
         let mut unmatched_added: Vec<FolderNodeEntry> = Vec::new();
         for entry in without_meta {
             if let Some(old_id) = self.rel_to_id.get(&entry.rel).cloned() {
                 if let Some(old_node) = self.nodes.get(&old_id) {
-                    if old_node.is_dir == entry.is_dir && used.insert(old_id.clone()) {
+                    let moved_elsewhere = !old_node.is_dir
+                        && !entry.is_dir
+                        && old_node.size > 0
+                        && old_node.mtime > 0
+                        && (entry.size != old_node.size || entry.mtime != old_node.mtime)
+                        && without_meta_sigs
+                            .get(&(old_node.size, old_node.mtime))
+                            .copied()
+                            .unwrap_or(0)
+                            > 0;
+                    if !moved_elsewhere && old_node.is_dir == entry.is_dir && used.insert(old_id.clone()) {
                         consumed_old_ids.insert(old_id.clone());
                         new_nodes.insert(
                             old_id,
@@ -598,27 +623,31 @@ impl VirtualTree {
             );
             report.added += 1;
         }
+        // Only emit a rekey pair if `old_id` is no longer a live node anywhere in `new_nodes`
+        // (e.g. if the original file moved to another path and kept `old_id`, do NOT steal its data).
+        let mut rekeyed_old_ids: HashSet<String> = HashSet::new();
+        for (old_id, new_id) in candidate_rekeys {
+            if !new_nodes.contains_key(&old_id) {
+                rekeyed_old_ids.insert(old_id.clone());
+                report.rekey_pairs.push((old_id, new_id));
+            }
+        }
+
         let mut next_retired = self.retired_ids.clone();
         let mut removed_count = 0usize;
         for (idx, (old_id, _)) in unmatched_removed.into_iter().enumerate() {
             if matched_removed.contains(&idx) {
                 continue;
             }
-            removed_count += 1;
+            if !rekeyed_old_ids.contains(&old_id) {
+                removed_count += 1;
+            }
             if !new_nodes.contains_key(&old_id) {
                 next_retired.insert(old_id);
             }
         }
         next_retired.retain(|id| !new_nodes.contains_key(id));
         report.removed = removed_count;
-
-        // Only emit a rekey pair if `old_id` is no longer a live node anywhere in `new_nodes`
-        // (e.g. if the original file moved to another path and kept `old_id`, do NOT steal its data).
-        for (old_id, new_id) in candidate_rekeys {
-            if !new_nodes.contains_key(&old_id) {
-                report.rekey_pairs.push((old_id, new_id));
-            }
-        }
 
         // Maintain `old_id -> canonical_meta_id` alias chain for deep-link continuity,
         // and queue new rekey pairs durably until all personal DBs finish rekeying.
@@ -916,5 +945,72 @@ mod tests {
         }]);
         let id_2 = vt.id_for_rel("a.md").unwrap().to_string();
         assert_ne!(id_1, id_2, "recreated file at same path must NOT reuse deleted node's ID");
+    }
+
+    #[test]
+    fn virtual_tree_move_and_replace_at_old_path_preserves_moved_identity_without_meta() {
+        // Case 1: `a.md` (no meta) moves to `b.md` (no meta); new `a.md` (no meta) takes `a.md`.
+        let mut vt1 = VirtualTree::default();
+        vt1.sync_with_entries(vec![FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: None,
+            size: 100,
+            mtime: 1000,
+        }]);
+        let orig_id = vt1.id_for_rel("a.md").unwrap().to_string();
+
+        let r1 = vt1.sync_with_entries(vec![
+            FolderNodeEntry {
+                rel: "a.md".into(),
+                is_dir: false,
+                meta_id: None,
+                size: 250,
+                mtime: 2000,
+            },
+            FolderNodeEntry {
+                rel: "b.md".into(),
+                is_dir: false,
+                meta_id: None,
+                size: 100,
+                mtime: 1000,
+            },
+        ]);
+        assert_eq!(vt1.id_for_rel("b.md"), Some(orig_id.as_str()));
+        let new_a_id = vt1.id_for_rel("a.md").unwrap();
+        assert_ne!(new_a_id, orig_id);
+        assert!(r1.rekey_pairs.is_empty());
+
+        // Case 2: `a.md` (no meta) moves to `b.md` (no meta); new `a.md` has `.meta.json` ID `B`.
+        let mut vt2 = VirtualTree::default();
+        vt2.sync_with_entries(vec![FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: None,
+            size: 100,
+            mtime: 1000,
+        }]);
+        let orig_id2 = vt2.id_for_rel("a.md").unwrap().to_string();
+        let meta_b = "nbbbbbbbbbbbbbbbb";
+
+        let r2 = vt2.sync_with_entries(vec![
+            FolderNodeEntry {
+                rel: "a.md".into(),
+                is_dir: false,
+                meta_id: Some(meta_b.into()),
+                size: 250,
+                mtime: 2000,
+            },
+            FolderNodeEntry {
+                rel: "b.md".into(),
+                is_dir: false,
+                meta_id: None,
+                size: 100,
+                mtime: 1000,
+            },
+        ]);
+        assert_eq!(vt2.id_for_rel("b.md"), Some(orig_id2.as_str()));
+        assert_eq!(vt2.id_for_rel("a.md"), Some(meta_b));
+        assert!(r2.rekey_pairs.is_empty(), "must NOT emit rekey from moved node to new file");
     }
 }

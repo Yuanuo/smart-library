@@ -177,8 +177,100 @@ impl Props {
         self.set_aliases(lib, None, node_id, names)
     }
 
+    fn merge_props_rows(
+        tx: &rusqlite::Transaction<'_>,
+        lib: &str,
+        src_book_id: &str,
+        src_path: &str,
+        dst_id: &str,
+    ) -> Result<usize, String> {
+        let mut merged: Dims = BTreeMap::new();
+        for (b, p) in [("", dst_id), (src_book_id, src_path)] {
+            let mut st = tx
+                .prepare("SELECT dim, value FROM node_props WHERE lib = ?1 AND book_id = ?2 AND path = ?3 ORDER BY dim, pos")
+                .map_err(err)?;
+            let rows = st
+                .query_map(params![lib, b, p], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(err)?;
+            for row in rows {
+                let (dim, val) = row.map_err(err)?;
+                let list = merged.entry(dim).or_default();
+                if !list.contains(&val) {
+                    list.push(val);
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM node_props WHERE lib = ?1 AND book_id = '' AND path = ?2",
+            params![lib, dst_id],
+        )
+        .map_err(err)?;
+        let mut ins = tx
+            .prepare("INSERT INTO node_props (lib, book_id, path, dim, pos, value) VALUES (?1, '', ?2, ?3, ?4, ?5)")
+            .map_err(err)?;
+        let mut count = 0usize;
+        for (dim, vals) in &merged {
+            for (pos, val) in vals.iter().enumerate() {
+                ins.execute(params![lib, dst_id, dim, pos as i64, val])
+                    .map_err(err)?;
+                count += 1;
+            }
+        }
+        tx.execute(
+            "DELETE FROM node_props WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
+            params![lib, src_book_id, src_path],
+        )
+        .map_err(err)?;
+        Ok(count)
+    }
+
+    fn merge_alias_rows(
+        tx: &rusqlite::Transaction<'_>,
+        lib: &str,
+        src_book_id: &str,
+        src_path: &str,
+        dst_id: &str,
+    ) -> Result<usize, String> {
+        let mut merged: Vec<String> = Vec::new();
+        for (b, p) in [("", dst_id), (src_book_id, src_path)] {
+            let mut st = tx
+                .prepare("SELECT alias FROM node_alias WHERE lib = ?1 AND book_id = ?2 AND path = ?3 ORDER BY pos")
+                .map_err(err)?;
+            let rows = st
+                .query_map(params![lib, b, p], |r| r.get::<_, String>(0))
+                .map_err(err)?;
+            for row in rows {
+                let alias = row.map_err(err)?;
+                if !merged.contains(&alias) {
+                    merged.push(alias);
+                }
+            }
+        }
+        tx.execute(
+            "DELETE FROM node_alias WHERE lib = ?1 AND book_id = '' AND path = ?2",
+            params![lib, dst_id],
+        )
+        .map_err(err)?;
+        let mut ins = tx
+            .prepare("INSERT INTO node_alias (lib, book_id, path, pos, alias) VALUES (?1, '', ?2, ?3, ?4)")
+            .map_err(err)?;
+        let mut count = 0usize;
+        for (pos, alias) in merged.iter().enumerate() {
+            ins.execute(params![lib, dst_id, pos as i64, alias])
+                .map_err(err)?;
+            count += 1;
+        }
+        tx.execute(
+            "DELETE FROM node_alias WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
+            params![lib, src_book_id, src_path],
+        )
+        .map_err(err)?;
+        Ok(count)
+    }
+
     /// Re-associate properties & aliases from `old_id` to `new_id` (used when
-    /// a read-only folder gains an authoritative `.meta.json` ID).
+    /// a read-only folder gains an authoritative `.meta.json` ID), merging any
+    /// existing values on `new_id` without dropping `old_id`'s entries.
     pub fn rekey_node_id(&self, lib: &str, old_id: &str, new_id: &str) -> Result<usize, String> {
         if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
             return Ok(0);
@@ -186,32 +278,8 @@ impl Props {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction().map_err(err)?;
         let mut moved = 0usize;
-        moved += tx
-            .execute(
-                "INSERT OR IGNORE INTO node_props (lib, book_id, path, dim, pos, value)
-                 SELECT lib, '', ?3, dim, pos, value FROM node_props
-                 WHERE lib = ?1 AND book_id = '' AND path = ?2",
-                params![lib, old_id, new_id],
-            )
-            .map_err(err)?;
-        tx.execute(
-            "DELETE FROM node_props WHERE lib = ?1 AND book_id = '' AND path = ?2",
-            params![lib, old_id],
-        )
-        .map_err(err)?;
-        moved += tx
-            .execute(
-                "INSERT OR IGNORE INTO node_alias (lib, book_id, path, pos, alias)
-                 SELECT lib, '', ?3, pos, alias FROM node_alias
-                 WHERE lib = ?1 AND book_id = '' AND path = ?2",
-                params![lib, old_id, new_id],
-            )
-            .map_err(err)?;
-        tx.execute(
-            "DELETE FROM node_alias WHERE lib = ?1 AND book_id = '' AND path = ?2",
-            params![lib, old_id],
-        )
-        .map_err(err)?;
+        moved += Self::merge_props_rows(&tx, lib, "", old_id, new_id)?;
+        moved += Self::merge_alias_rows(&tx, lib, "", old_id, new_id)?;
         tx.commit().map_err(err)?;
         Ok(moved)
     }
@@ -255,18 +323,7 @@ impl Props {
             if book_id.is_empty() && path == nid {
                 continue;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO node_props (lib, book_id, path, dim, pos, value)
-                 SELECT lib, '', ?4, dim, pos, value FROM node_props
-                 WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
-                params![lib, book_id, path, nid],
-            )
-            .map_err(err)?;
-            tx.execute(
-                "DELETE FROM node_props WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
-                params![lib, book_id, path],
-            )
-            .map_err(err)?;
+            Self::merge_props_rows(&tx, &lib, &book_id, &path, &nid)?;
             updated += 1;
         }
 
@@ -297,18 +354,7 @@ impl Props {
             if book_id.is_empty() && path == nid {
                 continue;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO node_alias (lib, book_id, path, pos, alias)
-                 SELECT lib, '', ?4, pos, alias FROM node_alias
-                 WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
-                params![lib, book_id, path, nid],
-            )
-            .map_err(err)?;
-            tx.execute(
-                "DELETE FROM node_alias WHERE lib = ?1 AND book_id = ?2 AND path = ?3",
-                params![lib, book_id, path],
-            )
-            .map_err(err)?;
+            Self::merge_alias_rows(&tx, &lib, &book_id, &path, &nid)?;
             updated += 1;
         }
 
@@ -774,5 +820,33 @@ mod tests {
         o.apply(&mut d);
         assert!(!d.facets.iter().any(|f| f[0] == "period"));
         assert_eq!(dims_of(&d.facets).get("bulei").unwrap(), &vec!["甲/乙".to_string()]);
+    }
+
+    #[test]
+    fn rekey_node_id_merges_conflicting_props_and_aliases_without_data_loss() {
+        let props = Props::memory().unwrap();
+        let mut old_dims = Dims::new();
+        old_dims.insert("person".into(), vec!["玄奘".into(), "窥基".into()]);
+        props.set_by_id("lib", "n_old", &old_dims).unwrap();
+        props.set_aliases_by_id("lib", "n_old", &["旧别名".into()]).unwrap();
+
+        let mut new_dims = Dims::new();
+        new_dims.insert("person".into(), vec!["鸠摩罗什".into()]);
+        props.set_by_id("lib", "n_new", &new_dims).unwrap();
+        props.set_aliases_by_id("lib", "n_new", &["新别名".into()]).unwrap();
+
+        props.rekey_node_id("lib", "n_old", "n_new").unwrap();
+
+        let merged_dims = props.get_by_id("lib", "n_new").unwrap();
+        assert_eq!(
+            merged_dims.get("person"),
+            Some(&vec!["鸠摩罗什".to_string(), "玄奘".to_string(), "窥基".to_string()])
+        );
+        assert_eq!(
+            props.aliases_by_id("lib", "n_new").unwrap(),
+            vec!["新别名".to_string(), "旧别名".to_string()]
+        );
+        assert!(props.get_by_id("lib", "n_old").unwrap().is_empty());
+        assert!(props.aliases_by_id("lib", "n_old").unwrap().is_empty());
     }
 }
