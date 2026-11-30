@@ -748,14 +748,23 @@ impl AppState {
 
         // Record any libraries that were offline during initial migration so they
         // auto-migrate as soon as they come back online at runtime.
+        // IMPORTANT: resolve `self.library()` BEFORE taking `pending_offline_migrations.write()`
+        // because `self.library()` calls `retry_pending_migration_if_needed`, which acquires
+        // `pending_offline_migrations.read()` on the same thread.
         let remaining = self.collect_unmigrated_libs();
-        let mut offline_set = self.pending_offline_migrations.write().unwrap();
+        let mut still_offline = Vec::new();
         for lib_id in remaining {
             if let Ok(l) = self.library(&lib_id) {
                 if !Self::is_library_online(&l) {
-                    offline_set.insert(lib_id);
+                    still_offline.push(lib_id);
                 }
             }
+        }
+        if !still_offline.is_empty() {
+            self.pending_offline_migrations
+                .write()
+                .unwrap()
+                .extend(still_offline);
         }
     }
 
@@ -1664,6 +1673,46 @@ mod tests {
         assert_eq!(hist[0].node_id, meta_id);
         let reloaded_vt = VirtualTree::load(&state.virtual_tree_path(&lib.id));
         assert!(reloaded_vt.pending_rekeys().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn initial_startup_migration_with_offline_library_does_not_deadlock() {
+        let root = make_tmp("initial_offline_no_deadlock");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("offline_src");
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "offline-init".into(),
+            kind: "folder".into(),
+            title: "首次迁移离线".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+        state.history.touch(&lib.id, "doc.md", None, "文档").unwrap();
+        // Force initial migration branch (`user_version = 0`).
+        state.history.set_user_version(0).unwrap();
+
+        // Must complete without deadlocking on `pending_offline_migrations` + `self.library()`.
+        state.run_startup_node_id_migration();
+        assert_eq!(state.history.unmigrated_libs(), vec![lib.id.clone()]);
+
+        // Once the library comes online during runtime, normal access auto-migrates it.
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("doc.md"), "# Doc\n").unwrap();
+        fs::write(
+            src.join(".meta.json"),
+            r#"{"list":[{"name":"doc.md","id":"n4444444444444444"}]}"#,
+        )
+        .unwrap();
+        let _ = state.library(&lib.id).unwrap();
+        assert!(state.history.unmigrated_libs().is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

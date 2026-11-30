@@ -21,7 +21,7 @@ use crate::folder::{FolderLibrary, FolderNodeEntry};
 use crate::nav::NavNode;
 use crate::toc::parse_volume_path;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -255,6 +255,8 @@ struct VirtualTreeDisk {
     aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending_rekeys: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    retired_ids: BTreeSet<String>,
 }
 
 /// Result of syncing a read-only folder's `VirtualTree` with disk.
@@ -286,6 +288,9 @@ pub struct VirtualTree {
     /// Unfinished `(old_id, new_id)` DB rekey pairs that failed on a previous
     /// sync and must be retried on subsequent syncs until all personal DBs succeed.
     pending_rekeys: Vec<(String, String)>,
+    /// IDs of previously deleted nodes, kept retired so recreating a file at the
+    /// same path never reuses a deleted node's ID.
+    retired_ids: BTreeSet<String>,
 }
 
 static VT_SALT: AtomicU64 = AtomicU64::new(1);
@@ -333,6 +338,7 @@ impl VirtualTree {
             rel_to_id,
             aliases: disk.aliases,
             pending_rekeys: disk.pending_rekeys,
+            retired_ids: disk.retired_ids,
         }
     }
 
@@ -346,6 +352,7 @@ impl VirtualTree {
             nodes: self.nodes.clone(),
             aliases: self.aliases.clone(),
             pending_rekeys: self.pending_rekeys.clone(),
+            retired_ids: self.retired_ids.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&disk)
             .map_err(|e| format!("序列化 virtual-tree 失败：{}", e))?;
@@ -460,13 +467,14 @@ impl VirtualTree {
 
         // Pass 1: authoritative `.meta.json` IDs win first.
         let mut without_meta: Vec<FolderNodeEntry> = Vec::new();
+        let mut candidate_rekeys: Vec<(String, String)> = Vec::new();
         for entry in scanned {
             if let Some(meta_id) = entry.meta_id.as_ref().filter(|s| !s.is_empty()) {
                 if used.insert(meta_id.clone()) {
                     if let Some(old_id) = self.rel_to_id.get(&entry.rel) {
                         consumed_old_ids.insert(old_id.clone());
                         if old_id != meta_id {
-                            report.rekey_pairs.push((old_id.clone(), meta_id.clone()));
+                            candidate_rekeys.push((old_id.clone(), meta_id.clone()));
                         }
                     }
                     consumed_old_ids.insert(meta_id.clone());
@@ -565,7 +573,14 @@ impl VirtualTree {
             }
         }
 
-        // Pass 4: remaining added nodes get fresh IDs; remaining removed are dropped.
+        // Pass 4: remaining added nodes get fresh IDs (never reusing retired/aliased IDs);
+        // remaining removed nodes are retired.
+        for id in &self.retired_ids {
+            used.insert(id.clone());
+        }
+        for id in self.aliases.keys() {
+            used.insert(id.clone());
+        }
         for (idx, entry) in unmatched_added.into_iter().enumerate() {
             if matched_added.contains(&idx) {
                 continue;
@@ -583,7 +598,27 @@ impl VirtualTree {
             );
             report.added += 1;
         }
-        report.removed = unmatched_removed.len().saturating_sub(matched_removed.len());
+        let mut next_retired = self.retired_ids.clone();
+        let mut removed_count = 0usize;
+        for (idx, (old_id, _)) in unmatched_removed.into_iter().enumerate() {
+            if matched_removed.contains(&idx) {
+                continue;
+            }
+            removed_count += 1;
+            if !new_nodes.contains_key(&old_id) {
+                next_retired.insert(old_id);
+            }
+        }
+        next_retired.retain(|id| !new_nodes.contains_key(id));
+        report.removed = removed_count;
+
+        // Only emit a rekey pair if `old_id` is no longer a live node anywhere in `new_nodes`
+        // (e.g. if the original file moved to another path and kept `old_id`, do NOT steal its data).
+        for (old_id, new_id) in candidate_rekeys {
+            if !new_nodes.contains_key(&old_id) {
+                report.rekey_pairs.push((old_id, new_id));
+            }
+        }
 
         // Maintain `old_id -> canonical_meta_id` alias chain for deep-link continuity,
         // and queue new rekey pairs durably until all personal DBs finish rekeying.
@@ -615,7 +650,8 @@ impl VirtualTree {
 
         report.changed = new_nodes != self.nodes
             || next_aliases != self.aliases
-            || next_pending != self.pending_rekeys;
+            || next_pending != self.pending_rekeys
+            || next_retired != self.retired_ids;
         let mut rel_to_id = HashMap::with_capacity(new_nodes.len());
         for (id, n) in &new_nodes {
             rel_to_id.insert(n.rel.clone(), id.clone());
@@ -624,6 +660,7 @@ impl VirtualTree {
         self.rel_to_id = rel_to_id;
         self.aliases = next_aliases;
         self.pending_rekeys = next_pending;
+        self.retired_ids = next_retired;
         report
     }
 }
@@ -812,5 +849,72 @@ mod tests {
         assert_eq!(snaps.list("ro", meta_id).unwrap().len(), 1);
         let sess = ai.latest_for_node("ro", meta_id).unwrap().unwrap();
         assert!(sess.refs_json.contains(meta_id));
+    }
+
+    #[test]
+    fn virtual_tree_does_not_rekey_when_old_id_moved_to_another_live_path() {
+        let mut vt = VirtualTree::default();
+        let id_a = "naaaaaaaaaaaaaaaa";
+        let id_b = "nbbbbbbbbbbbbbbbb";
+        vt.sync_with_entries(vec![FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: Some(id_a.into()),
+            size: 10,
+            mtime: 100,
+        }]);
+
+        // Original `a.md` (ID A) moves to `b.md` keeping ID A, while a new `a.md` uses ID B.
+        let r = vt.sync_with_entries(vec![
+            FolderNodeEntry {
+                rel: "a.md".into(),
+                is_dir: false,
+                meta_id: Some(id_b.into()),
+                size: 20,
+                mtime: 200,
+            },
+            FolderNodeEntry {
+                rel: "b.md".into(),
+                is_dir: false,
+                meta_id: Some(id_a.into()),
+                size: 10,
+                mtime: 100,
+            },
+        ]);
+        assert!(
+            r.rekey_pairs.is_empty(),
+            "must NOT emit A -> B rekey when A is still alive at b.md"
+        );
+        assert!(vt.pending_rekeys().is_empty());
+        assert_eq!(vt.id_for_rel("a.md"), Some(id_b));
+        assert_eq!(vt.id_for_rel("b.md"), Some(id_a));
+    }
+
+    #[test]
+    fn virtual_tree_retires_deleted_ids_and_never_reuses_on_recreate() {
+        let mut vt = VirtualTree::default();
+        vt.sync_with_entries(vec![FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: None,
+            size: 10,
+            mtime: 100,
+        }]);
+        let id_1 = vt.id_for_rel("a.md").unwrap().to_string();
+
+        // File is deleted.
+        vt.sync_with_entries(vec![]);
+        assert!(vt.id_for_rel("a.md").is_none());
+
+        // A brand new file is created at the same path `a.md`.
+        vt.sync_with_entries(vec![FolderNodeEntry {
+            rel: "a.md".into(),
+            is_dir: false,
+            meta_id: None,
+            size: 15,
+            mtime: 200,
+        }]);
+        let id_2 = vt.id_for_rel("a.md").unwrap().to_string();
+        assert_ne!(id_1, id_2, "recreated file at same path must NOT reuse deleted node's ID");
     }
 }
