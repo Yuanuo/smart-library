@@ -22,7 +22,7 @@ impl AppState {
             return Ok(());
         }
         let old = load_folder_snapshot(&dir);
-        let current = self.props.overlay(&lib.id)?.folder_properties();
+        let current = index_overlay(self, lib)?.folder_properties();
         if let Some(mut snap) = old {
             if snap.properties.is_none() && current.is_empty() {
                 snap.properties = Some(current);
@@ -79,7 +79,7 @@ impl AppState {
                 if indexed.is_none() && paths.is_empty() {
                     return Ok(()); // no baseline to compare; the folder check handles this case
                 }
-                let overlay = self.props.overlay(&l.id)?;
+                let overlay = index_overlay(self, l)?;
                 let all = f.files();
                 let mut changed = paths.clone();
                 let (version, folder_snap) = if let Some(old) = indexed {
@@ -144,7 +144,7 @@ impl AppState {
             return Ok(false);
         };
         let version = notes::index_version(batch.revision);
-        let overlay = self.props.overlay(&lib.id)?;
+        let overlay = index_overlay(self, lib)?;
         if let Some(changed) = batch.changed {
             let mut removed = changed.clone();
             let rows: Vec<_> = batch

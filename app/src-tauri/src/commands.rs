@@ -1892,10 +1892,22 @@ fn assign_folder_node_ids(state: &AppState, l: &Library) -> bool {
     let dirs = f.all_dirs();
     let refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
     let pre = index_cmds::capture_meta_stamps(state, l, &refs);
-    if f.assign_node_ids(false).is_ok_and(|r| r.assigned > 0) {
+    // Carry over any preserved node IDs from a read-only `VirtualTree` so
+    // files moved/renamed while read-only keep their exact identity when
+    // switching to read-write mode.
+    let preferred: HashMap<String, String> = {
+        let in_mem = state.virtual_trees.read().unwrap().get(&l.id).cloned();
+        let vt = in_mem.unwrap_or_else(|| {
+            smart_library_core::node_id::VirtualTree::load(&state.virtual_tree_path(&l.id))
+        });
+        vt.rel_to_id_map()
+    };
+    if f.assign_node_ids_with_preferred(&preferred, false).is_ok_and(|r| r.assigned > 0) {
         index_cmds::sync_folder_meta_only(state, l, &pre);
+        state.refresh_folder_node_index(l);
         true
     } else {
+        state.refresh_folder_node_index(l);
         false
     }
 }
@@ -3211,6 +3223,23 @@ fn navigation_ancestors(nodes: &[NodeDto]) -> HashMap<String, Vec<(String, Strin
     map
 }
 
+fn find_nav_parent_title(nodes: &[NodeDto], target: &str, parent_title: Option<&str>) -> Option<String> {
+    for n in nodes {
+        let matches = n.book_id.as_deref() == Some(target)
+            || n.path.as_deref() == Some(target)
+            || n.node_id.as_deref() == Some(target);
+        if matches {
+            return parent_title.map(str::to_string);
+        }
+        if !n.children.is_empty() {
+            if let Some(found) = find_nav_parent_title(&n.children, target, Some(&n.title)) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn nav_targets(state: &AppState, l: &Library, path: &str) -> Result<HashSet<String>, String> {
     let resolved_at_nav = if path.starts_with("nav_") {
         state
@@ -3436,9 +3465,18 @@ impl AppState {
         } else {
             None
         };
-        if let Ok(local_own) = self.props.get(&l.id, book_id, path) {
-            if let Some(v) = local_own.get("is_chapter").and_then(|v| v.first()) {
-                own_val = Some(v.clone());
+        if let Some(nid) = self.resolve_to_node_id(&l.id, book_id, path) {
+            if let Ok(by_id) = self.props.get_by_id(&l.id, &nid) {
+                if let Some(v) = by_id.get("is_chapter").and_then(|v| v.first()) {
+                    own_val = Some(v.clone());
+                }
+            }
+        }
+        if own_val.is_none() {
+            if let Ok(local_own) = self.props.get(&l.id, book_id, path) {
+                if let Some(v) = local_own.get("is_chapter").and_then(|v| v.first()) {
+                    own_val = Some(v.clone());
+                }
             }
         }
         if let Some(v) = own_val {
@@ -3518,15 +3556,19 @@ impl AppState {
                     .or_else(|| Some(l.title.clone()))
                     .filter(|s| !s.is_empty())
             }
-            "cbeta" | "html" => {
-                let overlay = index_cmds::index_overlay(self, l).ok()?;
-                let nav_key = book_id.unwrap_or(path);
-                let ancestors = overlay.nav_ancestors(nav_key);
-                ancestors
-                    .last()
-                    .and_then(|(_, p)| p.strip_prefix("@nav/"))
-                    .and_then(|s| s.rsplit('/').next())
-                    .map(String::from)
+            "html" => {
+                let ht = self.html_tree(l).ok()?;
+                ht.leaf(path)
+                    .and_then(|leaf| leaf.folders.last().cloned())
+                    .or_else(|| Some(l.title.clone()))
+                    .filter(|s| !s.is_empty())
+            }
+            "cbeta" => {
+                let target = book_id.unwrap_or(path);
+                let parent = navigation_nodes(self, l)
+                    .ok()
+                    .and_then(|nodes| find_nav_parent_title(&nodes, target, None));
+                parent
                     .or_else(|| Some(l.title.clone()))
                     .filter(|s| !s.is_empty())
             }

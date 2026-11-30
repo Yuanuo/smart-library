@@ -393,16 +393,20 @@ impl AppState {
                         path: rel,
                     })
                 } else {
-                    if let Some(rel) = self
+                    if let Some((cid, rel)) = self
                         .virtual_trees
                         .read()
                         .unwrap()
                         .get(&lib.id)
-                        .and_then(|vt| vt.rel_for_id(nid).map(str::to_string))
+                        .and_then(|vt| {
+                            let cid = vt.canonical_id(nid)?.to_string();
+                            let rel = vt.rel_for_id(&cid)?.to_string();
+                            Some((cid, rel))
+                        })
                     {
                         return Some(ResolvedTarget {
                             lib: lib.id,
-                            node_id: nid.to_string(),
+                            node_id: cid,
                             book_id: None,
                             path: rel,
                         });
@@ -410,27 +414,34 @@ impl AppState {
                     let vt_path = self.virtual_tree_path(&lib.id);
                     if vt_path.is_file() {
                         let vt = VirtualTree::load(&vt_path);
-                        let rel = vt.rel_for_id(nid).map(str::to_string);
+                        let found = vt.canonical_id(nid).and_then(|cid| {
+                            let rel = vt.rel_for_id(cid)?;
+                            Some((cid.to_string(), rel.to_string()))
+                        });
                         self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
-                        if let Some(rel) = rel {
+                        if let Some((cid, rel)) = found {
                             return Some(ResolvedTarget {
                                 lib: lib.id,
-                                node_id: nid.to_string(),
+                                node_id: cid,
                                 book_id: None,
                                 path: rel,
                             });
                         }
                     }
                     if self.sync_readonly_virtual_tree(&lib).is_ok() {
-                        let rel = self
+                        let (cid, rel) = self
                             .virtual_trees
                             .read()
                             .unwrap()
                             .get(&lib.id)
-                            .and_then(|vt| vt.rel_for_id(nid).map(str::to_string))?;
+                            .and_then(|vt| {
+                                let cid = vt.canonical_id(nid)?.to_string();
+                                let rel = vt.rel_for_id(&cid)?.to_string();
+                                Some((cid, rel))
+                            })?;
                         return Some(ResolvedTarget {
                             lib: lib.id,
-                            node_id: nid.to_string(),
+                            node_id: cid,
                             book_id: None,
                             path: rel,
                         });
@@ -811,10 +822,36 @@ mod tests {
             Some(&vec!["专题".to_string()])
         );
         assert!(state.ai_chat.latest_for_node(&lib.id, meta_id_a).unwrap().is_some());
+        // Verify old_a deep-link still resolves via persistent VirtualTree alias chain to meta_id_a
+        let via_old = state.resolve_from_node_id(&lib.id, &old_a).unwrap();
+        assert_eq!(via_old.path, "专题/甲.md");
+        assert_eq!(via_old.node_id, meta_id_a);
+        // Reload VirtualTree from disk to ensure aliases persisted
+        state.virtual_trees.write().unwrap().remove(&lib.id);
+        let via_old_reloaded = state.resolve_from_node_id(&lib.id, &old_a).unwrap();
+        assert_eq!(via_old_reloaded.path, "专题/甲.md");
+        assert_eq!(via_old_reloaded.node_id, meta_id_a);
+
         // Verify Scheme A preserved `old_b` across rename
         assert_eq!(
             state.resolve_from_node_id(&lib.id, &old_b).unwrap().path,
             "专题/乙_重命名.md"
+        );
+
+        // 3. Switch read-only folder to read-write: `.meta.json` MUST inherit `old_b` from VirtualTree
+        let mut rw_lib = lib.clone();
+        rw_lib.writable = true;
+        {
+            let mut libs = state.libraries.write().unwrap();
+            libs[0].writable = true;
+        }
+        state.folders.write().unwrap().remove(&rw_lib.id);
+        super::super::prepare_writable_folder(&state, &rw_lib);
+        let f_rw = state.folder(&rw_lib).unwrap();
+        assert_eq!(
+            f_rw.stored_node_id("专题/乙_重命名.md").as_deref(),
+            Some(old_b.as_str()),
+            "switching read-only folder to writable must preserve VirtualTree IDs of moved files"
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -935,6 +972,15 @@ mod tests {
             aliases.get(&(String::new(), "专题/文章.md".to_string())),
             Some(&vec!["旧名".to_string()])
         );
+
+        // Own `is_chapter` stored under node_id must be read by `node_is_chapter`
+        let mut chapter_dims = smart_library_core::props::Dims::new();
+        chapter_dims.insert("is_chapter".into(), vec!["on".into()]);
+        state.props.set_by_id(&lib.id, &file_nid, &chapter_dims).unwrap();
+        assert!(state.node_is_chapter(&lib, None, "专题/文章.md"));
+        chapter_dims.insert("is_chapter".into(), vec!["off".into()]);
+        state.props.set_by_id(&lib.id, &file_nid, &chapter_dims).unwrap();
+        assert!(!state.node_is_chapter(&lib, None, "专题/文章.md"));
 
         let _ = fs::remove_dir_all(&root);
     }

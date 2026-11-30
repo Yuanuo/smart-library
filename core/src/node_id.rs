@@ -251,6 +251,8 @@ pub struct VirtualNode {
 struct VirtualTreeDisk {
     version: u32,
     nodes: BTreeMap<String, VirtualNode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    aliases: BTreeMap<String, String>,
 }
 
 /// Result of syncing a read-only folder's `VirtualTree` with disk.
@@ -275,6 +277,10 @@ pub struct VirtualTreeSyncReport {
 pub struct VirtualTree {
     nodes: BTreeMap<String, VirtualNode>,
     rel_to_id: HashMap<String, String>,
+    /// Historical `old_id -> canonical_meta_id` forwarding map so previously
+    /// generated `smartlib://open?lib=...&node=<old_id>` links keep resolving
+    /// after `.meta.json` introduces authoritative IDs.
+    aliases: BTreeMap<String, String>,
 }
 
 static VT_SALT: AtomicU64 = AtomicU64::new(1);
@@ -320,6 +326,7 @@ impl VirtualTree {
         Self {
             nodes: disk.nodes,
             rel_to_id,
+            aliases: disk.aliases,
         }
     }
 
@@ -331,6 +338,7 @@ impl VirtualTree {
         let disk = VirtualTreeDisk {
             version: VIRTUAL_TREE_VERSION,
             nodes: self.nodes.clone(),
+            aliases: self.aliases.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&disk)
             .map_err(|e| format!("序列化 virtual-tree 失败：{}", e))?;
@@ -352,12 +360,30 @@ impl VirtualTree {
         self.rel_to_id.get(trimmed).map(String::as_str)
     }
 
+    pub fn canonical_id<'a>(&'a self, id: &'a str) -> Option<&'a str> {
+        if self.nodes.contains_key(id) {
+            return Some(id);
+        }
+        let target = self.aliases.get(id)?.as_str();
+        if self.nodes.contains_key(target) {
+            Some(target)
+        } else {
+            None
+        }
+    }
+
     pub fn rel_for_id(&self, id: &str) -> Option<&str> {
-        self.nodes.get(id).map(|n| n.rel.as_str())
+        let cid = self.canonical_id(id)?;
+        self.nodes.get(cid).map(|n| n.rel.as_str())
     }
 
     pub fn node(&self, id: &str) -> Option<&VirtualNode> {
-        self.nodes.get(id)
+        let cid = self.canonical_id(id)?;
+        self.nodes.get(cid)
+    }
+
+    pub fn rel_to_id_map(&self) -> HashMap<String, String> {
+        self.rel_to_id.clone()
     }
 
     pub fn len(&self) -> usize {
@@ -533,13 +559,29 @@ impl VirtualTree {
         }
         report.removed = unmatched_removed.len().saturating_sub(matched_removed.len());
 
-        report.changed = new_nodes != self.nodes;
+        // Maintain `old_id -> canonical_meta_id` alias chain for deep-link continuity.
+        let mut next_aliases = self.aliases.clone();
+        for (old_id, new_id) in &report.rekey_pairs {
+            if old_id == new_id {
+                continue;
+            }
+            for target in next_aliases.values_mut() {
+                if target == old_id {
+                    *target = new_id.clone();
+                }
+            }
+            next_aliases.insert(old_id.clone(), new_id.clone());
+        }
+        next_aliases.retain(|k, v| !new_nodes.contains_key(k) && new_nodes.contains_key(v));
+
+        report.changed = new_nodes != self.nodes || next_aliases != self.aliases;
         let mut rel_to_id = HashMap::with_capacity(new_nodes.len());
         for (id, n) in &new_nodes {
             rel_to_id.insert(n.rel.clone(), id.clone());
         }
         self.nodes = new_nodes;
         self.rel_to_id = rel_to_id;
+        self.aliases = next_aliases;
         report
     }
 }

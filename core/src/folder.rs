@@ -1212,13 +1212,25 @@ impl FolderLibrary {
     /// be previewed). Directories whose `.meta.json` cannot be read are left
     /// alone and listed in `failed`.
     pub fn assign_node_ids(&self, dry_run: bool) -> Result<NodeIdReport, String> {
+        self.assign_node_ids_with_preferred(&std::collections::HashMap::new(), dry_run)
+    }
+
+    /// Same as [`Self::assign_node_ids`], but prefers IDs from `preferred`
+    /// (`rel -> node_id`, e.g. carried over from a read-only `VirtualTree`)
+    /// whenever a node has no ID in `.meta.json` yet and the preferred ID is
+    /// not already in use.
+    pub fn assign_node_ids_with_preferred(
+        &self,
+        preferred: &std::collections::HashMap<String, String>,
+        dry_run: bool,
+    ) -> Result<NodeIdReport, String> {
         if !dry_run {
             self.need_writable()?;
         }
         let mut dirs = vec![String::new()];
         let mut failed = Vec::new();
         walk_dir_names(&self.root, "", 0, &mut dirs, &mut failed);
-        self.assign_node_ids_in_dirs(dirs, failed, dry_run)
+        self.assign_node_ids_in_dirs(dirs, failed, Some(preferred), dry_run)
     }
 
     /// The same, but only for the given folders (relative paths, `""` for the
@@ -1243,13 +1255,14 @@ impl FolderLibrary {
             }
         }
         dirs.sort();
-        self.assign_node_ids_in_dirs(dirs, Vec::new(), dry_run)
+        self.assign_node_ids_in_dirs(dirs, Vec::new(), None, dry_run)
     }
 
     fn assign_node_ids_in_dirs(
         &self,
         dirs: Vec<String>,
         failed: Vec<String>,
+        preferred: Option<&std::collections::HashMap<String, String>>,
         dry_run: bool,
     ) -> Result<NodeIdReport, String> {
         let mut report = NodeIdReport::default();
@@ -1320,7 +1333,11 @@ impl FolderLibrary {
                 match dir_obj_id(&meta) {
                     Some(_) if !regen.contains(dir) => report.present += 1,
                     old => {
-                        let (id, random) = fresh_node_id(dir, &mut used);
+                        let (id, random) = preferred
+                            .and_then(|m| m.get(dir))
+                            .filter(|cand| !cand.is_empty() && used.insert((*cand).clone()))
+                            .map(|cand| (cand.clone(), false))
+                            .unwrap_or_else(|| fresh_node_id(dir, &mut used));
                         set_dir_obj_id(&mut meta, id);
                         report.assigned += 1;
                         report.random += usize::from(random);
@@ -1337,7 +1354,11 @@ impl FolderLibrary {
                 match stored {
                     Some(_) if !regen.contains(&child.rel) => report.present += 1,
                     old => {
-                        let (id, random) = fresh_node_id(&child.rel, &mut used);
+                        let (id, random) = preferred
+                            .and_then(|m| m.get(&child.rel))
+                            .filter(|cand| !cand.is_empty() && used.insert((*cand).clone()))
+                            .map(|cand| (cand.clone(), false))
+                            .unwrap_or_else(|| fresh_node_id(&child.rel, &mut used));
                         let mut obj = idx
                             .and_then(|i| list[i].as_object().cloned())
                             .unwrap_or_default();
