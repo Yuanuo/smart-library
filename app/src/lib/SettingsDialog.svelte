@@ -905,6 +905,14 @@
             </div>
             <p class="muted hint card-note">只在只读阅读器中生效，笔记、脑图和白板里选中文字不会查词。「按住 {MOD_KEY} 选字」时，普通选字与复制不受影响；「选中即查」时按住 {MOD_KEY} 不查。选中超过 10 个字或带标点时也不查。查词结果显示在同一个词典窗口里。</p>
           </div>
+          <div class="card">
+            <label class="row">
+              <input type="checkbox" checked={settings.autoRevealTree}
+                onchange={(e) => update({ autoRevealTree: e.currentTarget.checked })} />
+              <span class="wide">切换工作区标签页时自动在目录树中定位</span>
+            </label>
+            <p class="muted hint card-note">仅在主窗口侧边栏展开时生效，自动跳过百科（ZIM）等无目录树节点的库与独立窗口。</p>
+          </div>
 
         {:else if activeTab === "search"}
           <div class="sec-head">

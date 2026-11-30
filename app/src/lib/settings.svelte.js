@@ -150,6 +150,7 @@ const DEFAULTS = {
   readerKepanLinks: true, // link 科判 splits and child headings for quick jumping
   readerCustomCss: "", // optional user CSS overrides for the read-only reader
   selectLookup: "ctrl", // reader selection opens the dictionary: ctrl | auto | off
+  autoRevealTree: false, // reveal the active workspace tab in the library tree automatically
   externalLink: "window", // window | ask | browser
   quickLimit: 200, // title quick search: results per batch
   quickPinyin: false, // title quick search: allow matching by pinyin (full or initials)
@@ -202,6 +203,7 @@ function normalize(parsed) {
   if (!SELECT_LOOKUP_MODES.some(([v]) => v === raw.selectLookup)) {
     raw.selectLookup = "ctrl";
   }
+  raw.autoRevealTree = raw.autoRevealTree === true;
   if (!FACET_SOLO_SCOPES.some(([v]) => v === raw.facetSoloScope)) {
     raw.facetSoloScope = "dimension";
   }

@@ -1119,6 +1119,14 @@ export async function init(element, h) {
     if (panel && states[panel.id]) {
       states[panel.id].check = (states[panel.id].check ?? 0) + 1;
     }
+    if (!restoring && panel) {
+      if (isFolderTab(panel.id)) {
+        const fs = folderStates[panel.id] || panel.params;
+        if (fs?.lib) hooks.onactivetab?.({ lib: fs.lib, rel: fs.rel || "", key: fs.key || "", isFolder: true });
+      } else if (i?.lib && i.path != null) {
+        hooks.onactivetab?.({ lib: i.lib, bookId: i.bookId ?? null, path: i.path });
+      }
+    }
     requestAnimationFrame(() => revealActiveTab(panel));
   });
   dv.onDidAddPanel((panel) => {

@@ -772,6 +772,13 @@
     const ok = await libPanel?.reveal(doc);
     if (!ok) notice = "目录树里没有找到这个文档。";
   }
+
+  function autoRevealTab(target) {
+    if (!settings.autoRevealTree || !sideOpen || !target?.lib) return;
+    const l = libraries.find((x) => x.id === target.lib);
+    if (!l || l.kind === "zim") return;
+    libPanel?.reveal(target).catch(() => {});
+  }
   let wsReady = false;
 
   const libraries = $derived(st?.libraries ?? []);
@@ -979,6 +986,7 @@
       workspace.init(wsEl, {
         libraries: st.libraries,
         onlocate: locate,
+        onactivetab: autoRevealTab,
         onaction: readerAction,
         onai: handleAiRequest,
         onaidock: (payload) => {
