@@ -21,6 +21,7 @@ import FolderPanel from "./FolderPanel.svelte";
 import SearchPage from "./SearchPage.svelte";
 import AiPanel from "./AiPanel.svelte";
 import StartPage from "./StartPage.svelte";
+import WorkspaceTab from "./WorkspaceTab.svelte";
 import { addScopesToSearch, mergeSearchScopes } from "./searchScope.js";
 import { formatShortcut, formatCombo } from "./shortcuts.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -40,6 +41,8 @@ const readyPopouts = new Set();
 let draftCheckSeq = 0;
 let tooltips = {}; // tab -> tooltip of its tab (title, author, path)
 let baseTooltips = {}; // tab -> base tooltip before appending tree path
+let tabTreePaths = {}; // tab -> string[] segments [libTitle, ..., docTitle]
+const tabViews = new Map(); // tab -> reactive { icon, title, subtitle } for WorkspaceTab
 let states = {}; // tab -> the reactive state of its panel (for notes changed from outside)
 const readerClose = new Map(); // panel id -> editor and the original Dockview close action
 let appendSeq = 0;
@@ -243,6 +246,7 @@ function readerRenderer() {
           onai: (req) => hooks.onai?.(req),
           ondocstate: (docState) => {
             docStates[panelApi.id] = docState;
+            syncTabView(panelApi.id);
             if (panelApi?.isActive) {
               ws.activeDoc = docState;
               ws.activeSearch = null;
@@ -314,6 +318,10 @@ function refreshReaderTooltip(id) {
   if (!state || base === undefined) return;
   Promise.resolve(hooks.ontreepath?.({ lib: state.lib, bookId: state.bookId, path: state.path }))
     .then((tp) => {
+      if (tp) {
+        tabTreePaths[id] = tp.split(" › ").filter(Boolean);
+        recomputeTabSubtitles();
+      }
       if (baseTooltips[id] !== base || tooltips[id] === undefined) return;
       tooltips[id] = tp ? `${base}\n${tp}` : base;
       applyTooltip(id);
@@ -324,6 +332,176 @@ function refreshReaderTooltip(id) {
 const isSearchTab = (id) => typeof id === "string" && id.startsWith("search:");
 const isAiChatTab = (id) => typeof id === "string" && id.startsWith("aichat:");
 const isFolderTab = (id) => typeof id === "string" && id.startsWith("folder:");
+
+function iconForTab(id, params = null) {
+  if (isSearchTab(id) || id === "search") return "search";
+  if (isAiChatTab(id)) return "sparkles";
+  if (isFolderTab(id)) return "folder-open";
+  const ds = docStates[id];
+  if (ds?.contentType === "mindmap") return "mindmap";
+  if (ds?.contentType === "whiteboard") return "whiteboard";
+  const path = ds?.path ?? states[id]?.path ?? params?.path ?? "";
+  const lower = String(path).toLowerCase();
+  if (lower.endsWith(".mindmap")) return "mindmap";
+  if (lower.endsWith(".whiteboard")) return "whiteboard";
+  const bookId = ds?.bookId ?? states[id]?.bookId ?? params?.bookId ?? null;
+  if (bookId) return "book";
+  const libId = ds?.lib ?? states[id]?.lib ?? params?.lib ?? "";
+  const lib = (hooks.libraries || []).find((l) => l.id === libId);
+  if (lib && (lib.kind === "cbeta" || lib.kind === "html" || lib.kind === "zim")) return "book";
+  return "file";
+}
+
+function syncTabView(id) {
+  const view = tabViews.get(id);
+  if (!view) return;
+  const panel = dv?.getPanel(id);
+  view.icon = iconForTab(id, panel?.params);
+  if (panel?.title != null && view.title !== panel.title) {
+    view.title = panel.title;
+  }
+}
+
+function ancestorsForTab(panel) {
+  const id = panel.id;
+  const cached = tabTreePaths[id];
+  if (cached?.length > 1) return cached.slice(0, -1);
+  if (isFolderTab(id)) {
+    const st = folderStates[id] || panel.params || {};
+    const libTitle = (hooks.libraries || []).find((l) => l.id === st.lib)?.title || "";
+    const parts = String(st.rel || "").split("/").filter(Boolean);
+    const parents = parts.length > 0 ? parts.slice(0, -1) : [];
+    return [libTitle, ...parents].filter(Boolean);
+  }
+  const st = states[id] || panel.params || {};
+  const libTitle = (hooks.libraries || []).find((l) => l.id === st.lib)?.title || "";
+  const parts = String(st.path || "").split("/").filter(Boolean);
+  const parents = parts.length > 1 ? parts.slice(0, -1) : [];
+  return [libTitle, ...parents].filter(Boolean);
+}
+
+function computeDisambiguators(items) {
+  const result = new Map();
+  const byTitle = new Map();
+  for (const item of items) {
+    result.set(item.id, "");
+    const key = (item.title || "").trim();
+    if (!key) continue;
+    let list = byTitle.get(key);
+    if (!list) {
+      list = [];
+      byTitle.set(key, list);
+    }
+    list.push(item);
+  }
+  for (const group of byTitle.values()) {
+    if (group.length < 2) continue;
+    const depth = new Map(group.map((it) => [it.id, Math.min(1, it.ancestors.length)]));
+    const labelOf = (it) => {
+      const d = depth.get(it.id) || 0;
+      return d > 0 ? it.ancestors.slice(-d).join("/") : "";
+    };
+    let progress = true;
+    while (progress) {
+      progress = false;
+      const counts = new Map();
+      for (const it of group) {
+        const lbl = labelOf(it);
+        counts.set(lbl, (counts.get(lbl) || 0) + 1);
+      }
+      for (const it of group) {
+        const lbl = labelOf(it);
+        const d = depth.get(it.id) || 0;
+        if ((counts.get(lbl) || 0) > 1 && d < it.ancestors.length) {
+          depth.set(it.id, d + 1);
+          progress = true;
+        }
+      }
+    }
+    for (const it of group) {
+      result.set(it.id, labelOf(it));
+    }
+  }
+  return result;
+}
+
+function recomputeTabSubtitles() {
+  if (!dv) return;
+  const items = [];
+  for (const p of dv.panels) {
+    if (isSearchTab(p.id) || isAiChatTab(p.id) || p.id === "search") {
+      const view = tabViews.get(p.id);
+      if (view) view.subtitle = "";
+      continue;
+    }
+    items.push({ id: p.id, title: p.title || "", ancestors: ancestorsForTab(p) });
+  }
+  const subs = computeDisambiguators(items);
+  for (const [id, sub] of subs) {
+    const view = tabViews.get(id);
+    if (view && view.subtitle !== sub) view.subtitle = sub;
+  }
+}
+
+function ensureTabTreePath(id, params = null) {
+  if (!id || tabTreePaths[id] || isSearchTab(id) || isAiChatTab(id) || isFolderTab(id) || id === "search") return;
+  const st = states[id] || params;
+  if (!st?.lib || st.path == null) return;
+  Promise.resolve(hooks.ontreepath?.({ lib: st.lib, bookId: st.bookId ?? null, path: st.path }))
+    .then((tp) => {
+      if (!tp || !dv?.getPanel(id)) return;
+      tabTreePaths[id] = tp.split(" › ").filter(Boolean);
+      recomputeTabSubtitles();
+    })
+    .catch(() => {});
+}
+
+function tabRenderer() {
+  const element = document.createElement("div");
+  element.style.height = "100%";
+  let instance = null;
+  let titleSub = null;
+  let panelId = null;
+  let tabState = null;
+  return {
+    element,
+    init(params) {
+      const api = params.api;
+      panelId = api.id;
+      const next = $state({
+        icon: iconForTab(panelId, params.params),
+        title: params.title || "",
+        subtitle: "",
+      });
+      tabState = next;
+      tabViews.set(panelId, tabState);
+      titleSub = api.onDidTitleChange((e) => {
+        tabState.title = e.title || "";
+        recomputeTabSubtitles();
+      });
+      instance = mount(WorkspaceTab, {
+        target: element,
+        props: {
+          tab: tabState,
+          onclose: () => api.close(),
+        },
+      });
+      ensureTabTreePath(panelId, params.params);
+      recomputeTabSubtitles();
+    },
+    update(event) {
+      if (!panelId || !tabState) return;
+      tabState.icon = iconForTab(panelId, event.params);
+      ensureTabTreePath(panelId, event.params);
+      recomputeTabSubtitles();
+    },
+    dispose() {
+      if (titleSub) titleSub.dispose();
+      if (panelId && tabViews.get(panelId) === tabState) tabViews.delete(panelId);
+      if (instance) unmount(instance);
+    },
+  };
+}
 
 function folderHistoryKey(lib, rel = "", key = "") {
   return `folder:${lib}|${rel || ""}|${key || ""}`;
@@ -830,8 +1008,20 @@ export function setLibraries(libs) {
     const oldTitle = prev.get(l.id);
     if (oldTitle !== undefined && oldTitle !== l.title) renamed.add(l.id);
   }
+  if (dv) {
+    for (const p of dv.panels) syncTabView(p.id);
+    recomputeTabSubtitles();
+  }
   if (!renamed.size) return;
-  for (const lib of renamed) refreshLibraryTooltips(lib);
+  for (const lib of renamed) {
+    for (const [id, segs] of Object.entries(tabTreePaths)) {
+      const oldTitle = prev.get(lib);
+      const newTitle = hooks.libraries.find((l) => l.id === lib)?.title;
+      if (oldTitle && newTitle && segs[0] === oldTitle) segs[0] = newTitle;
+    }
+    refreshLibraryTooltips(lib);
+  }
+  recomputeTabSubtitles();
   for (const st of Object.values(searchStates)) {
     if (!st.scopes?.length) continue;
     let changed = false;
@@ -860,6 +1050,8 @@ export async function init(element, h) {
   hostEl = element;
   dv = createDockview(element, {
     className: "dockview-theme-light sl-dock",
+    defaultTabComponent: "sl-tab",
+    createTabComponent: () => tabRenderer(),
     createComponent: (opts) =>
       opts.name === "search"
         ? searchRenderer()
@@ -876,6 +1068,7 @@ export async function init(element, h) {
   dv.onDidLayoutChange(() => {
     scheduleSave();
     for (const id of Object.keys(tooltips)) applyTooltip(id);
+    recomputeTabSubtitles();
   });
   const refreshEmpty = () => (ws.empty = dv.panels.length === 0);
   // the document being read = the last active reader (the results tab and
@@ -928,14 +1121,22 @@ export async function init(element, h) {
     }
     requestAnimationFrame(() => revealActiveTab(panel));
   });
-  dv.onDidAddPanel(refreshEmpty);
+  dv.onDidAddPanel((panel) => {
+    refreshEmpty();
+    if (panel?.id) ensureTabTreePath(panel.id, panel.params);
+    recomputeTabSubtitles();
+  });
   dv.onDidRemovePanel((panel) => {
     const wasActive = panel?.id != null && panel.id === lastActiveId;
     const closedGroupId = panel?.group?.id ?? null;
-    if (panel?.id) dropActivation(panel.id);
+    if (panel?.id) {
+      dropActivation(panel.id);
+      delete tabTreePaths[panel.id];
+    }
     if (wasActive) lastActiveId = null;
 
     refreshEmpty();
+    recomputeTabSubtitles();
     if (ws.current && panel.id === `${ws.current.lib}|${ws.current.path}`) ws.current = null;
     if (dv.panels.length === 0) {
       pendingCloseTarget = null;

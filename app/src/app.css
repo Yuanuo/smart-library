@@ -149,6 +149,40 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
   font-family: inherit;
 }
 .sl-dock .dv-tab { font-family: inherit; }
+.sl-dock .sl-tab { gap: 0; }
+.sl-dock .sl-tab-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-right: 5px;
+  opacity: 0.75;
+}
+.sl-dock .dv-tab.dv-active-tab .sl-tab-icon { opacity: 0.92; }
+.sl-dock .sl-tab-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+.sl-dock .sl-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sl-dock .sl-tab-sub {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 11em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+  opacity: 0.8;
+}
 
 /* dockview's own pop-ups (a tab's context menu, the list behind the tab
    overflow button) are rendered in the shell beside the dock, so they do not

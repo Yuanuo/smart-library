@@ -14,6 +14,8 @@
     <path d="M3 18.5V6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h7A1.5 1.5 0 0 1 19.5 9v2" /><path d="M3 18.5 5.5 11.5h16.2a1 1 0 0 1 .95 1.3L20.5 18.5a1.5 1.5 0 0 1-1.4 1H4.5A1.5 1.5 0 0 1 3 18.5z" fill="currentColor" fill-opacity="0.25" />
   {:else if name === "file"}
     <path d="M6 3h8l4 4v13.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5V3.5A.5.5 0 0 1 6.5 3z" fill="currentColor" fill-opacity="0.2" /><path d="M14 3v4h4" /><path d="M9 12h6M9 15.5h6" />
+  {:else if name === "book"}
+    <path d="M12 6.5c-2-1.4-4.8-1.9-7.5-1.4A1 1 0 0 0 3.7 6v12a1 1 0 0 0 1.2 1c2.5-.5 5.1 0 7.1 1.4 2-1.4 4.6-1.9 7.1-1.4a1 1 0 0 0 1.2-1V6a1 1 0 0 0-.8-.9c-2.7-.5-5.5 0-7.5 1.4z" fill="currentColor" fill-opacity="0.16" /><path d="M12 6.5v13.9" />
   {:else if name === "chevron-right"}
     <path d="m9 5 7 7-7 7" stroke-width="2.4" />
   {:else if name === "chevron-down"}
