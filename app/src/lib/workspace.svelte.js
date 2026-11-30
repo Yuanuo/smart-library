@@ -142,16 +142,18 @@ async function save() {
 const historyTimers = {};
 
 function recordProgress(tab, lb, mode) {
-  progress[tab] = { lb, mode, t: Date.now() };
+  const i = tab.indexOf("|");
+  const lib = tab.slice(0, i);
+  const key = tab.slice(i + 1);
+  const st = states[tab] || infos[tab] || popouts[tab];
+  const progressKey = st?.nodeId ? `${lib}|${st.nodeId}` : tab;
+  progress[progressKey] = { lb, mode, t: Date.now() };
+  if (progressKey !== tab && tab in progress) delete progress[tab];
   if (mode) defaultMode = mode;
   scheduleSave();
   // the history keeps the position of every document ever opened
   clearTimeout(historyTimers[tab]);
   historyTimers[tab] = setTimeout(() => {
-    const i = tab.indexOf("|");
-    const lib = tab.slice(0, i);
-    const key = tab.slice(i + 1);
-    const st = states[tab] || infos[tab] || popouts[tab];
     const path = st?.path ?? key;
     const nodeId = st?.nodeId ?? null;
     api.recentProgress(lib, path, lb, mode || null, nodeId).catch(() => {});
@@ -270,8 +272,16 @@ function readerRenderer() {
           onprogress: (lb, mode) => recordProgress(tab, lb, mode),
           onrelocate: (nextPath, nextNodeId) => {
             const id = panelApi.id;
+            const resolvedNid = nextNodeId ?? state.nodeId;
             if (panelApi?.params) {
-              panelApi.updateParameters({ path: nextPath, nodeId: nextNodeId ?? state.nodeId });
+              panelApi.updateParameters({ path: nextPath, nodeId: resolvedNid });
+            }
+            if (resolvedNid) {
+              const nextKey = `${state.lib}|${resolvedNid}`;
+              if (nextKey !== id && progress[id]) {
+                if (!progress[nextKey]) progress[nextKey] = progress[id];
+                delete progress[id];
+              }
             }
             if (infos[id]) {
               infos[id].path = nextPath;
@@ -1470,21 +1480,30 @@ export async function openVolume({ lib, nodeId = null, bookId = null, path = nul
       ws.opened++;
       emit("data-changed").catch(() => {});
     }).catch(() => {});
-  if (popouts[id.tab]) {
-    const w = await WebviewWindow.getByLabel(popouts[id.tab].label);
+  const popoutEntry =
+    popouts[id.tab] ||
+    (id.node_id ? Object.entries(popouts).find(([, w]) => w?.lib === id.lib && w?.nodeId === id.node_id)?.[1] : null);
+  if (popoutEntry) {
+    const w = await WebviewWindow.getByLabel(popoutEntry.label);
     if (w) {
       await w.unminimize().catch(() => {});
       await w.setFocus();
-      await emitTo(popouts[id.tab].label, "popout-jump", { lb, query, phrase });
+      await emitTo(popoutEntry.label, "popout-jump", { lb, query, phrase });
       return;
     }
-    delete popouts[id.tab];
+    for (const [k, v] of Object.entries(popouts)) {
+      if (v === popoutEntry) delete popouts[k];
+    }
   }
-  const panel = dv.getPanel(id.tab);
+  const panel =
+    dv.getPanel(id.tab) ||
+    (id.node_id
+      ? dv.panels.find((p) => p.params?.lib === id.lib && p.params?.nodeId === id.node_id)
+      : null);
   if (panel) {
     panel.api.setActive();
     panel.api.updateParameters({ target: lb, query, phrase });
-    if (states[id.tab]) states[id.tab].check = (states[id.tab].check ?? 0) + 1;
+    if (states[panel.id]) states[panel.id].check = (states[panel.id].check ?? 0) + 1;
     return;
   }
   dv.addPanel({

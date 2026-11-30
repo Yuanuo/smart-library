@@ -197,10 +197,13 @@
         if (seq !== loadSeq) return;
         const resolvedPath = v.path || path;
         const resolvedNid = v.node_id || untrack(() => p.nodeId) || null;
+        const prevNid = untrack(() => p.nodeId) || null;
+        const nidChanged = !!(resolvedNid && resolvedNid !== prevNid);
+        const pathChanged = !!(resolvedPath && resolvedPath !== path);
         lastLoadedKey = `${lib}|${v.book_id ?? bookId ?? ""}|${resolvedPath ?? ""}|${query ?? ""}|${!!phrase}|${reload}`;
-        if (resolvedNid && untrack(() => p.nodeId) !== resolvedNid) p.nodeId = resolvedNid;
-        if (resolvedPath && resolvedPath !== path) {
-          p.path = resolvedPath;
+        if (nidChanged) p.nodeId = resolvedNid;
+        if (pathChanged) p.path = resolvedPath;
+        if (pathChanged || nidChanged) {
           onrelocate?.(resolvedPath, resolvedNid);
         }
         const dirty = hasUnsavedEdits();
