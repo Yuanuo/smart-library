@@ -254,21 +254,44 @@ impl SnapshotStore {
     }
 
     /// Highest non-diary numeric `doc_id` ever recorded in snapshots for `lib`
-    /// (including manual, AI, and deleted snapshots). Used to raise `note_id_seq`
+    /// (including manual, AI, and deleted snapshots — as well as all descendant
+    /// node IDs stored inside deleted subtree JSON). Used to raise `note_id_seq`
     /// when upgrading legacy `notes.db` files so previously deleted IDs are never
     /// reassigned to new notes.
     pub fn max_numeric_doc_id(&self, lib: &str) -> Result<Option<i64>, String> {
+        fn record_id(id: i64, max_id: &mut Option<i64>) {
+            if id > 0 && !crate::diary::is_reserved_id(id) {
+                *max_id = Some(max_id.map_or(id, |m| m.max(id)));
+            }
+        }
+        fn walk_deleted(node: &crate::notes::DeletedNode, max_id: &mut Option<i64>) {
+            record_id(node.id, max_id);
+            for child in &node.children {
+                walk_deleted(child, max_id);
+            }
+        }
         let c = self.conn.lock().unwrap();
         let mut st = c
-            .prepare("SELECT DISTINCT doc_id FROM snapshots WHERE lib = ?1")
+            .prepare("SELECT doc_id, kind, content FROM snapshots WHERE lib = ?1")
             .map_err(err)?;
-        let rows = st.query_map(params![lib], |r| r.get::<_, String>(0)).map_err(err)?;
+        let rows = st
+            .query_map(params![lib], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(err)?;
         let mut max_id: Option<i64> = None;
         for row in rows {
-            let doc_id = row.map_err(err)?;
+            let (doc_id, kind, content) = row.map_err(err)?;
             if let Ok(id) = doc_id.parse::<i64>() {
-                if id > 0 && !crate::diary::is_reserved_id(id) {
-                    max_id = Some(max_id.map_or(id, |m| m.max(id)));
+                record_id(id, &mut max_id);
+            }
+            if kind == "deleted" {
+                if let Ok(tree) = crate::notes::DeletedTree::decode(&content) {
+                    walk_deleted(&tree.root, &mut max_id);
                 }
             }
         }
@@ -650,5 +673,34 @@ mod tests {
         assert!(refs.contains(pic1));
         assert!(refs.contains(pic2));
         assert!(!refs.contains(pic_other));
+    }
+
+    #[test]
+    fn max_numeric_doc_id_scans_deleted_subtree_descendants() {
+        let store = SnapshotStore::memory().unwrap();
+        let tree = crate::notes::DeletedTree {
+            format: crate::notes::DELETED_FORMAT.to_string(),
+            path: vec![],
+            parent: None,
+            ancestors: vec![],
+            meta: vec![],
+            root: crate::notes::DeletedNode {
+                id: 2,
+                title: "父".into(),
+                content: String::new(),
+                content_type: "md".into(),
+                position: 0,
+                children: vec![crate::notes::DeletedNode {
+                    id: 9,
+                    title: "子".into(),
+                    content: String::new(),
+                    content_type: "md".into(),
+                    position: 0,
+                    children: vec![],
+                }],
+            },
+        };
+        store.create_deleted("lib1", "2", "父", &tree.encode().unwrap()).unwrap();
+        assert_eq!(store.max_numeric_doc_id("lib1").unwrap(), Some(9));
     }
 }

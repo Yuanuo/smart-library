@@ -1479,6 +1479,18 @@ impl FolderLibrary {
     /// Take an editable file out of the folder: it is moved into
     /// `.smart-library/trash/` (not deleted for good). The pictures only it used go too.
     pub fn delete(&self, rel: &str) -> Result<(), String> {
+        let empty = std::collections::HashSet::new();
+        self.delete_preserving(rel, &empty, true)
+    }
+
+    /// Same as [`FolderLibrary::delete`], but spares pictures in `protected_pics`
+    /// (e.g. pictures still referenced by recoverable snapshots) from being moved to trash.
+    pub fn delete_preserving(
+        &self,
+        rel: &str,
+        protected_pics: &std::collections::HashSet<String>,
+        allow_forget: bool,
+    ) -> Result<(), String> {
         let (path, _) = self.editable(rel)?;
         let names = self.referenced_pictures(rel)?;
         let parent_dir = path.parent().unwrap_or(&self.root).to_path_buf();
@@ -1486,12 +1498,29 @@ impl FolderLibrary {
         let saved_meta = peek_list_meta_entry_with_pos(&parent_dir.join(DIR_META_FILE), &file_name);
         self.to_trash(&path, rel, "file", saved_meta)?;
         let _ = remove_list_meta_entry(&parent_dir.join(DIR_META_FILE), &file_name);
-        self.forget_pictures(&names);
+        if allow_forget {
+            let unused = names
+                .into_iter()
+                .filter(|name| !protected_pics.contains(name))
+                .collect();
+            self.forget_pictures(&unused);
+        }
         Ok(())
     }
 
     /// Take a folder with everything in it out of the library (into the trash).
     pub fn delete_dir(&self, rel: &str) -> Result<(), String> {
+        let empty = std::collections::HashSet::new();
+        self.delete_dir_preserving(rel, &empty, true)
+    }
+
+    /// Same as [`FolderLibrary::delete_dir`], but spares pictures in `protected_pics`.
+    pub fn delete_dir_preserving(
+        &self,
+        rel: &str,
+        protected_pics: &std::collections::HashSet<String>,
+        allow_forget: bool,
+    ) -> Result<(), String> {
         self.need_writable()?;
         if rel.is_empty() || rel.split('/').any(|p| p.starts_with('.')) {
             return Err("不能删除这个文件夹".into());
@@ -1506,7 +1535,13 @@ impl FolderLibrary {
         let saved_meta = peek_list_meta_entry_with_pos(&parent_dir.join(DIR_META_FILE), &dir_name);
         self.to_trash(&path, rel, "dir", saved_meta)?;
         let _ = remove_list_meta_entry(&parent_dir.join(DIR_META_FILE), &dir_name);
-        self.forget_pictures(&names);
+        if allow_forget {
+            let unused = names
+                .into_iter()
+                .filter(|name| !protected_pics.contains(name))
+                .collect();
+            self.forget_pictures(&unused);
+        }
         Ok(())
     }
 

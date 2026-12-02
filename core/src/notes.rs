@@ -715,16 +715,38 @@ impl NotesStore {
 
     /// Delete a note with everything below it; the number of notes removed.
     pub fn delete(&self, id: i64) -> Result<usize, String> {
+        self.delete_inner(id, None)
+    }
+
+    /// Delete a note and its subtree ONLY if the live set of node IDs in the
+    /// subtree matches `expected_ids` exactly. Prevents swallowing a child note
+    /// created concurrently after the trash snapshot was taken.
+    pub fn delete_matching_subtree(&self, id: i64, expected_ids: &[i64]) -> Result<usize, String> {
+        self.delete_inner(id, Some(expected_ids))
+    }
+
+    fn delete_inner(&self, id: i64, expected_ids: Option<&[i64]>) -> Result<usize, String> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.savepoint().map_err(err)?;
-        let n: i64 = tx
-            .query_row(
-                "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT n.id FROM notes n JOIN sub ON n.parent_id = sub.id)
-                 SELECT COUNT(*) FROM sub WHERE EXISTS(SELECT 1 FROM notes WHERE id = sub.id)",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(err)?;
+        let current_ids: Vec<i64> = {
+            let mut st = tx
+                .prepare(
+                    "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT n.id FROM notes n JOIN sub ON n.parent_id = sub.id)
+                     SELECT id FROM notes WHERE id IN (SELECT id FROM sub) ORDER BY id",
+                )
+                .map_err(err)?;
+            let rows = st.query_map(params![id], |r| r.get::<_, i64>(0)).map_err(err)?;
+            rows.collect::<Result<_, _>>().map_err(err)?
+        };
+        if let Some(exp) = expected_ids {
+            let mut sorted_exp = exp.to_vec();
+            sorted_exp.sort_unstable();
+            sorted_exp.dedup();
+            if current_ids != sorted_exp {
+                return Err("删除期间该笔记的子树已发生变化（例如新增了子笔记），已中止删除以防丢失，请重试".into());
+            }
+        }
+        let n = current_ids.len();
         let contents: Vec<String> = {
             let mut st = tx
                 .prepare(
@@ -740,7 +762,7 @@ impl NotesStore {
         }
         tx.execute("DELETE FROM notes WHERE id = ?1", params![id]).map_err(err)?;
         tx.commit().map_err(err)?;
-        Ok(n as usize)
+        Ok(n)
     }
 
     /// `id` and everything below it, as the tree kept in a deleted snapshot.
@@ -1574,5 +1596,21 @@ mod tests {
         store.raise_id_floor(2).unwrap();
         let c_id = store.create(None, "C", "c").unwrap();
         assert_eq!(c_id, 3, "new note must not reuse pre-upgrade deleted id 2");
+    }
+
+    #[test]
+    fn delete_matching_subtree_aborts_when_concurrent_child_was_added() {
+        let store = NotesStore::memory().unwrap();
+        let parent = store.create(None, "父笔记", "父").unwrap();
+        let expected_ids = vec![parent];
+        // A child is concurrently added after the trash snapshot was taken
+        let child = store.create(Some(parent), "并发子笔记", "子").unwrap();
+        let err = store.delete_matching_subtree(parent, &expected_ids);
+        assert!(err.is_err(), "must abort delete when live subtree changed");
+        assert!(store.get(parent).unwrap().is_some());
+        assert!(store.get(child).unwrap().is_some());
+        // Retrying with the complete subtree succeeds
+        let removed = store.delete_matching_subtree(parent, &[parent, child]).unwrap();
+        assert_eq!(removed, 2);
     }
 }
