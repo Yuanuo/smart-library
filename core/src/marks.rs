@@ -345,6 +345,19 @@ impl Marks {
         Ok(())
     }
 
+    /// Legacy document-level (`kind = 'node'`) marks, used to migrate them into
+    /// `props.db` / `.meta.json` now that document tags live exclusively in `props`.
+    pub fn list_node_marks(&self, only_lib: Option<&str>) -> Result<Vec<Mark>, String> {
+        self.list(
+            &MarkFilter {
+                lib: only_lib.map(str::to_string),
+                kinds: vec!["node".into()],
+                ..Default::default()
+            },
+            100_000,
+        )
+    }
+
     /// Newest first.
     pub fn list(&self, f: &MarkFilter, limit: usize) -> Result<Vec<Mark>, String> {
         let c = self.conn.lock().unwrap();

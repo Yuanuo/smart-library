@@ -150,7 +150,7 @@ pub const FACET_DIMENSIONS: [(&str, &str); 6] = [
     ("/person", "人物"),
     ("/canon", "文集"),
     ("/kind", "典类"),
-    ("/tags", "Tags"),
+    ("/tags", "标签"),
 ];
 
 /// Dimensions whose two levels are listed together (`部類` and `部類/子類`).

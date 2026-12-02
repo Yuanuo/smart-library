@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use smart_library_core::node_id::{
     self, NavIdMap, VirtualTree, VirtualTreeSyncReport, VIRTUAL_TREE_FILE,
 };
+use smart_library_core::props::Dims;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::State;
@@ -637,6 +639,13 @@ impl AppState {
         pending.extend(self.ai_chat.unmigrated_libs());
         pending.extend(self.props.unmigrated_libs_with_kind(kind_of));
         pending.extend(self.snapshots.unmigrated_libs_with_kind(kind_of));
+        if let Ok(node_marks) = self.marks.list_node_marks(None) {
+            for m in node_marks {
+                if !m.tags.is_empty() {
+                    pending.insert(m.lib);
+                }
+            }
+        }
         pending
     }
 
@@ -790,6 +799,155 @@ impl AppState {
         let _ = self.history.migrate_to_node_ids(Some(lib_id), resolver);
         let _ = self.snapshots.migrate_to_node_ids(Some(lib_id), resolver);
         let _ = self.ai_chat.migrate_to_node_ids(Some(lib_id), resolver);
+        self.migrate_node_marks_to_props(Some(lib_id));
+    }
+
+    /// One-time idempotent migration: move legacy document-level `kind = 'node'`
+    /// rows from `marks.db` into `props.db` (or `.meta.json` for writable folder
+    /// libraries) under the `tags` dimension, then remove the migrated rows so
+    /// document tags have a single source of truth.
+    pub(crate) fn migrate_node_marks_to_props(&self, only_lib: Option<&str>) {
+        if self.db_degraded {
+            return;
+        }
+        let Ok(rows) = self.marks.list_node_marks(only_lib) else {
+            return;
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let mut touched_targets: std::collections::HashMap<String, Vec<(Option<String>, String)>> =
+            std::collections::HashMap::new();
+        let mut pre_meta_stamps: std::collections::HashMap<
+            String,
+            std::collections::HashMap<String, Option<(u64, u64)>>,
+        > = std::collections::HashMap::new();
+        let mut offline_libs: HashSet<String> = HashSet::new();
+
+        for m in rows {
+            if m.tags.is_empty() {
+                let _ = self.marks.delete(m.id);
+                continue;
+            }
+            let Ok(l) = self.library(&m.lib) else {
+                continue;
+            };
+            if !Self::is_library_online(&l) {
+                offline_libs.insert(l.id);
+                continue;
+            }
+            let (book_id, path) = if l.kind == "cbeta" {
+                let b = m
+                    .book_id
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        smart_library_core::toc::parse_volume_path(&m.path)
+                            .map(|v| format!("{}{}", v.canon, v.number))
+                    });
+                let Some(b) = b else {
+                    continue;
+                };
+                (Some(b), String::new())
+            } else {
+                let resolved_path = if !m.node_id.is_empty() {
+                    self.resolve_from_node_id(&l.id, &m.node_id)
+                        .map(|t| t.path)
+                        .filter(|p| !p.is_empty())
+                } else {
+                    None
+                };
+                (None, resolved_path.unwrap_or_else(|| m.path.clone()))
+            };
+            let prop_nid = self
+                .resolve_to_node_id(&l.id, book_id.as_deref(), &path)
+                .unwrap_or_default();
+
+            // Merge existing properties from BOTH `.meta.json` (for writable folders)
+            // and `props.db` (by node_id and by path) so nothing still sitting in
+            // `props.db` is ever dropped when cleaning up after writing `.meta.json`.
+            let mut own = if l.kind == "folder" && l.writable {
+                match self.folder(&l) {
+                    Ok(f) => {
+                        let stamps = pre_meta_stamps.entry(l.id.clone()).or_default();
+                        super::index_cmds::capture_meta_stamps_for_path(&f, &path, stamps);
+                        f.dir_meta_own_dims(&path)
+                    }
+                    Err(_) => continue,
+                }
+            } else {
+                Dims::new()
+            };
+            let merge_db_dims = |dst: &mut Dims, src: Dims| {
+                for (k, v) in src {
+                    if k == "tags" {
+                        let entry = dst.entry(k).or_default();
+                        for t in v {
+                            let t = t.trim();
+                            if !t.is_empty() && !entry.iter().any(|x| x == t) {
+                                entry.push(t.to_string());
+                            }
+                        }
+                    } else {
+                        dst.entry(k).or_insert(v);
+                    }
+                }
+            };
+            if !prop_nid.is_empty() {
+                if let Ok(by_id) = self.props.get_by_id(&l.id, &prop_nid) {
+                    merge_db_dims(&mut own, by_id);
+                }
+            }
+            if let Ok(by_path) = self.props.get(&l.id, book_id.as_deref(), &path) {
+                merge_db_dims(&mut own, by_path);
+            }
+
+            let entry = own.entry("tags".to_string()).or_default();
+            for t in &m.tags {
+                let t = t.trim();
+                if !t.is_empty() && !entry.iter().any(|x| x == t) {
+                    entry.push(t.to_string());
+                }
+            }
+            let saved = if l.kind == "folder" && l.writable {
+                self.folder(&l).and_then(|f| {
+                    f.set_dir_meta_dims(&path, &own)?;
+                    let _ = self.props.set(&l.id, book_id.as_deref(), &path, &Dims::new());
+                    if !prop_nid.is_empty() {
+                        let _ = self.props.set_by_id(&l.id, &prop_nid, &Dims::new());
+                    }
+                    Ok(())
+                })
+            } else if !prop_nid.is_empty() {
+                self.props.set_by_id(&l.id, &prop_nid, &own)
+            } else {
+                self.props.set(&l.id, book_id.as_deref(), &path, &own)
+            };
+            if saved.is_ok() {
+                let _ = self.marks.delete(m.id);
+                touched_targets
+                    .entry(l.id)
+                    .or_default()
+                    .push((book_id, path));
+            }
+        }
+        if !offline_libs.is_empty() {
+            self.pending_offline_migrations
+                .write()
+                .unwrap()
+                .extend(offline_libs);
+        }
+        for (lib_id, targets) in touched_targets {
+            self.sidecar_sync(&lib_id);
+            if let Ok(l) = self.library(&lib_id) {
+                let stamps = pre_meta_stamps.remove(&lib_id).unwrap_or_default();
+                if let Err(e) =
+                    super::index_cmds::sync_migrated_props_to_index(self, &l, &targets, &stamps)
+                {
+                    eprintln!("failed to sync migrated tags to index for {lib_id}: {e}");
+                }
+            }
+        }
     }
 
     /// Upgrade legacy `smartlib://open?lib=...&path=...` links inside an edited
@@ -1713,6 +1871,498 @@ mod tests {
         .unwrap();
         let _ = state.library(&lib.id).unwrap();
         assert!(state.history.unmigrated_libs().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_node_marks_merges_into_props_and_preserves_clips() {
+        let root = make_tmp("migrate_node_marks_to_props");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("rw_folder");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            src.join(".meta.json"),
+            r#"{"list":[{"name":"a.md","id":"n5555555555555555","period":"唐","tags":["已有","重复"]}]}"#,
+        )
+        .unwrap();
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "rw-tags".into(),
+            kind: "folder".into(),
+            title: "可写库".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Also place unmigrated dims in `props.db` to verify they are merged
+        // into `.meta.json` rather than dropped when `props.db` is cleared.
+        let mut db_dims = Dims::new();
+        db_dims.insert("person".into(), vec!["玄奘".into()]);
+        db_dims.insert("tags".into(), vec!["库中未迁标签".into(), "重复".into()]);
+        state
+            .props
+            .set_by_id(&lib.id, "n5555555555555555", &db_dims)
+            .unwrap();
+
+        // Legacy document-level mark (`kind = 'node'`) + text-level clip (`kind = 'clip'`).
+        state
+            .marks
+            .set_node_tags_by_id(
+                &lib.id,
+                "n5555555555555555",
+                None,
+                "a.md",
+                "A",
+                &lib.title,
+                &["重复".into(), "旧文档标签".into()],
+            )
+            .unwrap();
+        state
+            .marks
+            .add(
+                &smart_library_core::marks::MarkNew {
+                    kind: "clip".into(),
+                    lib: lib.id.clone(),
+                    node_id: "n5555555555555555".into(),
+                    path: "a.md".into(),
+                    book_id: None,
+                    lb: None,
+                    quote: "摘录原文".into(),
+                    note: "批注".into(),
+                    doc_title: "A".into(),
+                    lib_title: lib.title.clone(),
+                    author: String::new(),
+                },
+                &["摘录标签".into()],
+            )
+            .unwrap();
+
+        state.migrate_node_marks_to_props(None);
+
+        // Node mark + unmigrated `props.db` dims merged and deduplicated into `.meta.json`.
+        let f = state.folder(&lib).unwrap();
+        let dims = f.dir_meta_own_dims("a.md");
+        assert_eq!(dims.get("period").cloned().unwrap_or_default(), vec!["唐"]);
+        assert_eq!(dims.get("person").cloned().unwrap_or_default(), vec!["玄奘"]);
+        assert_eq!(
+            dims.get("tags").cloned().unwrap_or_default(),
+            vec!["已有", "重复", "库中未迁标签", "旧文档标签"]
+        );
+        assert!(state
+            .props
+            .get_by_id(&lib.id, "n5555555555555555")
+            .unwrap()
+            .is_empty());
+
+        // Legacy `kind = 'node'` row removed, while `clip` and its tag stay untouched.
+        assert!(state.marks.list_node_marks(None).unwrap().is_empty());
+        let clips = state
+            .marks
+            .list(&smart_library_core::marks::MarkFilter::default(), 20)
+            .unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].kind, "clip");
+        assert_eq!(clips[0].tags, vec!["摘录标签"]);
+
+        // Idempotent second run.
+        state.migrate_node_marks_to_props(None);
+        assert_eq!(
+            state
+                .folder(&lib)
+                .unwrap()
+                .dir_meta_own_dims("a.md")
+                .get("tags")
+                .cloned()
+                .unwrap_or_default(),
+            vec!["已有", "重复", "库中未迁标签", "旧文档标签"]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_node_marks_syncs_existing_index_and_snapshot() {
+        let root = make_tmp("migrate_node_marks_sync_index");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("rw_indexed");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.md"), "般若波罗蜜多心经正文").unwrap();
+        fs::write(
+            src.join(".meta.json"),
+            r#"{"list":[{"name":"a.md","id":"n6666666666666666"}]}"#,
+        )
+        .unwrap();
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "rw-idx".into(),
+            kind: "folder".into(),
+            title: "已建索引库".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Build initial index + FolderSnapshot before migration.
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let overlay = super::super::index_cmds::index_overlay(&state, &lib).unwrap();
+        let idx_dir = state.index_dir(&lib.id);
+        let docs = f.docs_with_properties(&files, Some(&overlay), |_| {});
+        let ver = f.fingerprint(&files);
+        smart_library_core::search::build_index(
+            &idx_dir,
+            serde_json::json!({"data_version": ver}),
+            files.len(),
+            docs,
+            &smart_library_core::props::Overlay::default(),
+            |_, _| {},
+        )
+        .unwrap();
+        let snap = super::super::index_cmds::folder_snapshot_map(&f, &files, &overlay);
+        super::super::index_cmds::save_folder_snapshot(&idx_dir, &snap);
+
+        // Insert a legacy `kind = 'node'` tag and run migration.
+        state
+            .marks
+            .set_node_tags_by_id(
+                &lib.id,
+                "n6666666666666666",
+                None,
+                "a.md",
+                "a",
+                &lib.title,
+                &["迁入索引标签".into()],
+            )
+            .unwrap();
+        state.migrate_node_marks_to_props(None);
+
+        // Newly migrated tag must be searchable immediately in the existing index.
+        let idx = smart_library_core::search::SearchIndex::open(&idx_dir).unwrap();
+        let res = idx
+            .search(&smart_library_core::search::SearchRequest {
+                query: "心经".into(),
+                mode: smart_library_core::search::MatchMode::Loose,
+                offset: 0,
+                limit: 10,
+                filters: vec![smart_library_core::search::Filter {
+                    root: "/tags".into(),
+                    values: vec!["迁入索引标签".into()],
+                }],
+                within: None,
+            })
+            .unwrap();
+        assert_eq!(res.total_volumes, 1);
+
+        // FolderSnapshot `.meta.json` stamp must be advanced (not reported as external edit).
+        let f2 = state.folder(&lib).unwrap();
+        let files2 = f2.files();
+        let overlay2 = super::super::index_cmds::index_overlay(&state, &lib).unwrap();
+        let cur_snap = super::super::index_cmds::folder_snapshot_map(&f2, &files2, &overlay2);
+        let saved_snap: super::super::index_cmds::FolderSnapshot =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("folder-snapshot.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_snap.metas, cur_snap.metas);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_node_marks_with_node_id_auto_migrate_on_recovery() {
+        let root = make_tmp("offline_node_marks_recovery");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("offline_rw");
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "offline-tags".into(),
+            kind: "folder".into(),
+            title: "离线标签库".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Legacy `kind = 'node'` row that ALREADY has a `node_id`.
+        state
+            .marks
+            .set_node_tags_by_id(
+                &lib.id,
+                "n7777777777777777",
+                None,
+                "a.md",
+                "A",
+                &lib.title,
+                &["离线旧标签".into()],
+            )
+            .unwrap();
+
+        // Startup migration runs while the library is offline -> queued for retry.
+        state.run_startup_node_id_migration();
+        state.migrate_node_marks_to_props(None);
+        assert_eq!(state.marks.list_node_marks(Some(&lib.id)).unwrap().len(), 1);
+        assert!(state
+            .pending_offline_migrations
+            .read()
+            .unwrap()
+            .contains(&lib.id));
+
+        // Library comes back online at runtime -> normal `state.library()` triggers migration.
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.md"), "# A\n").unwrap();
+        fs::write(
+            src.join(".meta.json"),
+            r#"{"list":[{"name":"a.md","id":"n7777777777777777"}]}"#,
+        )
+        .unwrap();
+
+        let _ = state.library(&lib.id).unwrap();
+        assert!(state.marks.list_node_marks(Some(&lib.id)).unwrap().is_empty());
+        let dims = state.folder(&lib).unwrap().dir_meta_own_dims("a.md");
+        assert_eq!(
+            dims.get("tags").cloned().unwrap_or_default(),
+            vec!["离线旧标签"]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sidecar_load_migrates_legacy_node_marks_and_updates_index() {
+        let root = make_tmp("sidecar_load_migrates_node_marks");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("rw_sidecar");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.md"), "金刚般若波罗蜜经正文").unwrap();
+        fs::write(
+            src.join(".meta.json"),
+            r#"{"list":[{"name":"a.md","id":"n8888888888888888"}]}"#,
+        )
+        .unwrap();
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "rw-sc".into(),
+            kind: "folder".into(),
+            title: "Sidecar库".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Build initial index before external sidecar import.
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let overlay = super::super::index_cmds::index_overlay(&state, &lib).unwrap();
+        let idx_dir = state.index_dir(&lib.id);
+        let docs = f.docs_with_properties(&files, Some(&overlay), |_| {});
+        let ver = f.fingerprint(&files);
+        smart_library_core::search::build_index(
+            &idx_dir,
+            serde_json::json!({"data_version": ver}),
+            files.len(),
+            docs,
+            &smart_library_core::props::Overlay::default(),
+            |_, _| {},
+        )
+        .unwrap();
+        super::super::index_cmds::save_folder_snapshot(
+            &idx_dir,
+            &super::super::index_cmds::folder_snapshot_map(&f, &files, &overlay),
+        );
+
+        // Simulate an external Git pull / sync bringing in a legacy sidecar with a `kind = 'node'` mark.
+        let legacy_marks = vec![smart_library_core::marks::Mark {
+            id: 1,
+            kind: "node".into(),
+            lib: lib.id.clone(),
+            node_id: "n8888888888888888".into(),
+            path: "a.md".into(),
+            book_id: None,
+            lb: None,
+            quote: String::new(),
+            note: String::new(),
+            doc_title: "a".into(),
+            lib_title: lib.title.clone(),
+            author: String::new(),
+            created: 100,
+            tags: vec!["旧Sidecar标签".into()],
+        }];
+        smart_library_core::sidecar::write(
+            &src,
+            &smart_library_core::sidecar::Sidecar {
+                props: Vec::new(),
+                marks: legacy_marks,
+            },
+        )
+        .unwrap();
+
+        state.sidecar_load(&lib).unwrap();
+
+        // Immediately migrated into `.meta.json`, cleared from `marks.db`, and searchable in index.
+        let dims = state.folder(&lib).unwrap().dir_meta_own_dims("a.md");
+        assert_eq!(
+            dims.get("tags").cloned().unwrap_or_default(),
+            vec!["旧Sidecar标签"]
+        );
+        assert!(state.marks.list_node_marks(Some(&lib.id)).unwrap().is_empty());
+
+        let idx = smart_library_core::search::SearchIndex::open(&idx_dir).unwrap();
+        let res = idx
+            .search(&smart_library_core::search::SearchRequest {
+                query: "金刚".into(),
+                mode: smart_library_core::search::MatchMode::Loose,
+                offset: 0,
+                limit: 10,
+                filters: vec![smart_library_core::search::Filter {
+                    root: "/tags".into(),
+                    values: vec!["旧Sidecar标签".into()],
+                }],
+                within: None,
+            })
+            .unwrap();
+        assert_eq!(res.total_volumes, 1);
+
+        // Deferred sync must also advance FolderSnapshot `.meta.json` stamp.
+        let f2 = state.folder(&lib).unwrap();
+        let files2 = f2.files();
+        let overlay2 = super::super::index_cmds::index_overlay(&state, &lib).unwrap();
+        let cur_snap = super::super::index_cmds::folder_snapshot_map(&f2, &files2, &overlay2);
+        let saved_snap: super::super::index_cmds::FolderSnapshot =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("folder-snapshot.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_snap.metas, cur_snap.metas);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_node_marks_defers_index_sync_while_building_and_retries_on_flush() {
+        let root = make_tmp("migrate_node_marks_defer_building");
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let src = root.join("rw_defer");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.md"), "妙法莲华经正文").unwrap();
+        fs::write(
+            src.join(".meta.json"),
+            r#"{"list":[{"name":"a.md","id":"n9999999999999999"}]}"#,
+        )
+        .unwrap();
+
+        let state = AppState::new(cfg, data);
+        let lib = Library {
+            id: "rw-defer".into(),
+            kind: "folder".into(),
+            title: "延迟同步库".into(),
+            source: src.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let overlay = super::super::index_cmds::index_overlay(&state, &lib).unwrap();
+        let idx_dir = state.index_dir(&lib.id);
+        let docs = f.docs_with_properties(&files, Some(&overlay), |_| {});
+        let ver = f.fingerprint(&files);
+        smart_library_core::search::build_index(
+            &idx_dir,
+            serde_json::json!({"data_version": ver}),
+            files.len(),
+            docs,
+            &smart_library_core::props::Overlay::default(),
+            |_, _| {},
+        )
+        .unwrap();
+        super::super::index_cmds::save_folder_snapshot(
+            &idx_dir,
+            &super::super::index_cmds::folder_snapshot_map(&f, &files, &overlay),
+        );
+
+        state
+            .marks
+            .set_node_tags_by_id(
+                &lib.id,
+                "n9999999999999999",
+                None,
+                "a.md",
+                "a",
+                &lib.title,
+                &["构建后补刷标签".into()],
+            )
+            .unwrap();
+
+        // Simulate an in-flight index build while migration runs.
+        state.building.lock().unwrap().insert(lib.id.clone());
+        state.migrate_node_marks_to_props(None);
+
+        // Migration wrote `.meta.json` and queued the target for deferred index sync.
+        assert!(state.marks.list_node_marks(Some(&lib.id)).unwrap().is_empty());
+        assert_eq!(
+            state
+                .pending_prop_index_sync
+                .lock()
+                .unwrap()
+                .get(&lib.id)
+                .map(|v| v.targets.len())
+                .unwrap_or(0),
+            1
+        );
+
+        // Once the build finishes and flushes pending syncs, the tag becomes searchable.
+        state.building.lock().unwrap().remove(&lib.id);
+        super::super::index_cmds::flush_pending_prop_index_sync(&state, &lib.id);
+        assert!(state
+            .pending_prop_index_sync
+            .lock()
+            .unwrap()
+            .get(&lib.id)
+            .is_none());
+
+        let idx = smart_library_core::search::SearchIndex::open(&idx_dir).unwrap();
+        let res = idx
+            .search(&smart_library_core::search::SearchRequest {
+                query: "莲华".into(),
+                mode: smart_library_core::search::MatchMode::Loose,
+                offset: 0,
+                limit: 10,
+                filters: vec![smart_library_core::search::Filter {
+                    root: "/tags".into(),
+                    values: vec!["构建后补刷标签".into()],
+                }],
+                within: None,
+            })
+            .unwrap();
+        assert_eq!(res.total_volumes, 1);
+
+        // Deferred sync must also advance FolderSnapshot `.meta.json` stamp.
+        let f2 = state.folder(&lib).unwrap();
+        let files2 = f2.files();
+        let overlay2 = super::super::index_cmds::index_overlay(&state, &lib).unwrap();
+        let cur_snap = super::super::index_cmds::folder_snapshot_map(&f2, &files2, &overlay2);
+        let saved_snap: super::super::index_cmds::FolderSnapshot =
+            serde_json::from_str(&fs::read_to_string(idx_dir.join("folder-snapshot.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_snap.metas, cur_snap.metas);
 
         let _ = fs::remove_dir_all(&root);
     }

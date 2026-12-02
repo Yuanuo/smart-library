@@ -16,9 +16,8 @@
     [null, "全部"],
     ["clip", "收藏"],
     ["bookmark", "书签"],
-    ["node", "标签"],
   ];
-  const KIND_LABEL = { clip: "收藏", bookmark: "书签", node: "标签" };
+  const KIND_LABEL = { clip: "收藏", bookmark: "书签" };
 
   let kind = $state(null);
   let thisDoc = $state(false);
@@ -152,7 +151,7 @@
             </span>
           </li>
         {:else}
-          <li class="empty muted">{filter || tag || kind || thisDoc ? "没有匹配的记录。" : "还没有收藏、书签或标签。在阅读器里选中文字点右键可以添加。"}</li>
+          <li class="empty muted">{filter || tag || kind || thisDoc ? "没有匹配的记录。" : "还没有收藏或书签。在阅读器里选中文字点右键可以添加。"}</li>
         {/each}
       </ul>
     </div>
@@ -161,14 +160,14 @@
 
 {#if editing}
   <TagDialog
-    heading={editing.kind === "node" ? `标签：${editing.parent_title ? `${editing.parent_title} - ${editing.doc_title}` : editing.doc_title}` : "编辑"}
+    heading="编辑"
     subtitle={`${editing.parent_title ? `${editing.parent_title} - ${editing.doc_title}` : editing.doc_title} · ${editing.lib_title}`}
     quote={editing.quote}
-    withNote={editing.kind !== "node"}
+    withNote={true}
     tags={editing.tags.join(", ")}
     note={editing.note}
     onok={async (t, n) => {
-      await api.markUpdate(editing.id, editing.kind === "node" ? null : n, t);
+      await api.markUpdate(editing.id, n, t);
       await load();
     }}
     onclose={() => (editing = null)} />

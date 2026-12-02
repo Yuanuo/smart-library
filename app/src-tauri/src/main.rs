@@ -212,8 +212,6 @@ fn main() {
             commands::props_get,
             commands::props_values,
             commands::props_set,
-            commands::node_tags_get,
-            commands::node_tags_set,
             commands::cite_text,
             commands::recent_touch,
             commands::recent_bump,

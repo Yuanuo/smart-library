@@ -8,7 +8,6 @@
   let {
     heading, nodePath = "", subtitle = "", quote = "", withNote = false,
     tags = "", note = "", okLabel = "保存", loading = false,
-    // Personal bookmarks are called 标签; the search facet is called Tags.
     label = "标签（用逗号分隔）", knownLabel = "已有的标签", knownTags = null,
     onok, onclose,
   } = $props();
@@ -21,10 +20,13 @@
   });
   // svelte-ignore state_referenced_locally
   let noteText = $state(note);
-  // knownTags: suggestions supplied by the caller (the search Tags facet);
-  // null loads the personal bookmark tags already in use.
+  // knownTags: suggestions supplied by the caller (e.g. library document tags);
+  // null loads the personal collection/bookmark tags already in use.
   // svelte-ignore state_referenced_locally
   let known = $state(knownTags ?? []);
+  $effect(() => {
+    if (knownTags !== null) known = knownTags;
+  });
   let input = $state();
   let busy = $state(false);
   let error = $state("");

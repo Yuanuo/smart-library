@@ -427,10 +427,7 @@
           },
         };
       } else if (a.type === "tag") {
-        const l = libraries.find((x) => x.id === v.lib);
-        const bookId = v.book_id ?? null;
-        const nodePath = libPanel?.nodePath(v.lib, { bookId, path: v.path }) || [l?.title, docTitle(v)].filter(Boolean).join("/");
-        await tagNode(v.lib, bookId, v.path, docTitle(v), nodePath);
+        openDocTagsOf({ lib: v.lib, bookId: v.book_id ?? null, path: v.path, title: docTitle(v) });
       } else if (a.type === "props") {
         openPropsOf({ lib: v.lib, bookId: v.book_id ?? null, path: v.path, title: docTitle(v) });
       }
@@ -439,32 +436,18 @@
     }
   }
 
-  /** Personal bookmark 标签 of a whole book / article. */
-  async function tagNode(lib, bookId, path, title, nodePath = "") {
-    const seq = ++tagDlgSeq;
-    const current = await api.nodeTagsGet(lib, bookId, path);
-    if (seq !== tagDlgSeq) return;
-    tagDlg = {
-      heading: `标签：${title}`,
-      nodePath,
-      subtitle: "个人收藏标签。",
-      tags: current.join(", "),
-      onok: async (tags) => {
-        await api.nodeTagsSet(lib, bookId, path, title, tags);
-        notice = tags.trim() ? "标签已保存。" : "已清除标签。";
-        ping();
-      },
-    };
-  }
-
   let propsDlg = $state(null); // { lib, libTitle, bookId, path, title, nodePath }
-  function openPropsOf(c) {
+  function docMetaTarget(c) {
     const l = libraries.find((x) => x.id === c.lib);
-    if (!l) return;
+    if (!l) return null;
     const bookId = l.kind === "cbeta" ? c.bookId : null;
     const path = l.kind === "cbeta" ? "" : c.path;
     const nodePath = libPanel?.nodePath(l.id, { bookId, path }) || [l.title, c.title].filter(Boolean).join("/");
-    propsDlg = { lib: l.id, libTitle: l.title, bookId, path, title: c.title, nodePath };
+    return { lib: l.id, libTitle: l.title, bookId, path, title: c.title, nodePath };
+  }
+  function openPropsOf(c) {
+    const t = docMetaTarget(c);
+    if (t) propsDlg = t;
   }
   /** The properties dialog of a node: CBETA the whole book; the others the article / file / folder / note. */
   /** Where a tree node's properties live: CBETA books by book id, everything else by path. */
@@ -482,28 +465,29 @@
     if (t) propsDlg = t;
   }
 
-  /** Quick edit of the document-level search Tags. */
-  function tagPropsFromTree(l, node, treeKey = "", nodePath = "") {
-    const t = propsTarget(l, node, treeKey, nodePath);
+  /** Unified editor for document-level tags (stored in props / .meta.json and indexed for search). */
+  function openDocTags(t) {
     if (!t) return;
     const seq = ++tagDlgSeq;
-    // Open at once; the current values come from props_get, which is fast.
     tagDlg = {
-      heading: `Tags：${t.title}`,
+      heading: `标签：${t.title}`,
       nodePath: t.nodePath,
-      subtitle: "文档级 Tags，用于全文搜索筛选（可多个）。",
-      label: "Tags（用逗号分隔）",
-      knownLabel: "已有的 Tags",
+      subtitle: "文档标签，用于全文搜索筛选（可多个）。",
       knownTags: [],
       tags: "",
       loading: true,
       onok: async () => {},
     };
-    api.propsGet(t.lib, t.bookId, t.path).then((r) => {
+    Promise.all([
+      api.propsGet(t.lib, t.bookId, t.path),
+      api.propsValues(t.lib).catch(() => ({})),
+    ]).then(([r, vals]) => {
       if (seq !== tagDlgSeq || !tagDlg) return;
       const current = r.own.tags ?? r.derived.tags ?? [];
+      const known = (vals?.tags ?? []).slice(0, 40).map((tag) => ({ tag }));
       tagDlg = {
         ...tagDlg,
+        knownTags: known,
         tags: current.join(", "),
         loading: false,
         onok: async (text) => {
@@ -511,7 +495,7 @@
           // keep every other own dimension (and index_content); aliases stay as they are
           const dims = { ...r.own, tags };
           await api.propsSet(t.lib, t.bookId, t.path, dims, null);
-          notice = tags.length ? "Tags 已保存。" : "已清除 Tags。";
+          notice = tags.length ? "标签已保存。" : "已清除标签。";
           ping();
         },
       };
@@ -522,14 +506,14 @@
     });
   }
 
-  function tagFromTree(l, node, nodePath = "") {
-    // CBETA: the whole book; the others: the article / file / folder / note
-    if (l.kind === "cbeta") {
-      if (!node.book_id) return;
-      tagNode(l.id, node.book_id, "", node.title, nodePath).catch((e) => (error = String(e)));
-    } else {
-      tagNode(l.id, null, node.path ?? node.rel, node.title, nodePath).catch((e) => (error = String(e)));
-    }
+  function openDocTagsOf(c) {
+    const t = docMetaTarget(c);
+    if (t) openDocTags(t);
+  }
+
+  function openDocTagsFromTree(l, node, treeKey = "", nodePath = "") {
+    const t = propsTarget(l, node, treeKey, nodePath);
+    if (t) openDocTags(t);
   }
 
   /** Open a mark: at its place, the quote highlighted. */
@@ -1438,8 +1422,7 @@
             onlocalgit={(l) => (localGitDlg = l)}
             ongitstatus={(fetch) => checkGitStatus(fetch, false)}
             onsearchfrom={searchFrom}
-            ontag={tagFromTree}
-            ontagprops={tagPropsFromTree}
+            ondoctags={openDocTagsFromTree}
             onprops={propsFromTree}
             oncopy={copyPath}
             onexport={(lib, sel, label, name, nodePath = "") => (exportDlg = { lib, sel, label, name, nodePath })}

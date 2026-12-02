@@ -290,10 +290,10 @@ pub fn tool_definitions_for(allow_write: bool) -> Vec<Value> {
                     "lib": { "type": "string", "description": "知识库 id" },
                     "path": { "type": "string", "description": "文档路径或笔记 id" },
                     "book_id": { "type": "string", "description": "可选，CBETA 书号" },
-                    "doc_title": { "type": "string", "description": "文档标题" },
+                    "doc_title": { "type": "string", "description": "可选，文档标题" },
                     "tags": { "type": "string", "description": "标签列表字符串，如 \"禅宗, 笔记\"" }
                 },
-                "required": ["lib", "path", "doc_title", "tags"]
+                "required": ["lib", "path", "tags"]
             }
         }),
         json!({
@@ -451,6 +451,69 @@ fn trim_tree_value(v: Value, budget: &mut usize) -> Value {
             Value::Object(map)
         }
         other => other,
+    }
+}
+
+fn resolve_doc_tag_target(
+    state: &AppState,
+    lib: &str,
+    book_id: Option<String>,
+    path: &str,
+    node_id: Option<&str>,
+) -> Result<(Option<String>, String), String> {
+    let l = state.library(lib)?;
+    if l.kind == "cbeta" {
+        if path.starts_with("@nav/") {
+            return Ok((None, path.to_string()));
+        }
+        let resolved_book = book_id
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                node_id
+                    .and_then(|nid| state.resolve_from_node_id(&l.id, nid))
+                    .and_then(|t| t.book_id)
+            })
+            .or_else(|| {
+                smart_library_core::toc::parse_volume_path(path)
+                    .map(|v| format!("{}{}", v.canon, v.number))
+            })
+            .or_else(|| {
+                smart_library_core::node_id::cbeta_volume_path(path)
+                    .and_then(|xml| smart_library_core::toc::parse_volume_path(&xml))
+                    .map(|v| format!("{}{}", v.canon, v.number))
+            })
+            .or_else(|| {
+                let p = path.trim();
+                if !p.is_empty() && !p.contains('/') && !p.contains('\\') {
+                    state
+                        .bookcase_of(&l)
+                        .ok()
+                        .filter(|bc| bc.book(p).is_some())
+                        .map(|_| p.to_string())
+                } else {
+                    None
+                }
+            });
+        match resolved_book {
+            Some(b) => Ok((Some(b), String::new())),
+            None => Err(
+                "CBETA 知识库无法从当前参数解析出书号（book_id），请提供 book_id 或有效的卷路径"
+                    .into(),
+            ),
+        }
+    } else {
+        let p = if !path.is_empty() {
+            path.to_string()
+        } else {
+            node_id
+                .and_then(|nid| state.resolve_from_node_id(&l.id, nid))
+                .map(|t| t.path)
+                .unwrap_or_default()
+        };
+        if p.is_empty() {
+            return Err("无法解析目标文档路径".into());
+        }
+        Ok((None, p))
     }
 }
 
@@ -797,12 +860,17 @@ pub async fn exec_tool_with_policy(
             }
             let path = arg_nonempty(&args, "path").unwrap_or_default();
             let node_id = arg_nonempty(&args, "node_id");
-            if path.is_empty() && node_id.is_none() {
-                return err_res("缺少必填参数 path 或 node_id");
-            }
             let book_id = arg_nonempty(&args, "book_id");
-            match commands::node_tags_get(lib, book_id, path, node_id, state).await {
-                Ok(tags) => ok_json(json!({ "tags": tags })),
+            if path.is_empty() && node_id.is_none() && book_id.is_none() {
+                return err_res("缺少必填参数 path、book_id 或 node_id");
+            }
+            let (norm_book, norm_path) =
+                match resolve_doc_tag_target(&state, &lib, book_id, &path, node_id.as_deref()) {
+                    Ok(t) => t,
+                    Err(e) => return err_res(e),
+                };
+            match commands::props_get(lib, norm_book, norm_path, state).await {
+                Ok(dto) => ok_json(json!({ "tags": dto.tags })),
                 Err(e) => err_res(e),
             }
         }
@@ -847,14 +915,29 @@ pub async fn exec_tool_with_policy(
             }
             let path = arg_nonempty(&args, "path").unwrap_or_default();
             let node_id = arg_nonempty(&args, "node_id");
-            if path.is_empty() && node_id.is_none() {
-                return err_res("缺少必填参数 path 或 node_id");
-            }
-            let doc_title = arg_nonempty(&args, "doc_title").unwrap_or_else(|| if !path.is_empty() { path.clone() } else { node_id.clone().unwrap_or_default() });
-            let tags = arg_str(&args, "tags").unwrap_or("").to_string();
             let book_id = arg_nonempty(&args, "book_id");
-            match commands::node_tags_set(lib.clone(), book_id, path.clone(), node_id, doc_title, tags.clone(), state).await {
-                Ok(()) => ok_mutated(json!({ "ok": true, "lib": lib, "path": path, "tags": tags }), lib, Some(path)),
+            if path.is_empty() && node_id.is_none() && book_id.is_none() {
+                return err_res("缺少必填参数 path、book_id 或 node_id");
+            }
+            let tags_raw = arg_str(&args, "tags").unwrap_or("").to_string();
+            let (norm_book, norm_path) =
+                match resolve_doc_tag_target(&state, &lib, book_id, &path, node_id.as_deref()) {
+                    Ok(t) => t,
+                    Err(e) => return err_res(e),
+                };
+            let current = match commands::props_get(lib.clone(), norm_book.clone(), norm_path.clone(), state.clone()).await {
+                Ok(dto) => dto,
+                Err(e) => return err_res(e),
+            };
+            let parsed = smart_library_core::marks::parse_tags(&tags_raw);
+            let mut dims = current.own;
+            dims.insert("tags".to_string(), parsed.clone());
+            match commands::props_set(lib.clone(), norm_book, norm_path.clone(), dims, None, app.clone(), state).await {
+                Ok(_) => ok_mutated(
+                    json!({ "ok": true, "lib": lib, "path": norm_path, "tags": parsed }),
+                    lib,
+                    Some(norm_path),
+                ),
                 Err(e) => err_res(e),
             }
         }
@@ -1158,5 +1241,48 @@ pub async fn exec_tool_with_policy(
         }
 
         _ => err_res(format!("未知工具：{}", name)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::Library;
+
+    #[test]
+    fn resolve_doc_tag_target_cbeta_extracts_book_id_and_rejects_unresolvable_path() {
+        let root = std::env::temp_dir().join(format!("sl_ai_cbeta_tag_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = AppState::new(root.join("cfg"), root.join("data"));
+        state.libraries.write().unwrap().push(Library {
+            id: "cbeta".into(),
+            kind: "cbeta".into(),
+            title: "CBETA".into(),
+            source: root.join("cbeta_src").to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+
+        // Volume XML path without explicit book_id resolves to its book_id (not root).
+        let (b, p) = resolve_doc_tag_target(
+            &state,
+            "cbeta",
+            None,
+            "XML/T/T09/T09n0262_001.xml",
+            None,
+        )
+        .unwrap();
+        assert_eq!(b.as_deref(), Some("T0262"));
+        assert_eq!(p, "");
+
+        // Volume node_id string in `path` also resolves to its book_id.
+        let (b2, p2) =
+            resolve_doc_tag_target(&state, "cbeta", None, "T09n0262_001", None).unwrap();
+        assert_eq!(b2.as_deref(), Some("T0262"));
+        assert_eq!(p2, "");
+
+        // Unresolvable path without book_id must error instead of falling back to root (None, "").
+        assert!(resolve_doc_tag_target(&state, "cbeta", None, "unknown/page.htm", None).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -24,7 +24,7 @@
   import { matchesShortcut, formatShortcut, formatCombo } from "./shortcuts.js";
   import { IS_MAC, IS_WIN } from "./platform.js";
 
-  let { libraries, progress, titles = {}, gitStatus = {}, gitUpdating = {}, onopen, onbind, onrebind, onrelink, onunbind, onindex, onindexdialog, onupdate = null, onlocalgit = null, ongitstatus = null, onsearchfrom, ontag, ontagprops, onprops, oncopy, onexport, onimport, onlibs = null, onnotice = null, onerror = null } = $props();
+  let { libraries, progress, titles = {}, gitStatus = {}, gitUpdating = {}, onopen, onbind, onrebind, onrelink, onunbind, onindex, onindexdialog, onupdate = null, onlocalgit = null, ongitstatus = null, onsearchfrom, ondoctags, onprops, oncopy, onexport, onimport, onlibs = null, onnotice = null, onerror = null } = $props();
 
   // what was ever opened, per library: shown in green (not "finished", only "opened")
   let seen = $state({}); // lib id -> { books: Set, paths: Set }
@@ -1022,7 +1022,7 @@
         ? [
             { label: "属性…", action: () => onprops(l, node, key, pathOf(l.id, key)) },
             ...(node.book_id || node.path || node.rel
-              ? [{ label: "Tags…", action: () => ontagprops(l, node, key, pathOf(l.id, key)) }]
+              ? [{ label: "标签…", action: () => ondoctags(l, node, key, pathOf(l.id, key)) }]
               : []),
           ]
         : [];

@@ -76,10 +76,6 @@ export const markUpdate = (id, note = null, tags = null) => invoke("mark_update"
 export const markDelete = (id) => invoke("mark_delete", { id });
 export const markList = (f = {}) => invoke("mark_list", f);
 export const markTags = () => invoke("mark_tags");
-export const nodeTagsGet = (lib, bookId, path, nodeId = null) =>
-  invoke("node_tags_get", { lib, bookId, path, nodeId });
-export const nodeTagsSet = (lib, bookId, path, docTitle, tags, nodeId = null) =>
-  invoke("node_tags_set", { lib, bookId, path, nodeId, docTitle, tags });
 export const propsGet = (lib, bookId, path) => invoke("props_get", { lib, bookId, path });
 export const propsValues = (lib) => invoke("props_values", { lib });
 export const propsSet = (lib, bookId, path, dims, aliases = null) => invoke("props_set", { lib, bookId, path, dims, aliases });

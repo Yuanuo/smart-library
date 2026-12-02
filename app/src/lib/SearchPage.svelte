@@ -33,7 +33,7 @@
     ["/person", "人物"],
     ["/canon", "文集"],
     ["/kind", "典类"],
-    ["/tags", "Tags"],
+    ["/tags", "标签"],
   ];
 
   let result = $state(null);

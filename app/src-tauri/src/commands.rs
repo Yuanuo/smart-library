@@ -94,6 +94,12 @@ pub struct WindowState {
 
 type ZimEntry = (String, Arc<Mutex<smart_library_core::zim::Zim>>);
 
+#[derive(Default)]
+pub(crate) struct PendingPropIndexSync {
+    pub(crate) targets: Vec<(Option<String>, String)>,
+    pub(crate) pre_meta_stamps: HashMap<String, Option<(u64, u64)>>,
+}
+
 pub struct AppState {
     config_dir: PathBuf,
     data_dir: PathBuf,
@@ -101,7 +107,7 @@ pub struct AppState {
     window_file: PathBuf,
     window_state: Mutex<Option<WindowState>>,
     settings_lock: Mutex<()>,
-    libraries: RwLock<Vec<Library>>,
+    pub(crate) libraries: RwLock<Vec<Library>>,
     sources: RwLock<HashMap<String, Arc<Bookcase>>>,
     html: RwLock<HashMap<String, Arc<HtmlTree>>>,
     folders: RwLock<HashMap<String, Arc<FolderLibrary>>>,
@@ -109,6 +115,9 @@ pub struct AppState {
     virtual_trees: RwLock<HashMap<String, smart_library_core::node_id::VirtualTree>>,
     cbeta_nav_ids: RwLock<HashMap<String, Arc<smart_library_core::node_id::NavIdMap>>>,
     pending_offline_migrations: RwLock<HashSet<String>>,
+    /// Migrated document-tag targets whose index sync was deferred (e.g. while
+    /// an index build was already running or after a transient sync failure).
+    pub(crate) pending_prop_index_sync: Mutex<HashMap<String, PendingPropIndexSync>>,
     zims: RwLock<HashMap<String, ZimEntry>>,
     notes: RwLock<HashMap<String, Arc<NotesStore>>>,
     /// read-write folder libraries: the stamp of each open file as last read or
@@ -204,6 +213,7 @@ impl AppState {
             virtual_trees: RwLock::new(HashMap::new()),
             cbeta_nav_ids: RwLock::new(HashMap::new()),
             pending_offline_migrations: RwLock::new(HashSet::new()),
+            pending_prop_index_sync: Mutex::new(HashMap::new()),
             zims: RwLock::new(HashMap::new()),
             notes: RwLock::new(HashMap::new()),
             stamps: Mutex::new(HashMap::new()),
@@ -255,6 +265,7 @@ impl AppState {
                 }
             }
             state.run_startup_node_id_migration();
+            state.migrate_node_marks_to_props(None);
         }
         state
     }
@@ -337,7 +348,7 @@ impl AppState {
         Ok(bc)
     }
 
-    fn bookcase_of(&self, lib: &Library) -> Result<Arc<Bookcase>, String> {
+    pub(crate) fn bookcase_of(&self, lib: &Library) -> Result<Arc<Bookcase>, String> {
         self.source(&lib.source)
     }
 
@@ -639,6 +650,9 @@ impl AppState {
         let marks: Vec<_> = sc.marks.into_iter().map(|mut m| { m.lib_title = l.title.clone(); m }).collect();
         self.marks.replace_lib(&l.id, &marks)?;
         self.note_sidecar(l);
+        // Immediately migrate any legacy `kind = 'node'` marks imported from an
+        // older sidecar into `.meta.json` / `props.db` and sync the search index.
+        self.migrate_node_marks_to_props(Some(&l.id));
         Ok(())
     }
 
@@ -2853,16 +2867,12 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
             return Err(e);
         }
     };
-    // the node tags are in the snapshot too: drop the old records, so a restore
-    // under a new id does not leave a second (dangling) tag behind
-    for id in &gone {
-        let _ = state.marks.set_node_tags(&lib, None, id, "", "", &[]);
-    }
     let _ = state.props.remove_nodes(&lib, &gone);
     Ok(n)
 }
 
-/// The properties, tags and other names of every note in a deleted subtree.
+/// The properties and other names of every note in a deleted subtree.
+/// Document tags live in `props` (`dims["tags"]`).
 fn collect_deleted_meta(
     state: &AppState,
     lib: &str,
@@ -2872,9 +2882,8 @@ fn collect_deleted_meta(
     let path = node.id.to_string();
     let props = state.props.get(lib, None, &path)?;
     let aliases = state.props.aliases(lib, None, &path)?;
-    let tags = state.marks.node_tags(lib, None, &path)?;
-    if !props.is_empty() || !aliases.is_empty() || !tags.is_empty() {
-        out.push(notes::DeletedMeta { id: node.id, props, aliases, tags });
+    if !props.is_empty() || !aliases.is_empty() {
+        out.push(notes::DeletedMeta { id: node.id, props, aliases, tags: Vec::new() });
     }
     for c in &node.children {
         collect_deleted_meta(state, lib, c, out)?;
@@ -2948,24 +2957,28 @@ pub async fn restore_deleted_note(lib: String, id: i64, state: State<'_, AppStat
         false
     };
     let (root, made, created) = store.restore_deleted(&tree)?;
-    // properties, tags and other names go back onto the notes (under their new ids)
+    // properties and other names go back onto the notes (under their new ids);
+    // legacy snapshots that stored document tags separately in `m.tags` are
+    // merged into `props["tags"]`.
     if !tree.meta.is_empty() {
         let ids: std::collections::HashMap<i64, i64> = made.iter().copied().collect();
-        let lib_title = state.library(&lib)?.title;
         for m in &tree.meta {
             let Some(&nid) = ids.get(&m.id) else { continue };
             let path = nid.to_string();
-            if !m.props.is_empty() {
-                state.props.set(&lib, None, &path, &m.props)?;
+            let mut merged_props = m.props.clone();
+            if !m.tags.is_empty() {
+                let entry = merged_props.entry("tags".to_string()).or_default();
+                for t in &m.tags {
+                    if !t.is_empty() && !entry.iter().any(|x| x == t) {
+                        entry.push(t.clone());
+                    }
+                }
+            }
+            if !merged_props.is_empty() {
+                state.props.set(&lib, None, &path, &merged_props)?;
             }
             if !m.aliases.is_empty() {
                 state.props.set_aliases(&lib, None, &path, &m.aliases)?;
-            }
-            if !m.tags.is_empty() {
-                let title = store.get(nid)?.map(|n| n.title).unwrap_or_default();
-                state
-                    .marks
-                    .set_node_tags_by_id(&lib, &path, None, &path, &title, &lib_title, &m.tags)?;
             }
         }
     }
@@ -6192,74 +6205,15 @@ pub async fn mark_tags(state: State<'_, AppState>) -> Result<Vec<TagCountDto>, S
     Ok(state.marks.tags()?.into_iter().map(|(tag, count)| TagCountDto { tag, count }).collect())
 }
 
-#[tauri::command]
-pub async fn node_tags_get(
-    lib: String,
-    book_id: Option<String>,
-    path: String,
-    node_id: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<Vec<String>, String> {
-    let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
-    let nid = node_id
-        .filter(|s| !s.is_empty())
-        .or_else(|| state.resolve_to_node_id(&lib, book_id.as_deref(), &path));
-    if let Some(nid) = nid {
-        let by_id = state.marks.node_tags_by_id(&lib, &nid)?;
-        if !by_id.is_empty() {
-            return Ok(by_id);
-        }
-    }
-    state.marks.node_tags(&lib, book_id.as_deref(), &path)
-}
-
-#[tauri::command]
-pub async fn node_tags_set(
-    lib: String,
-    book_id: Option<String>,
-    path: String,
-    node_id: Option<String>,
-    doc_title: String,
-    tags: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let resolved = state.library(&lib)?;
-    let nid = node_id
-        .filter(|s| !s.is_empty())
-        .or_else(|| state.resolve_to_node_id(&resolved.id, book_id.as_deref(), &path))
-        .unwrap_or_default();
-    let live_path = if !path.is_empty() {
-        path
-    } else if !nid.is_empty() {
-        state
-            .resolve_from_node_id(&resolved.id, &nid)
-            .map(|t| t.path)
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    state.marks.set_node_tags_by_id(
-        &resolved.id,
-        &nid,
-        book_id.as_deref(),
-        &live_path,
-        &doc_title,
-        &resolved.title,
-        &parse_tags(&tags),
-    )?;
-    state.sidecar_sync(&resolved.id);
-    Ok(())
-}
-
 // ------------------------------------------------------------ properties
 
 #[derive(Serialize)]
 pub struct PropsDto {
     /// what the user set on this node (a dimension with an empty list: set to nothing)
-    own: Dims,
+    pub(crate) own: Dims,
     /// what the data itself gives (before the user's properties)
-    derived: Dims,
-    tags: Vec<String>,
+    pub(crate) derived: Dims,
+    pub(crate) tags: Vec<String>,
     /// other names (found by the title quick search)
     aliases: Vec<String>,
     /// a folder library node's own ID from `.meta.json` (None for other
@@ -6367,11 +6321,11 @@ pub async fn props_get(lib: String, book_id: Option<String>, path: String, state
     for (k, v) in state.props.get(&l.id, book_id.as_deref(), &path)? {
         own.entry(k).or_insert(v);
     }
-    let tags = node_id
-        .as_deref()
-        .and_then(|nid| state.marks.node_tags_by_id(&l.id, nid).ok())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| state.marks.node_tags(&l.id, book_id.as_deref(), &path).unwrap_or_default());
+    let tags = own
+        .get("tags")
+        .or_else(|| derived.get("tags"))
+        .cloned()
+        .unwrap_or_default();
     let mut aliases = state.folder_node_aliases(&l, book_id.as_deref(), &path);
     if aliases.is_empty() {
         if let Some(nid) = node_id.as_deref() {
