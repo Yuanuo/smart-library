@@ -12,14 +12,14 @@
   import { matchesShortcut, formatShortcut, tagTooltip } from "./shortcuts.js";
   import { settings } from "./settings.svelte.js";
 
-  let { vol, title = vol.title, lib, path, readonly = false, onsaved = null, onjump = null, onexternal = null, onlocate = null, ontag = null, onprops = null, onai = null, extra = null, tabMenuItems = null } = $props();
+  let { vol, title = vol.title, lib, path, readonly = false, onsaved = null, ondiscard = null, onjump = null, onexternal = null, onlocate = null, ontag = null, onprops = null, onai = null, extra = null, tabMenuItems = null } = $props();
 
   let el = $state();
   let mind = null;
   let mindReady = $state(false);
   let MindElixirClass = null;
   let timer = null;
-  let dirty = false;
+  let dirty = $state(false);
   let gone = false;
   let status = $state("");
   let error = $state("");
@@ -445,6 +445,13 @@
       save();
     }
   }
+  function discardAndReload() {
+    clearTimeout(timer);
+    dirty = false;
+    error = "";
+    status = "";
+    ondiscard?.();
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -462,7 +469,14 @@
     {/if}
     <span class="muted status">{status}</span>
   </div>
-  {#if error}<p class="error">{error}</p>{/if}
+  {#if error}
+    <div class="error-bar">
+      <span class="error">{error}</span>
+      {#if !readonly && dirty && ondiscard}
+        <button type="button" class="tool-btn" onclick={discardAndReload}>放弃本地修改并重新载入</button>
+      {/if}
+    </div>
+  {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="map" bind:this={el} onclickcapture={click}></div>
 </div>
@@ -476,5 +490,6 @@
   .hint { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .status { flex-shrink: 0; white-space: nowrap; }
   .map { flex: 1; min-height: 0; position: relative; }
-  .error { color: var(--hl); padding: 4px 12px; margin: 0; }
+  .error-bar { display: flex; align-items: center; gap: 8px; padding: 4px 12px; }
+  .error { color: var(--hl); margin: 0; flex: 1; }
 </style>

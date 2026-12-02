@@ -524,6 +524,7 @@
           title={p.retitled ?? vol.title}
           readonly={!vol.writable}
           onsaved={(s) => s && (loadedStamp = s)}
+          ondiscard={() => { loadedStamp = null; p.reload = (p.reload ?? 0) + 1; }}
           {onlocate}
           {tabMenuItems}
           ontag={onaction ? () => onaction({ type: "tag", vol }) : null}
@@ -549,6 +550,7 @@
           title={p.retitled ?? vol.title}
           readonly={!vol.writable}
           onsaved={(s) => s && (loadedStamp = s)}
+          ondiscard={() => { loadedStamp = null; p.reload = (p.reload ?? 0) + 1; }}
           {onlocate}
           {tabMenuItems}
           ontag={onaction ? () => onaction({ type: "tag", vol }) : null}

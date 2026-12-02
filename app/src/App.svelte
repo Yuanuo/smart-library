@@ -955,6 +955,12 @@
     };
   });
 
+  let sideAiPanel = $state(null);
+  $effect(() => {
+    workspace.registerSideAiPanel(sideAiPanel);
+    return () => workspace.registerSideAiPanel(null);
+  });
+
   $effect(() => {
     workspace.setLibraries(libraries);
     workspace.setStartState({
@@ -1449,6 +1455,7 @@
         ondblclick={() => (aiWidth = 380)} title="拖动调整宽度，双击还原"></div>
       <div class="ai-dock" style="width: {aiWidth}px">
         <AiPanel
+          bind:this={sideAiPanel}
           scopeKind="unified"
           doc={workspace.ws.activeDoc}
           searchContext={workspace.ws.activeSearch}

@@ -266,6 +266,7 @@
   });
 
   let sessionEpoch = 0;
+  let dirtySession = false;
 
   async function loadLatestDocSession(lib, path) {
     const reqEpoch = sessionEpoch;
@@ -275,6 +276,7 @@
       if (s) applyLoadedSession(s);
       else {
         sessionEpoch += 1;
+        dirtySession = false;
         sessionId = null;
         messages = [];
         refs = [];
@@ -284,6 +286,7 @@
 
   function applyLoadedSession(s) {
     sessionEpoch += 1;
+    dirtySession = false;
     sessionId = s.id;
     sessionTitle = s.title || "";
     customTitled = !!s.title;
@@ -335,6 +338,7 @@
       // created another conversation while this save IPC was in flight.
       if (epoch !== sessionEpoch) return;
       sessionId = id;
+      dirtySession = false;
       if (!sessionTitle) sessionTitle = cleanTitle;
       onSessionChange?.({ sessionId: id, title: cleanTitle });
     } catch (e) {
@@ -348,8 +352,11 @@
 
   /** Save the current conversation before the panel is unmounted for a new window. */
   async function popOutToWindow() {
-    if (busy) stopStream();
-    await persistSession();
+    try {
+      await flushBeforeClose();
+    } catch {
+      return;
+    }
     await onPopout?.();
   }
 
@@ -366,6 +373,7 @@
   function newSession() {
     if (busy) stopStream();
     sessionEpoch += 1;
+    dirtySession = false;
     sessionId = null;
     sessionTitle = "";
     customTitled = false;
@@ -681,12 +689,19 @@
   });
 
   export async function flushBeforeClose() {
-    if (busy) stopStream({ persist: false });
+    if (busy) {
+      dirtySession = true;
+      stopStream({ persist: false });
+    }
+    if (!dirtySession || !messages.length) {
+      return { sessionId, title: sessionTitle || "AI 助手" };
+    }
     await persistSession({ throwOnError: true });
     return { sessionId, title: sessionTitle || "AI 助手" };
   }
 
   onDestroy(() => {
+    const shouldSave = dirtySession || busy;
     abortedRun = true;
     if (activeReqId) {
       api.aiAbort(activeReqId).catch(() => {});
@@ -698,7 +713,7 @@
       waiter.resolve([]);
     }
     unlistenStream?.();
-    if (messages.length) {
+    if (shouldSave && messages.length) {
       persistSession();
     }
   });
@@ -783,6 +798,7 @@
     apiMessages.push({ role: "user", content: apiUserContent });
 
     const isFirstExchange = messages.length === 0 && !customTitled;
+    dirtySession = true;
     messages.push({ role: "user", content: displayContent, ts: Date.now() });
     messages.push({ role: "assistant", content: "", reasoning: "", toolLogs: [], ts: Date.now() });
     scrollBottom();

@@ -479,7 +479,10 @@ export function initSettings() {
         queueDiskSave($state.snapshot(settings));
       }
     })
-    .catch(() => {
-      hydrated = true;
+    .catch((e) => {
+      // Do NOT mark `hydrated = true` when reading `settings.json` fails:
+      // otherwise UI toggles (e.g. switching folder view) would overwrite
+      // the unreadable disk config with defaults/cache and wipe AI presets.
+      console.warn("loadSettings failed; keeping disk settings untouched:", e);
     });
 }

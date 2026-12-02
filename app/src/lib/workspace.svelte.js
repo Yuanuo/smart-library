@@ -54,6 +54,11 @@ let lastSearchId = null; // the search tab used last (it receives "add to range"
 let searchWinSeq = 0;
 let rawWinSeq = 0;
 let aiChatStates = {}; // tab -> { sessionId, title }
+const aiChatPanels = new Map(); // tab -> mounted AiPanel instance
+let sideAiPanel = null;
+export function registerSideAiPanel(panel) {
+  sideAiPanel = panel || null;
+}
 let aiChatSeq = 0; // ai chat tabs are `aichat:<n>`
 let aiChatWinSeq = 0;
 let folderStates = {}; // tab -> { lib, rel, key, title, reload }
@@ -686,10 +691,14 @@ function aiChatRenderer() {
           },
         },
       });
+      aiChatPanels.set(panelApi.id, instance);
     },
     update() {},
     dispose() {
-      if (panelApi) delete aiChatStates[panelApi.id];
+      if (panelApi) {
+        aiChatPanels.delete(panelApi.id);
+        delete aiChatStates[panelApi.id];
+      }
       if (instance) unmount(instance);
     },
   };
@@ -1806,20 +1815,36 @@ async function preparePopout(tab, info) {
 async function prepareAiChatWindow(win) {
   const id = ++draftCheckSeq;
   let resolve;
+  let settled = false;
+  const finish = (val) => {
+    if (settled) return;
+    settled = true;
+    resolve(val);
+  };
   const result = new Promise((done) => { resolve = done; });
   const off = await listen("aichat-draft-checked", ({ payload }) => {
-    if (payload.id === id && payload.label === win.label) resolve(payload.error);
+    if (payload.id === id && payload.label === win.label) finish(payload.error);
   });
+  let retryTimer = null;
+  let timeoutTimer = null;
   try {
-    const offClosed = await win.once("tauri://destroyed", () => resolve(null));
+    const offClosed = await win.once("tauri://destroyed", () => finish(null));
     try {
-      await emitTo(win.label, "aichat-check-draft", { id });
+      // Retry emitting the flush check briefly in case the standalone AI window
+      // was just created and has not finished mounting its listener yet, and
+      // cap the wait so a never-initialized window cannot hang exit forever.
+      const sendCheck = () => emitTo(win.label, "aichat-check-draft", { id }).catch(() => {});
+      await sendCheck();
+      retryTimer = setInterval(sendCheck, 150);
+      timeoutTimer = setTimeout(() => finish(null), 5000);
       const error = await result;
       if (error) {
         await win.setFocus().catch(() => {});
         throw new Error(error);
       }
     } finally {
+      clearInterval(retryTimer);
+      clearTimeout(timeoutTimer);
       offClosed();
     }
   } finally {
@@ -1830,6 +1855,17 @@ async function prepareAiChatWindow(win) {
 export async function flushDrafts() {
   await prepareClose(readerClose.keys());
   for (const [tab, info] of Object.entries(popouts)) await preparePopout(tab, info);
+  for (const [panelId, inst] of aiChatPanels.entries()) {
+    try {
+      await inst?.flushBeforeClose?.();
+    } catch (e) {
+      dv?.getPanel(panelId)?.api.setActive();
+      throw e;
+    }
+  }
+  if (sideAiPanel) {
+    await sideAiPanel.flushBeforeClose?.();
+  }
   const allWins = await getAllWebviewWindows().catch(() => []);
   for (const win of allWins) {
     if (win.label.startsWith("aichat-win-")) {

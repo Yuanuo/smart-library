@@ -17,8 +17,10 @@
 
   onMount(() => {
     const offClose = win.onCloseRequested(async (event) => {
-      if (closing) return;
+      // Always prevent default first so repeated close clicks while a save is
+      // already in flight cannot bypass flushBeforeClose and destroy the window.
       event.preventDefault();
+      if (closing) return;
       closing = true;
       try {
         await panelRef?.flushBeforeClose?.();

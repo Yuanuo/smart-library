@@ -10,7 +10,7 @@
   import { matchesShortcut, formatShortcut, tagTooltip } from "./shortcuts.js";
   import { settings } from "./settings.svelte.js";
 
-  let { vol, title = vol.title, lib, path, readonly = false, onsaved = null, onlocate = null, ontag = null, onprops = null, extra = null, tabMenuItems = null } = $props();
+  let { vol, title = vol.title, lib, path, readonly = false, onsaved = null, ondiscard = null, onlocate = null, ontag = null, onprops = null, extra = null, tabMenuItems = null } = $props();
 
   let el = $state();
   let error = $state("");
@@ -19,7 +19,7 @@
   let boardApi = $state(null);
   let convertToExcalidrawElements = null;
   let timer = null;
-  let dirty = false;
+  let dirty = $state(false);
   let gone = false;
   let blocked = $state(false);
   let pending = null; // the latest [elements, appState, files]
@@ -403,6 +403,13 @@
     changed(finalEls, boardApi.getAppState(), boardApi.getFiles());
     await save();
   }
+  function discardAndReload() {
+    clearTimeout(timer);
+    dirty = false;
+    error = "";
+    status = "";
+    ondiscard?.();
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -413,7 +420,12 @@
     {#if onprops}<button type="button" class="tool-btn" onclick={onprops} title={formatShortcut("props", settings.shortcuts) ? `属性（${formatShortcut("props", settings.shortcuts)}）` : "属性"} aria-label="属性"><Icon name="sliders" size={15} />属性</button>{/if}
     {@render extra?.()}
     {#if readonly}<span class="muted status">白板（只读）</span>{:else}<span class="muted status">{status}</span>{/if}
-    {#if error}<span class="error">{error}</span>{/if}
+    {#if error}
+      <span class="error">{error}</span>
+      {#if !readonly && dirty && ondiscard}
+        <button type="button" class="tool-btn" onclick={discardAndReload}>放弃本地修改并重新载入</button>
+      {/if}
+    {/if}
     <span class="grow"></span>
   </div>
   <div class="canvas" bind:this={el}></div>
