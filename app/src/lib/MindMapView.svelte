@@ -28,6 +28,7 @@
   let wait = null; // watching for the board to get a size
   let pan = null; // a drag of the board with the middle button: where it was last
   const start = untrack(() => vol.raw);
+  let loadedStamp = untrack(() => vol.stamp ?? null);
 
   const dataText = () =>
     JSON.stringify({ ...mind.getData(), direction: mind.direction }, (k, v) => (k === "parent" ? undefined : v));
@@ -51,8 +52,11 @@
       while (dirty && !readonly && !blocked && mind) {
         dirty = false;
         try {
-          const nextStamp = await api.saveNote(lib, path, dataText());
-          if (nextStamp) onsaved?.(nextStamp);
+          const nextStamp = await api.saveNote(lib, path, dataText(), loadedStamp);
+          if (nextStamp) {
+            loadedStamp = nextStamp;
+            onsaved?.(nextStamp);
+          }
           if (!gone) {
             status = "已保存";
             error = "";

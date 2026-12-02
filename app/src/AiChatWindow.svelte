@@ -1,5 +1,6 @@
 <script>
   // A standalone AI chat window popped out from the workspace.
+  import { onMount } from "svelte";
   import { emit } from "@tauri-apps/api/event";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
   import AiPanel from "./lib/AiPanel.svelte";
@@ -8,15 +9,38 @@
   const win = getCurrentWebviewWindow();
   const start = (() => info || {})();
 
+  let panelRef = $state(null);
   let currentSessionId = $state(start.sessionId || null);
   let currentTitle = $state(start.title || "AI 助手");
+  let closing = false;
+
+  onMount(() => {
+    const off = win.onCloseRequested(async (event) => {
+      if (closing) return;
+      event.preventDefault();
+      closing = true;
+      try {
+        await panelRef?.flushBeforeClose?.();
+      } catch {}
+      await win.destroy();
+    });
+    return () => {
+      off.then((f) => f());
+    };
+  });
 
   async function dock() {
+    if (closing) return;
+    closing = true;
+    try {
+      const saved = await panelRef?.flushBeforeClose?.();
+      if (saved?.sessionId) currentSessionId = saved.sessionId;
+    } catch {}
     await emit("aichat-dock", {
       sessionId: currentSessionId,
       title: currentTitle,
     });
-    await win.close();
+    await win.destroy();
   }
 </script>
 
@@ -27,6 +51,7 @@
   </div>
   <div class="body">
     <AiPanel
+      bind:this={panelRef}
       scopeKind="chat"
       initialSessionId={start.sessionId || null}
       onOpenDoc={(req) => emit("popout-open", req)}

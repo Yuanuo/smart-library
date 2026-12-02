@@ -94,7 +94,11 @@
   async function handleEditDoc({ mode, text }) {
     if (!vol || !vol.writable || vol.raw == null || !text?.trim()) return;
     const raw = getCurrentRawContent();
-    await api.createSnapshot(p.lib, p.nodeId || p.path, "ai", "AI 修改前", raw).catch(() => {});
+    try {
+      await api.createSnapshot(p.lib, p.nodeId || p.path, "ai", "AI 修改前", raw);
+    } catch (e) {
+      throw new Error(`创建修改前快照失败，已阻止覆盖当前文档：${e?.message || e}`);
+    }
     if (vol.content_type === "mindmap") {
       await mindRef?.applyAi?.({ mode, text });
     } else if (vol.content_type === "whiteboard") {

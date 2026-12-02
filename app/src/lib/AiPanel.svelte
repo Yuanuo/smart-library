@@ -676,10 +676,27 @@
     });
   });
 
+  export async function flushBeforeClose() {
+    if (busy) stopStream();
+    await persistSession();
+    return { sessionId, title: sessionTitle || "AI 助手" };
+  }
+
   onDestroy(() => {
     abortedRun = true;
-    if (activeReqId) api.aiAbort(activeReqId).catch(() => {});
+    if (activeReqId) {
+      api.aiAbort(activeReqId).catch(() => {});
+      activeReqId = null;
+    }
+    if (pendingStream) {
+      const waiter = pendingStream;
+      pendingStream = null;
+      waiter.resolve([]);
+    }
     unlistenStream?.();
+    if (messages.length) {
+      persistSession();
+    }
   });
 
   function stopStream() {

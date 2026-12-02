@@ -26,6 +26,7 @@
   let serialize = null;
   let seen = ""; // what the drawing looked like when it was last saved or loaded
   const start = untrack(() => vol.raw);
+  let loadedStamp = untrack(() => vol.stamp ?? null);
 
   const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
   let systemDark = $state(darkMedia.matches);
@@ -70,8 +71,11 @@
         dirty = false;
         const [elements, appState, files] = pending;
         try {
-          const nextStamp = await api.saveNote(lib, path, serialize(elements, appState, files, "local"));
-          if (nextStamp) onsaved?.(nextStamp);
+          const nextStamp = await api.saveNote(lib, path, serialize(elements, appState, files, "local"), loadedStamp);
+          if (nextStamp) {
+            loadedStamp = nextStamp;
+            onsaved?.(nextStamp);
+          }
           if (!gone) {
             status = "已保存";
             error = "";
