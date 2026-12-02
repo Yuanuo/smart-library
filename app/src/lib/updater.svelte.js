@@ -50,6 +50,15 @@ export async function downloadUpdate() {
 export async function installUpdate() {
   if (!update || updateState.phase !== "ready") return;
   updateState.phase = "installing";
+  try {
+    const workspace = await import("./workspace.svelte.js");
+    await workspace.flushDrafts();
+    await workspace.flush();
+  } catch (e) {
+    updateState.error = `安装前保存草稿失败，已取消重启：${e?.message || String(e)}`;
+    updateState.phase = "install-error";
+    return;
+  }
   try { await update.install(); }
   catch (e) { updateState.error = String(e); updateState.phase = "install-error"; return; }
   updateState.phase = "installed";

@@ -265,11 +265,16 @@
     }
   });
 
+  let sessionEpoch = 0;
+
   async function loadLatestDocSession(lib, path) {
+    const reqEpoch = sessionEpoch;
     try {
       const s = await api.aiSessionLatest(lib, path);
+      if (reqEpoch !== sessionEpoch) return;
       if (s) applyLoadedSession(s);
       else {
+        sessionEpoch += 1;
         sessionId = null;
         messages = [];
         refs = [];
@@ -278,6 +283,7 @@
   }
 
   function applyLoadedSession(s) {
+    sessionEpoch += 1;
     sessionId = s.id;
     sessionTitle = s.title || "";
     customTitled = !!s.title;
@@ -308,12 +314,14 @@
 
   async function persistSession() {
     if (!messages.length) return;
+    const epoch = sessionEpoch;
+    const targetSessionId = sessionId;
     const firstUser = messages.find((m) => m.role === "user")?.content || "";
     const cleanTitle = (sessionTitle || "").trim() || fallbackTitle(firstUser);
     const resolvedKind = scopeKind === "unified" ? (doc ? "doc" : searchContext ? "search" : "chat") : scopeKind;
     try {
       const id = await api.aiSessionSave({
-        id: sessionId,
+        id: targetSessionId,
         scopeKind: resolvedKind,
         lib: doc?.lib || "",
         path: doc?.path || "",
@@ -323,6 +331,9 @@
         messagesJson: JSON.stringify(messages),
         refsJson: JSON.stringify(refs),
       });
+      // Do not overwrite the active session's ID if the user switched to or
+      // created another conversation while this save IPC was in flight.
+      if (epoch !== sessionEpoch) return;
       sessionId = id;
       if (!sessionTitle) sessionTitle = cleanTitle;
       onSessionChange?.({ sessionId: id, title: cleanTitle });
@@ -350,6 +361,7 @@
 
   function newSession() {
     if (busy) stopStream();
+    sessionEpoch += 1;
     sessionId = null;
     sessionTitle = "";
     customTitled = false;

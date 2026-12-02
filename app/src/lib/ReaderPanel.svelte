@@ -142,7 +142,7 @@
     if (!vol?.writable) return false;
     if (vol.content_type === "mindmap") return Boolean(mindRef?.isDirty?.());
     if (vol.content_type === "whiteboard") return Boolean(boardRef?.isDirty?.());
-    return editSeq !== savedSeq;
+    return editSeq !== savedSeq || Boolean(saving);
   }
 
   async function checkExternal() {

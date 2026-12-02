@@ -31,8 +31,9 @@
 
   const dataText = () =>
     JSON.stringify({ ...mind.getData(), direction: mind.direction }, (k, v) => (k === "parent" ? undefined : v));
+  let saving = null;
   export const getRaw = () => (mind && !blocked ? dataText() : null);
-  export const isDirty = () => !readonly && dirty;
+  export const isDirty = () => !readonly && (dirty || Boolean(saving));
 
   function changed() {
     if (readonly) return;
@@ -42,7 +43,6 @@
     timer = setTimeout(save, 800);
   }
 
-  let saving = null;
   function save() {
     clearTimeout(timer);
     if (saving) return saving;

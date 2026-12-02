@@ -46,7 +46,8 @@
 
   export const getRaw = () =>
     !blocked && pending && serialize ? serialize(pending[0], pending[1], pending[2], "local") : null;
-  export const isDirty = () => !readonly && dirty;
+  let saving = null;
+  export const isDirty = () => !readonly && (dirty || Boolean(saving));
 
   function changed(elements, appState, files) {
     if (readonly) return;
@@ -60,7 +61,6 @@
     timer = setTimeout(save, 1000);
   }
 
-  let saving = null;
   function save() {
     clearTimeout(timer);
     if (saving) return saving;
