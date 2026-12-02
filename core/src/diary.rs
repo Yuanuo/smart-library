@@ -42,6 +42,14 @@ pub fn ids_of(date: &str) -> Result<[i64; 3], String> {
     Ok([y, ym, ymd])
 }
 
+/// Returns true if `id` falls in the reserved 8-digit `YYYYMMDD` / `YYYYMM00` /
+/// `YYYY0000` numeric ID space used by diary nodes (`10_000_000..=99_999_999`).
+/// Auto-allocated note IDs must never enter this range so a regular note created
+/// inside the diary library cannot collide with a future day's diary ID.
+pub fn is_reserved_id(id: i64) -> bool {
+    (10_000_000..=99_999_999).contains(&id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

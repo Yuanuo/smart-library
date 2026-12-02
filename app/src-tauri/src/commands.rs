@@ -107,6 +107,10 @@ pub struct AppState {
     window_file: PathBuf,
     window_state: Mutex<Option<WindowState>>,
     settings_lock: Mutex<()>,
+    /// Coordinates hot `.smartbak` backups (write lock) against cross-DB
+    /// note-delete / trash-restore operations (read lock) so a note can never
+    /// disappear from both `notes.db` and `snapshots.db` during a backup.
+    pub(crate) backup_gate: Arc<RwLock<()>>,
     pub(crate) libraries: RwLock<Vec<Library>>,
     sources: RwLock<HashMap<String, Arc<Bookcase>>>,
     html: RwLock<HashMap<String, Arc<HtmlTree>>>,
@@ -151,6 +155,8 @@ pub struct AppState {
     bind_cancel: AtomicBool,
     /// true if `marks.db` or `props.db` failed to open on disk and fell back to in-memory
     db_degraded: bool,
+    /// true if `marks.db` failed to open on disk and fell back to in-memory
+    pub(crate) marks_degraded: bool,
     /// true if `snapshots.db` failed to open on disk and fell back to in-memory;
     /// destructive operations that rely on durable trash/snapshots must be blocked
     pub(crate) snapshots_degraded: bool,
@@ -209,9 +215,11 @@ impl AppState {
             db_degraded = true;
             History::memory().unwrap()
         });
+        let mut marks_degraded = false;
         let marks = Marks::open(&data_dir_for_history.with_file_name("marks.db")).unwrap_or_else(|e| {
             eprintln!("failed to open marks.db: {e}");
             db_degraded = true;
+            marks_degraded = true;
             Marks::memory().unwrap()
         });
         let props = Props::open(&data_dir_for_history.with_file_name("props.db")).unwrap_or_else(|e| {
@@ -237,6 +245,7 @@ impl AppState {
             window_file,
             window_state: Mutex::new(window_state),
             settings_lock: Mutex::new(()),
+            backup_gate: Arc::new(RwLock::new(())),
             config_dir,
             data_dir,
             libraries: RwLock::new(libraries),
@@ -263,6 +272,7 @@ impl AppState {
             building: Mutex::new(HashSet::new()),
             bind_cancel: AtomicBool::new(false),
             db_degraded,
+            marks_degraded,
             snapshots_degraded,
             history,
             marks,
@@ -485,6 +495,9 @@ impl AppState {
             return Ok(n.clone());
         }
         let n = Arc::new(NotesStore::open(&self.data_dir.join("repos").join(&lib.id).join("notes.db"))?);
+        if let Ok(Some(max_snap_id)) = self.snapshots.max_numeric_doc_id(&lib.id) {
+            let _ = n.raise_id_floor(max_snap_id);
+        }
         self.notes.write().unwrap().insert(lib.id.clone(), n.clone());
         Ok(n)
     }
@@ -686,8 +699,7 @@ impl AppState {
     fn sidecar_load(&self, l: &Library) -> Result<(), String> {
         let restored_wins = self.restored_marks_wins.lock().unwrap().contains(&l.id);
         let Some(sc) = smart_library_core::sidecar::read(Path::new(&l.source), &l.id)? else {
-            if restored_wins {
-                let _ = self.sidecar_write(l);
+            if restored_wins && self.sidecar_write(l).is_ok() {
                 self.clear_restored_marks_override(&l.id);
             }
             return Ok(());
@@ -698,8 +710,10 @@ impl AppState {
             // A `.smartbak` restore just replaced `marks.db`; preserve the restored
             // bookmarks and sync them back to `.smart-library/meta.json` instead of
             // letting the external folder's pre-restore sidecar wipe them out.
-            let _ = self.sidecar_write(l);
-            self.clear_restored_marks_override(&l.id);
+            // Only clear the override marker once the write-back actually succeeds.
+            if self.sidecar_write(l).is_ok() {
+                self.clear_restored_marks_override(&l.id);
+            }
         } else {
             let marks: Vec<_> = sc.marks.into_iter().map(|mut m| { m.lib_title = l.title.clone(); m }).collect();
             self.marks.replace_lib(&l.id, &marks)?;
@@ -825,7 +839,9 @@ impl AppState {
                 continue;
             };
             if !target.exists() {
-                let _ = self.props.set(&l.id, None, &raw_key, &Dims::new());
+                // Target file/dir may be temporarily missing (e.g. cloud sync still
+                // pulling a subfolder); keep the `props.db` entry intact so metadata
+                // is not permanently lost.
                 continue;
             }
             let mut merged = f.dir_meta_own_dims(&rel);
@@ -849,7 +865,7 @@ impl AppState {
                 continue;
             };
             if !target.exists() {
-                let _ = self.props.set_aliases(&l.id, None, &raw_key, &[]);
+                // Keep aliases in `props.db` when the target is temporarily absent.
                 continue;
             }
             let merged = Self::merge_string_lists(f.dir_meta_own_aliases(&rel), aliases);
@@ -2596,7 +2612,14 @@ fn clean_data(state: &AppState, trash: bool) -> String {
     for l in libs {
         let result = if l.kind == "folder" && l.writable {
             if source_is_missing(&l) { Err(format!("找不到资料源：{}", l.source)) }
-            else { state.folder(&l).and_then(|f| if trash { f.empty_trash() } else { f.clean_pictures() }) }
+            else if trash { state.folder(&l).and_then(|f| f.empty_trash()) }
+            else if state.snapshots_degraded {
+                Err("快照数据库处于降级模式，已跳过附件清理以防误删快照引用的图片".into())
+            } else {
+                state.snapshots.referenced_attachments(&l.id).and_then(|protected| {
+                    state.folder(&l).and_then(|f| f.clean_pictures_excluding(&protected))
+                })
+            }
         } else if l.kind == "notes" && !trash && state.attachments_dir(&l.id).is_dir() {
             state.sweep_pictures(&l, 60)
         } else {
@@ -2689,8 +2712,17 @@ pub async fn save_note(lib: String, id: String, content: String, expected_stamp:
         let key = format!("{}|{}", lib, id);
         let mut stamps = state.stamps.lock().unwrap();
         let seen = expected_stamp.as_ref().or_else(|| stamps.get(&key));
-        // pictures: kept in the note's own folder, a Markdown note links to them (other programs show them too)
-        let stamp = f.save_edit(&id, &content, seen.map(String::as_str))?;
+        // pictures: kept in the note's own folder, a Markdown note links to them (other programs show them too);
+        // spare pictures still referenced by recoverable snapshots of this library.
+        let (protected_pics, allow_forget) = if state.snapshots_degraded {
+            (std::collections::HashSet::new(), false)
+        } else {
+            match state.snapshots.referenced_attachments(&lib) {
+                Ok(p) => (p, true),
+                Err(_) => (std::collections::HashSet::new(), false),
+            }
+        };
+        let stamp = f.save_edit_preserving(&id, &content, seen.map(String::as_str), &protected_pics, allow_forget)?;
         stamps.insert(key, stamp.clone());
         state.mark_dirty(&lib, [id]);
         return Ok(Some(stamp));
@@ -2915,6 +2947,7 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
     if state.snapshots_degraded {
         return Err("快照/回收站数据库未能打开，当前处于临时内存模式；为防止笔记永久丢失，已禁止删除。请重启或检查 snapshots.db 后再试。".into());
     }
+    let _backup_guard = state.backup_gate.read().unwrap();
     let store = notes_of(&state, &lib)?;
     let nid = note_id(&id)?;
     let note = store.get(nid)?.ok_or("笔记不存在")?;
@@ -3022,6 +3055,7 @@ pub async fn restore_deleted_note(lib: String, id: i64, state: State<'_, AppStat
     if l.kind != "notes" {
         return Err("只有默认知识库有笔记回收站".into());
     }
+    let _backup_guard = state.backup_gate.read().unwrap();
     let rec = state.snapshots.get(id)?.ok_or("回收站里没有这一项")?;
     if rec.kind != "deleted" || rec.lib != lib {
         return Err("这不是这个知识库的已删除笔记".into());
@@ -6156,6 +6190,9 @@ pub async fn mark_add(
     tags: String,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
+    if state.marks_degraded {
+        return Err("收藏数据库未能打开，当前处于临时内存模式，已禁止写入以防重启后丢失。请重启或检查 marks.db 后再试。".into());
+    }
     let lib_info = state.library(&lib)?;
     let lib_id = lib_info.id.clone();
     let resolved_nid = node_id
@@ -6194,6 +6231,9 @@ pub async fn mark_add(
 
 #[tauri::command]
 pub async fn mark_update(id: i64, note: Option<String>, tags: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
+    if state.marks_degraded {
+        return Err("收藏数据库处于临时内存模式，无法保存修改。请重启或检查 marks.db 后再试。".into());
+    }
     let lib = state.marks.library_of(id)?;
     state.marks.update(id, note.as_deref(), tags.map(|t| parse_tags(&t)).as_deref())?;
     if let Some(lib) = lib { state.sidecar_sync(&lib); }
@@ -6202,6 +6242,9 @@ pub async fn mark_update(id: i64, note: Option<String>, tags: Option<String>, st
 
 #[tauri::command]
 pub async fn mark_delete(id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    if state.marks_degraded {
+        return Err("收藏数据库处于临时内存模式，无法删除收藏。请重启或检查 marks.db 后再试。".into());
+    }
     let lib = state.marks.library_of(id)?;
     state.marks.delete(id)?;
     if let Some(lib) = lib { state.sidecar_sync(&lib); }
@@ -6886,6 +6929,9 @@ pub async fn create_snapshot(
     content: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SnapshotMeta, String> {
+    if state.snapshots_degraded {
+        return Err("快照数据库未能打开，当前处于临时内存模式，已禁止创建快照以防重启后丢失。请重启或检查 snapshots.db 后再试。".into());
+    }
     let lib = state.library(&lib).map(|l| l.id).unwrap_or(lib);
     let (live_path, store_key) = if let Some(t) = state.resolve_from_node_id(&lib, &doc_id) {
         (t.path, t.node_id)

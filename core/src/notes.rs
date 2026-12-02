@@ -315,15 +315,29 @@ impl NotesStore {
                  PRIMARY KEY (snapshot_id, name)
              );
              -- monotonic ID counter so deleting the newest note never causes a new note
-             -- to reuse the deleted ID and inherit its snapshots
+             -- to reuse the deleted ID and inherit its snapshots; exclude diary-reserved
+             -- 8-digit IDs (10000000..=99999999) so regular notes never collide with diaries
              CREATE TABLE IF NOT EXISTS note_id_seq (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
                  last_id INTEGER NOT NULL DEFAULT 0
              );
              INSERT OR IGNORE INTO note_id_seq (id, last_id)
-             VALUES (1, COALESCE((SELECT MAX(id) FROM notes), 0));
+             VALUES (1, MAX(
+                 COALESCE((SELECT MAX(id) FROM notes WHERE id < 10000000 OR id > 99999999), 0),
+                 COALESCE((SELECT MAX(note_id) FROM note_index_changes WHERE note_id < 10000000 OR note_id > 99999999), 0)
+             ));
              UPDATE note_id_seq
-             SET last_id = MAX(last_id, COALESCE((SELECT MAX(id) FROM notes), 0))
+             SET last_id = CASE
+                 WHEN last_id BETWEEN 10000000 AND 99999999 THEN MAX(
+                     COALESCE((SELECT MAX(id) FROM notes WHERE id < 10000000 OR id > 99999999), 0),
+                     COALESCE((SELECT MAX(note_id) FROM note_index_changes WHERE note_id < 10000000 OR note_id > 99999999), 0)
+                 )
+                 ELSE MAX(
+                     last_id,
+                     COALESCE((SELECT MAX(id) FROM notes WHERE id < 10000000 OR id > 99999999), 0),
+                     COALESCE((SELECT MAX(note_id) FROM note_index_changes WHERE note_id < 10000000 OR note_id > 99999999), 0)
+                 )
+             END
              WHERE id = 1;",
         )
         .map_err(err)?;
@@ -492,6 +506,24 @@ impl NotesStore {
         .map_err(err)
     }
 
+    /// Ensure future auto-allocated note IDs are strictly greater than `min_last_id`
+    /// (ignoring diary-reserved 8-digit IDs). Used when upgrading legacy databases so
+    /// notes deleted before `note_id_seq` existed do not have their IDs (and snapshots)
+    /// reused by newly created notes.
+    pub fn raise_id_floor(&self, min_last_id: i64) -> Result<(), String> {
+        if min_last_id <= 0 || crate::diary::is_reserved_id(min_last_id) {
+            return Ok(());
+        }
+        let c = self.conn.lock().unwrap();
+        c.execute(
+            "INSERT INTO note_id_seq (id, last_id) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)",
+            params![min_last_id],
+        )
+        .map_err(err)?;
+        Ok(())
+    }
+
     /// Add a note as the last child of `parent`.
     pub fn create(&self, parent: Option<i64>, title: &str, content: &str) -> Result<i64, String> {
         self.create_typed(parent, title, content, "md")
@@ -532,17 +564,35 @@ impl NotesStore {
                 params![fid, parent, title, content, content_type, pos, t],
             )
             .map_err(err)?;
-            tx.execute("UPDATE note_id_seq SET last_id = MAX(last_id, ?1) WHERE id = 1", params![fid])
-                .map_err(err)?;
+            if !crate::diary::is_reserved_id(fid) {
+                tx.execute("UPDATE note_id_seq SET last_id = MAX(last_id, ?1) WHERE id = 1", params![fid])
+                    .map_err(err)?;
+            }
             fid
         } else {
             let seq_last: i64 = tx
                 .query_row("SELECT COALESCE((SELECT last_id FROM note_id_seq WHERE id = 1), 0)", [], |r| r.get(0))
                 .map_err(err)?;
             let max_live: i64 = tx
-                .query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |r| r.get(0))
+                .query_row(
+                    "SELECT COALESCE(MAX(id), 0) FROM notes WHERE id < 10000000 OR id > 99999999",
+                    [],
+                    |r| r.get(0),
+                )
                 .map_err(err)?;
-            let next_id = seq_last.max(max_live) + 1;
+            let mut next_id = seq_last.max(max_live) + 1;
+            loop {
+                if crate::diary::is_reserved_id(next_id) {
+                    next_id = 100_000_000;
+                }
+                let taken: bool = tx
+                    .query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1)", params![next_id], |r| r.get(0))
+                    .map_err(err)?;
+                if !taken {
+                    break;
+                }
+                next_id += 1;
+            }
             tx.execute(
                 "INSERT INTO notes (id, parent_id, title, content, content_type, position, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
                 params![next_id, parent, title, content, content_type, pos, t],
@@ -626,21 +676,41 @@ impl NotesStore {
     }
 
     /// Add text at the end of a note, after a blank line.
+    /// Executed atomically inside a single transaction so concurrent appends
+    /// never overwrite each other.
     pub fn append(&self, id: i64, text: &str) -> Result<(), String> {
-        let note = self.get(id)?.ok_or("笔记不存在")?;
-        if note.content_type == crate::mindmap::TYPE {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.savepoint().map_err(err)?;
+        let row: Option<(String, String)> = tx
+            .query_row("SELECT content, content_type FROM notes WHERE id = ?1", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(err)?;
+        let Some((existing, content_type)) = row else {
+            return Err("笔记不存在".into());
+        };
+        if content_type == crate::mindmap::TYPE {
             return Err("脑图不能追加文字，请用「加入脑图」".into());
         }
-        if note.content_type == crate::whiteboard::TYPE {
+        if content_type == crate::whiteboard::TYPE {
             return Err("白板不能追加文字".into());
         }
-        let old = note.content.trim_end();
-        let content = if old.is_empty() { format!("{}
-", text.trim()) } else { format!("{}
-
-{}
-", old, text.trim()) };
-        self.update(id, None, Some(&content))
+        let old = existing.trim_end();
+        let content = if old.is_empty() {
+            format!("{}\n", text.trim())
+        } else {
+            format!("{}\n\n{}\n", old, text.trim())
+        };
+        let (before, after) = (crate::attach::refs(&existing), crate::attach::refs(&content));
+        bump(&tx, &after.iter().filter(|n| !before.contains(n)).cloned().collect::<Vec<_>>(), 1)?;
+        bump(&tx, &before.iter().filter(|n| !after.contains(n)).cloned().collect::<Vec<_>>(), -1)?;
+        tx.execute(
+            "UPDATE notes SET content = ?1, updated = ?2 WHERE id = ?3",
+            params![&content, now(), id],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)
     }
 
     /// Delete a note with everything below it; the number of notes removed.
@@ -1448,5 +1518,61 @@ mod tests {
         let stamp2 = store.update_checked(id, None, Some("合并后的正文"), Some(&stamp1)).unwrap();
         assert_ne!(stamp1, stamp2);
         assert_eq!(store.get(id).unwrap().unwrap().content, "合并后的正文");
+    }
+
+    #[test]
+    fn regular_note_in_diary_library_never_takes_diary_date_id() {
+        let store = NotesStore::memory().unwrap();
+        let [y, ym, ymd] = crate::diary::ids_of("2026-12-02").unwrap();
+        store.create_with_id(y, None, "2026年", "", "md").unwrap();
+        store.create_with_id(ym, Some(y), "12月", "", "md").unwrap();
+        store.create_with_id(ymd, Some(ym), "2026-12-02 日记", "今日记", "md").unwrap();
+
+        let regular = store.create(None, "普通笔记", "正文").unwrap();
+        assert!(!crate::diary::is_reserved_id(regular), "regular note got diary-reserved id: {}", regular);
+        assert_ne!(regular, 20261203, "regular note must not collide with tomorrow's diary id");
+    }
+
+    #[test]
+    fn concurrent_appends_preserve_every_segment() {
+        let store = std::sync::Arc::new(NotesStore::memory().unwrap());
+        let id = store.create(None, "并发追加", "").unwrap();
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let s = store.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..30 {
+                    s.append(id, &format!("SEG-{:02}-{:02}", t, i)).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let body = store.get(id).unwrap().unwrap().content;
+        for t in 0..8 {
+            for i in 0..30 {
+                let tag = format!("SEG-{:02}-{:02}", t, i);
+                assert!(body.contains(&tag), "missing segment {}", tag);
+            }
+        }
+    }
+
+    #[test]
+    fn raise_id_floor_prevents_reusing_pre_upgrade_deleted_id() {
+        let store = NotesStore::memory().unwrap();
+        let a = store.create(None, "A", "a").unwrap();
+        let b = store.create(None, "B", "b").unwrap();
+        assert_eq!((a, b), (1, 2));
+        // Simulate legacy DB before note_id_seq existed: delete B and reset note_id_seq to live max (1)
+        store.delete(b).unwrap();
+        {
+            let c = store.conn.lock().unwrap();
+            c.execute("UPDATE note_id_seq SET last_id = 1 WHERE id = 1", []).unwrap();
+        }
+        // Snapshot floor reports doc_id 2 still has a snapshot -> raise floor to 2
+        store.raise_id_floor(2).unwrap();
+        let c_id = store.create(None, "C", "c").unwrap();
+        assert_eq!(c_id, 3, "new note must not reuse pre-upgrade deleted id 2");
     }
 }

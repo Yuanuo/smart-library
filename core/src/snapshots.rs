@@ -234,7 +234,8 @@ impl SnapshotStore {
 
     /// Collect all attachment file names referenced by any non-deleted snapshot
     /// (manual or AI) of `lib`, so attachment GC does not delete images still
-    /// needed to restore an existing snapshot.
+    /// needed to restore an existing snapshot (for both internal notes and
+    /// writable folder libraries).
     pub fn referenced_attachments(&self, lib: &str) -> Result<std::collections::HashSet<String>, String> {
         let c = self.conn.lock().unwrap();
         let mut st = c
@@ -244,11 +245,34 @@ impl SnapshotStore {
         let mut refs = std::collections::HashSet::new();
         for row in rows {
             let content = row.map_err(err)?;
-            for name in crate::attach::refs(&content) {
+            let normalized = crate::folder::to_editor(&content);
+            for name in crate::attach::refs(&normalized) {
                 refs.insert(name);
             }
         }
         Ok(refs)
+    }
+
+    /// Highest non-diary numeric `doc_id` ever recorded in snapshots for `lib`
+    /// (including manual, AI, and deleted snapshots). Used to raise `note_id_seq`
+    /// when upgrading legacy `notes.db` files so previously deleted IDs are never
+    /// reassigned to new notes.
+    pub fn max_numeric_doc_id(&self, lib: &str) -> Result<Option<i64>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT DISTINCT doc_id FROM snapshots WHERE lib = ?1")
+            .map_err(err)?;
+        let rows = st.query_map(params![lib], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut max_id: Option<i64> = None;
+        for row in rows {
+            let doc_id = row.map_err(err)?;
+            if let Ok(id) = doc_id.parse::<i64>() {
+                if id > 0 && !crate::diary::is_reserved_id(id) {
+                    max_id = Some(max_id.map_or(id, |m| m.max(id)));
+                }
+            }
+        }
+        Ok(max_id)
     }
 
     pub fn policy(&self) -> Result<SnapshotPolicy, String> {

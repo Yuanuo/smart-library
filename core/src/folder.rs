@@ -1724,6 +1724,22 @@ impl FolderLibrary {
 
     /// Commit the note before removing pictures referenced by the old text.
     pub fn save_edit(&self, rel: &str, content: &str, expected: Option<&str>) -> Result<String, String> {
+        let empty = std::collections::HashSet::new();
+        self.save_edit_preserving(rel, content, expected, &empty, true)
+    }
+
+    /// Commit the note and move newly unreferenced pictures to trash, except
+    /// any picture listed in `protected_pics` (for example, pictures still
+    /// referenced by recoverable document snapshots). When `allow_forget` is
+    /// false (e.g. `snapshots.db` is degraded), no pictures are moved to trash.
+    pub fn save_edit_preserving(
+        &self,
+        rel: &str,
+        content: &str,
+        expected: Option<&str>,
+        protected_pics: &std::collections::HashSet<String>,
+        allow_forget: bool,
+    ) -> Result<String, String> {
         let (previous, stamp) = self.read_edit(rel)?;
         if expected.is_some_and(|value| value != stamp) {
             return Err(external_edit_error());
@@ -1731,8 +1747,13 @@ impl FolderLibrary {
         let names = crate::attach::refs(content);
         let prepared = self.prepare_save(rel, content, &names)?;
         let saved = self.write_edit(rel, &prepared, Some(&stamp))?;
-        let unused = crate::attach::refs(&to_editor(&previous)).into_iter().filter(|name| !names.contains(name)).collect();
-        self.forget_pictures(&unused);
+        if allow_forget {
+            let unused = crate::attach::refs(&to_editor(&previous))
+                .into_iter()
+                .filter(|name| !names.contains(name) && !protected_pics.contains(name))
+                .collect();
+            self.forget_pictures(&unused);
+        }
         Ok(saved)
     }
 
@@ -1816,9 +1837,20 @@ impl FolderLibrary {
 
     /// Delete pictures that no note refers to (recently saved pictures are spared).
     pub fn clean_pictures(&self) -> Result<(usize, u64), String> {
+        let empty = std::collections::HashSet::new();
+        self.clean_pictures_excluding(&empty)
+    }
+
+    /// Same as [`FolderLibrary::clean_pictures`], but spares any picture in
+    /// `protected_pics` (such as pictures still referenced by document snapshots).
+    pub fn clean_pictures_excluding(
+        &self,
+        protected_pics: &std::collections::HashSet<String>,
+    ) -> Result<(usize, u64), String> {
         self.need_writable()?;
         let mut removed = (0, 0);
-        let still = self.referenced_pictures("")?;
+        let mut still = self.referenced_pictures("")?;
+        still.extend(protected_pics.iter().cloned());
         let recent = std::time::Duration::from_secs(60);
         fn walk(dir: &Path, still: &std::collections::HashSet<String>, recent: std::time::Duration, removed: &mut (usize, u64)) -> Result<(), String> {
             let rd = match std::fs::read_dir(dir) {

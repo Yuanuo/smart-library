@@ -13,6 +13,7 @@ pub async fn backup_create(
 ) -> Result<BackupResult, String> {
     let config_dir = state.config_dir.clone();
     let data_dir = state.data_dir.clone();
+    let backup_gate = state.backup_gate.clone();
     let dest_path = PathBuf::from(dest);
     let version = display_version();
     let opts = BackupOptions {
@@ -20,6 +21,9 @@ pub async fn backup_create(
         include_dicts,
     };
     tauri::async_runtime::spawn_blocking(move || {
+        // Hold exclusive backup gate so concurrent note deletes or trash
+        // restores cannot interleave between `notes.db` and `snapshots.db`.
+        let _guard = backup_gate.write().unwrap();
         create_backup(&config_dir, &data_dir, &dest_path, &version, &opts)
     })
     .await
