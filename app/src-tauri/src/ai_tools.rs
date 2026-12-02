@@ -1120,13 +1120,7 @@ pub async fn exec_tool_with_policy(
             } else if mode == "replace" {
                 commands::save_note(lib_id.clone(), live_path.clone(), content, None, state).await.map(|_| ())
             } else if lib_info.kind == "folder" {
-                let base = existing_raw.trim_end();
-                let next = if base.is_empty() {
-                    content
-                } else {
-                    format!("{}\n\n{}", base, content.trim_start())
-                };
-                commands::save_note(lib_id.clone(), live_path.clone(), next, None, state).await.map(|_| ())
+                commands::folder_append_markdown(&state, &lib_id, &live_path, &content)
             } else {
                 commands::note_append(lib_id.clone(), live_path.clone(), content, state).await
             };

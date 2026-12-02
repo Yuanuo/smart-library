@@ -111,6 +111,9 @@ pub struct AppState {
     /// note-delete / trash-restore operations (read lock) so a note can never
     /// disappear from both `notes.db` and `snapshots.db` during a backup.
     pub(crate) backup_gate: Arc<RwLock<()>>,
+    /// Serializes read-modify-write appends (folder Markdown append, mindmap clips)
+    /// so concurrent appends never overwrite each other.
+    pub(crate) doc_write_lock: Mutex<()>,
     pub(crate) libraries: RwLock<Vec<Library>>,
     sources: RwLock<HashMap<String, Arc<Bookcase>>>,
     html: RwLock<HashMap<String, Arc<HtmlTree>>>,
@@ -157,6 +160,10 @@ pub struct AppState {
     db_degraded: bool,
     /// true if `marks.db` failed to open on disk and fell back to in-memory
     pub(crate) marks_degraded: bool,
+    /// true if `props.db` failed to open on disk and fell back to in-memory
+    pub(crate) props_degraded: bool,
+    /// true if `ai_chat.db` failed to open on disk and fell back to in-memory
+    pub(crate) ai_chat_degraded: bool,
     /// true if `snapshots.db` failed to open on disk and fell back to in-memory;
     /// destructive operations that rely on durable trash/snapshots must be blocked
     pub(crate) snapshots_degraded: bool,
@@ -222,14 +229,18 @@ impl AppState {
             marks_degraded = true;
             Marks::memory().unwrap()
         });
+        let mut props_degraded = false;
         let props = Props::open(&data_dir_for_history.with_file_name("props.db")).unwrap_or_else(|e| {
             eprintln!("failed to open props.db: {e}");
             db_degraded = true;
+            props_degraded = true;
             Props::memory().unwrap()
         });
+        let mut ai_chat_degraded = false;
         let ai_chat = AiChatStore::open(&data_dir_for_history.with_file_name("ai_chat.db")).unwrap_or_else(|e| {
             eprintln!("failed to open ai_chat.db: {e}");
             db_degraded = true;
+            ai_chat_degraded = true;
             AiChatStore::memory().unwrap()
         });
         let mut snapshots_degraded = false;
@@ -246,6 +257,7 @@ impl AppState {
             window_state: Mutex::new(window_state),
             settings_lock: Mutex::new(()),
             backup_gate: Arc::new(RwLock::new(())),
+            doc_write_lock: Mutex::new(()),
             config_dir,
             data_dir,
             libraries: RwLock::new(libraries),
@@ -273,6 +285,8 @@ impl AppState {
             bind_cancel: AtomicBool::new(false),
             db_degraded,
             marks_degraded,
+            props_degraded,
+            ai_chat_degraded,
             snapshots_degraded,
             history,
             marks,
@@ -671,7 +685,15 @@ impl AppState {
         }
         let Ok(l) = self.library(lib) else { return };
         if l.kind == "folder" && l.writable {
-            let _ = self.sidecar_write(&l);
+            if self.sidecar_write(&l).is_err() {
+                // If writing `.smart-library/meta.json` fails (e.g. file locked or
+                // disk temporarily read-only), record that `marks.db` is newer so
+                // the next load pushes our marks back instead of letting the stale
+                // sidecar wipe them out.
+                self.mark_restored_marks_override(&l.id);
+            } else {
+                self.clear_restored_marks_override(&l.id);
+            }
         }
     }
 
@@ -704,7 +726,28 @@ impl AppState {
             }
             return Ok(());
         };
-        let props: Vec<(String, String, Dims)> = sc.props.into_iter().map(|(p, d)| (String::new(), p, d)).collect();
+        let mut props: Vec<(String, String, Dims)> = sc.props.into_iter().map(|(p, d)| (String::new(), p, d)).collect();
+        // Preserve any unmigrated `props.db` entries whose target path is
+        // temporarily missing on disk (e.g. cloud sync still pulling a subdir)
+        // so opening the folder does not wipe them.
+        if let Ok(existing_props) = self.props.all(&l.id) {
+            let sidecar_keys: HashSet<String> = props.iter().map(|(_, p, _)| p.clone()).collect();
+            let root = Path::new(&l.source);
+            for (b, p, d) in existing_props {
+                if !b.is_empty() || d.is_empty() || sidecar_keys.contains(&p) {
+                    continue;
+                }
+                let missing_on_disk = if smart_library_core::node_id::is_hashed_node_id(&p) {
+                    self.resolve_from_node_id(&l.id, &p)
+                        .is_none_or(|t| !root.join(&t.path).exists())
+                } else {
+                    !root.join(&p).exists()
+                };
+                if missing_on_disk {
+                    props.push((b, p, d));
+                }
+            }
+        }
         self.props.replace_lib(&l.id, &props)?;
         if restored_wins {
             // A `.smartbak` restore just replaced `marks.db`; preserve the restored
@@ -723,6 +766,18 @@ impl AppState {
         // older sidecar into `.meta.json` / `props.db` and sync the search index.
         self.migrate_node_marks_to_props(Some(&l.id));
         Ok(())
+    }
+
+    fn mark_restored_marks_override(&self, lib_id: &str) {
+        let mut guard = self.restored_marks_wins.lock().unwrap();
+        if !guard.insert(lib_id.to_string()) {
+            return;
+        }
+        let marker = self.data_dir.join(smart_library_core::backup::RESTORE_MARKS_MARKER);
+        let all: Vec<&String> = guard.iter().collect();
+        if let Ok(json) = serde_json::to_vec(&all) {
+            let _ = std::fs::write(&marker, json);
+        }
     }
 
     fn clear_restored_marks_override(&self, lib_id: &str) {
@@ -846,7 +901,15 @@ impl AppState {
             }
             let mut merged = f.dir_meta_own_dims(&rel);
             for (k, v) in dims {
-                merged.insert(k, v);
+                if k == "tags" {
+                    let existing = merged.remove("tags").unwrap_or_default();
+                    let unioned = Self::merge_string_lists(existing, v);
+                    if !unioned.is_empty() {
+                        merged.insert(k, unioned);
+                    }
+                } else {
+                    merged.entry(k).or_insert(v);
+                }
             }
             f.set_dir_meta_dims(&rel, &merged)?;
             self.props.set(&l.id, None, &raw_key, &Dims::new())?;
@@ -2342,21 +2405,27 @@ fn diary_note(state: &AppState, date: &str) -> Result<(Arc<NotesStore>, NewNoteD
     };
     state.titles.write().unwrap().remove(&lib.id);
     let store = state.notes(&lib)?;
-    let year_id = if store.get(ids[0])?.is_some() {
-        ids[0]
-    } else {
-        store.create_with_id(ids[0], None, &titles[0], "", "md")?
+    let ensure_diary_node = |fixed_id: i64, expected_parent: Option<i64>, expected_title: &str| -> Result<i64, String> {
+        if let Some(existing) = store.get(fixed_id)? {
+            if existing.parent == expected_parent {
+                return Ok(fixed_id);
+            }
+            // Pre-upgrade regular note occupied this date ID under a different parent;
+            // do not hijack it — find or create the real diary node under `expected_parent`.
+            if let Some(found) = store
+                .children(expected_parent)?
+                .into_iter()
+                .find(|c| c.title == expected_title)
+            {
+                return Ok(found.id);
+            }
+            return store.create(expected_parent, expected_title, "");
+        }
+        store.create_with_id(fixed_id, expected_parent, expected_title, "", "md")
     };
-    let month_id = if store.get(ids[1])?.is_some() {
-        ids[1]
-    } else {
-        store.create_with_id(ids[1], Some(year_id), &titles[1], "", "md")?
-    };
-    let day_id = if store.get(ids[2])?.is_some() {
-        ids[2]
-    } else {
-        store.create_with_id(ids[2], Some(month_id), &titles[2], "", "md")?
-    };
+    let year_id = ensure_diary_node(ids[0], None, &titles[0])?;
+    let month_id = ensure_diary_node(ids[1], Some(year_id), &titles[1])?;
+    let day_id = ensure_diary_node(ids[2], Some(month_id), &titles[2])?;
     let dto = NewNoteDto { lib: lib.id, chain: store.chain(day_id)?.iter().map(|i| i.to_string()).collect(), id: day_id.to_string() };
     Ok((store, dto))
 }
@@ -2441,7 +2510,8 @@ pub async fn delete_folder_dir(lib: String, rel: String, state: State<'_, AppSta
     } else {
         None
     };
-    f.delete_dir(&rel)?;
+    let (protected_pics, allow_forget) = folder_protected_pictures(&state, &lib);
+    f.delete_dir_preserving(&rel, &protected_pics, allow_forget)?;
     if let Some(idx) = state.folder_node_indexes.write().unwrap().get_mut(&lib) {
         idx.remove_rel(&rel);
     }
@@ -2705,6 +2775,17 @@ pub async fn rename_note(lib: String, id: String, title: String, state: State<'_
     Ok(id)
 }
 
+fn folder_protected_pictures(state: &AppState, lib: &str) -> (HashSet<String>, bool) {
+    if state.snapshots_degraded {
+        (HashSet::new(), false)
+    } else {
+        match state.snapshots.referenced_attachments(lib) {
+            Ok(p) => (p, true),
+            Err(_) => (HashSet::new(), false),
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn save_note(lib: String, id: String, content: String, expected_stamp: Option<String>, state: State<'_, AppState>) -> Result<Option<String>, String> {
     let content = state.upgrade_smartlib_links_on_save(&lib, &content);
@@ -2714,14 +2795,7 @@ pub async fn save_note(lib: String, id: String, content: String, expected_stamp:
         let seen = expected_stamp.as_ref().or_else(|| stamps.get(&key));
         // pictures: kept in the note's own folder, a Markdown note links to them (other programs show them too);
         // spare pictures still referenced by recoverable snapshots of this library.
-        let (protected_pics, allow_forget) = if state.snapshots_degraded {
-            (std::collections::HashSet::new(), false)
-        } else {
-            match state.snapshots.referenced_attachments(&lib) {
-                Ok(p) => (p, true),
-                Err(_) => (std::collections::HashSet::new(), false),
-            }
-        };
+        let (protected_pics, allow_forget) = folder_protected_pictures(&state, &lib);
         let stamp = f.save_edit_preserving(&id, &content, seen.map(String::as_str), &protected_pics, allow_forget)?;
         stamps.insert(key, stamp.clone());
         state.mark_dirty(&lib, [id]);
@@ -2896,10 +2970,34 @@ pub async fn note_picture(lib: String, name: String, state: State<'_, AppState>)
     Ok(tauri::ipc::Response::new(std::fs::read(file).map_err(|e| e.to_string())?))
 }
 
+/// Atomically append Markdown text to a writable folder file under `doc_write_lock`,
+/// re-reading the latest on-disk content and checking its stamp so concurrent appends
+/// never overwrite each other.
+pub(crate) fn folder_append_markdown(state: &AppState, lib: &str, rel: &str, text: &str) -> Result<(), String> {
+    let _guard = state.doc_write_lock.lock().unwrap();
+    let Some(f) = rw_folder(state, lib)? else {
+        return Err("不是可写文件夹库".into());
+    };
+    let (existing_raw, stamp) = f.read_edit(rel)?;
+    let base = existing_raw.trim_end();
+    let next = if base.is_empty() {
+        text.to_string()
+    } else {
+        format!("{}\n\n{}", base, text.trim_start())
+    };
+    let next = state.upgrade_smartlib_links_on_save(lib, &next);
+    let (protected_pics, allow_forget) = folder_protected_pictures(state, lib);
+    let new_stamp = f.save_edit_preserving(rel, &next, Some(&stamp), &protected_pics, allow_forget)?;
+    state.stamps.lock().unwrap().insert(format!("{}|{}", lib, rel), new_stamp);
+    state.mark_dirty(lib, [rel.to_string()]);
+    Ok(())
+}
+
 /// Add a clipping to a mind map: a new child of its root (`link`: the place
 /// it comes from, `tag`: what it is from).
 #[tauri::command]
 pub async fn mindmap_add_clips(lib: String, id: String, clips: Vec<MindmapClipDto>, state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.doc_write_lock.lock().unwrap();
     let store = notes_of(&state, &lib)?;
     let id = note_id(&id)?;
     let note = store.get(id)?.ok_or("笔记不存在")?;
@@ -2932,8 +3030,10 @@ pub async fn note_append(lib: String, id: String, text: String, state: State<'_,
 #[tauri::command]
 pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) -> Result<usize, String> {
     if let Some(f) = rw_folder(&state, &lib)? {
-        // a file of a folder library goes to the trash inside `.smart-library`
-        f.delete(&id)?;
+        // a file of a folder library goes to the trash inside `.smart-library`;
+        // spare pictures still referenced by recoverable snapshots of this library.
+        let (protected_pics, allow_forget) = folder_protected_pictures(&state, &lib);
+        f.delete_preserving(&id, &protected_pics, allow_forget)?;
         if let Some(idx) = state.folder_node_indexes.write().unwrap().get_mut(&lib) {
             idx.remove_rel(&id);
         }
@@ -2948,6 +3048,7 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
         return Err("快照/回收站数据库未能打开，当前处于临时内存模式；为防止笔记永久丢失，已禁止删除。请重启或检查 snapshots.db 后再试。".into());
     }
     let _backup_guard = state.backup_gate.read().unwrap();
+    let _backup_file_lock = smart_library_core::backup::lock_backup_shared(&state.data_dir)?;
     let store = notes_of(&state, &lib)?;
     let nid = note_id(&id)?;
     let note = store.get(nid)?.ok_or("笔记不存在")?;
@@ -2957,6 +3058,15 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
     // properties, tags and other names go with the notes (they are removed below)
     let mut meta = Vec::new();
     collect_deleted_meta(&state, &lib, &root, &mut meta)?;
+    fn collect_subtree_ids(node: &notes::DeletedNode, out: &mut Vec<i64>) {
+        out.push(node.id);
+        for c in &node.children {
+            collect_subtree_ids(c, out);
+        }
+    }
+    let mut expected_ids = Vec::new();
+    collect_subtree_ids(&root, &mut expected_ids);
+    let gone: Vec<String> = expected_ids.iter().map(|i| i.to_string()).collect();
     let tree = notes::DeletedTree {
         format: notes::DELETED_FORMAT.to_string(),
         // where it stood, by titles: restoring rebuilds this path
@@ -2969,8 +3079,7 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
     let meta = state.snapshots.create_deleted(&lib, &id, &note.title, &tree.encode()?)?;
     // its pictures keep their files while it waits in the trash
     let _ = store.hold_deleted_pictures(meta.id, &tree);
-    let gone: Vec<String> = store.descendants(nid).unwrap_or_default().iter().map(|i| i.to_string()).collect();
-    let n = match store.delete(nid) {
+    let n = match store.delete_matching_subtree(nid, &expected_ids) {
         Ok(n) => n,
         Err(e) => {
             // the notes stayed: the snapshot would only be a copy of them
@@ -3056,6 +3165,7 @@ pub async fn restore_deleted_note(lib: String, id: i64, state: State<'_, AppStat
         return Err("只有默认知识库有笔记回收站".into());
     }
     let _backup_guard = state.backup_gate.read().unwrap();
+    let _backup_file_lock = smart_library_core::backup::lock_backup_shared(&state.data_dir)?;
     let rec = state.snapshots.get(id)?.ok_or("回收站里没有这一项")?;
     if rec.kind != "deleted" || rec.lib != lib {
         return Err("这不是这个知识库的已删除笔记".into());

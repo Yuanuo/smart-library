@@ -303,6 +303,9 @@ pub async fn ai_session_save(
             }
         })
         .unwrap_or_default();
+    if state.ai_chat_degraded {
+        return Err("AI 对话数据库未能打开，当前处于临时内存模式，已禁止保存以防重启后丢失。请重启或检查 ai_chat.db 后再试。".into());
+    }
     state.ai_chat.save_session_with_node(
         id,
         &scope_kind,
@@ -389,15 +392,24 @@ pub async fn ai_session_list(
 
 #[tauri::command]
 pub async fn ai_session_delete(id: i64, state: State<'_, AppState>) -> Result<(), String> {
+    if state.ai_chat_degraded {
+        return Err("AI 对话数据库处于临时内存模式，无法删除会话。请重启或检查 ai_chat.db 后再试。".into());
+    }
     state.ai_chat.delete_session(id)
 }
 
 #[tauri::command]
 pub async fn ai_session_rename(id: i64, title: String, state: State<'_, AppState>) -> Result<(), String> {
+    if state.ai_chat_degraded {
+        return Err("AI 对话数据库处于临时内存模式，无法重命名会话。请重启或检查 ai_chat.db 后再试。".into());
+    }
     state.ai_chat.rename_session(id, &title)
 }
 
 #[tauri::command]
 pub async fn ai_session_clear(state: State<'_, AppState>) -> Result<usize, String> {
+    if state.ai_chat_degraded {
+        return Err("AI 对话数据库处于临时内存模式，无法清空会话。请重启或检查 ai_chat.db 后再试。".into());
+    }
     state.ai_chat.clear()
 }

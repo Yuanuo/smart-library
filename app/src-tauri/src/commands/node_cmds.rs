@@ -217,6 +217,45 @@ impl AppState {
         Some(map)
     }
 
+    fn readonly_node_matches_disk(
+        &self,
+        lib: &Library,
+        cid: &str,
+        node: &smart_library_core::node_id::VirtualNode,
+    ) -> bool {
+        let Ok(folder) = self.folder(lib) else {
+            return false;
+        };
+        let Ok(abs) = folder.abs(&node.rel) else {
+            return false;
+        };
+        if node.is_dir {
+            return abs.is_dir()
+                && (!node.from_meta || folder.stored_node_id(&node.rel).as_deref() == Some(cid));
+        }
+        if !abs.is_file() {
+            return false;
+        }
+        if node.from_meta {
+            return folder.stored_node_id(&node.rel).as_deref() == Some(cid);
+        }
+        if let Some(meta_id) = folder.stored_node_id(&node.rel) {
+            if meta_id != cid {
+                return false;
+            }
+        }
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            return false;
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        meta.len() == node.size && mtime == node.mtime
+    }
+
     /// Resolve `(lib_id, book_id, path)` to its canonical `node_id`.
     /// Works even when external libraries are offline for deterministic ID schemes.
     pub(crate) fn resolve_to_node_id(
@@ -337,23 +376,35 @@ impl AppState {
                     }
                     None
                 } else {
-                    if let Some(id) = self
+                    let cached = self
                         .virtual_trees
                         .read()
                         .unwrap()
                         .get(&lib.id)
-                        .and_then(|vt| vt.id_for_rel(rel).map(str::to_string))
-                    {
-                        return Some(id);
-                    }
-                    // Lazy load virtual-tree.json if not in memory yet
-                    let vt_path = self.virtual_tree_path(&lib.id);
-                    if vt_path.is_file() {
-                        let vt = VirtualTree::load(&vt_path);
-                        let found = vt.id_for_rel(rel).map(str::to_string);
-                        self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
-                        if found.is_some() {
-                            return found;
+                        .and_then(|vt| {
+                            let id = vt.id_for_rel(rel)?.to_string();
+                            let node = vt.node(&id)?.clone();
+                            Some((id, node))
+                        });
+                    if let Some((id, node)) = cached {
+                        if self.readonly_node_matches_disk(&lib, &id, &node) {
+                            return Some(id);
+                        }
+                    } else {
+                        // Lazy load virtual-tree.json if not in memory yet
+                        let vt_path = self.virtual_tree_path(&lib.id);
+                        if vt_path.is_file() {
+                            let vt = VirtualTree::load(&vt_path);
+                            let found = vt.id_for_rel(rel).and_then(|id| {
+                                let node = vt.node(id)?.clone();
+                                Some((id.to_string(), node))
+                            });
+                            self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
+                            if let Some((id, node)) = found {
+                                if self.readonly_node_matches_disk(&lib, &id, &node) {
+                                    return Some(id);
+                                }
+                            }
                         }
                     }
                     if !Path::new(&lib.source).is_dir() {
@@ -535,34 +586,6 @@ impl AppState {
                         path: rel,
                     })
                 } else {
-                    let readonly_node_matches_disk = |cid: &str, node: &smart_library_core::node_id::VirtualNode| -> bool {
-                        let Ok(folder) = self.folder(&lib) else { return false; };
-                        let Ok(abs) = folder.abs(&node.rel) else { return false; };
-                        if node.is_dir {
-                            return abs.is_dir()
-                                && (!node.from_meta
-                                    || folder.stored_node_id(&node.rel).as_deref() == Some(cid));
-                        }
-                        if !abs.is_file() {
-                            return false;
-                        }
-                        if node.from_meta {
-                            return folder.stored_node_id(&node.rel).as_deref() == Some(cid);
-                        }
-                        if let Some(meta_id) = folder.stored_node_id(&node.rel) {
-                            if meta_id != cid {
-                                return false;
-                            }
-                        }
-                        let Ok(meta) = std::fs::metadata(&abs) else { return false; };
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_nanos() as u64)
-                            .unwrap_or(0);
-                        meta.len() == node.size && mtime == node.mtime
-                    };
                     let cached = self
                         .virtual_trees
                         .read()
@@ -574,7 +597,7 @@ impl AppState {
                             Some((cid, node))
                         });
                     if let Some((cid, node)) = cached {
-                        if readonly_node_matches_disk(&cid, &node) {
+                        if self.readonly_node_matches_disk(&lib, &cid, &node) {
                             return Some(ResolvedTarget {
                                 lib: lib.id,
                                 node_id: cid,
@@ -592,7 +615,7 @@ impl AppState {
                             });
                             self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
                             if let Some((cid, node)) = found {
-                                if readonly_node_matches_disk(&cid, &node) {
+                                if self.readonly_node_matches_disk(&lib, &cid, &node) {
                                     return Some(ResolvedTarget {
                                         lib: lib.id,
                                         node_id: cid,
@@ -2630,6 +2653,9 @@ mod tests {
         // Resolving id_a must detect disk mismatch, sync VirtualTree, and open b.md (not the replacement a.md)
         let resolved = state.resolve_from_node_id(&lib.id, &id_a).unwrap();
         assert_eq!(resolved.path, "b.md", "old node_id must follow renamed file b.md, not replacement a.md");
+        // Resolving the NEW a.md by path must return a DIFFERENT node_id than id_a
+        let new_id_a = state.resolve_to_node_id(&lib.id, None, "a.md").unwrap();
+        assert_ne!(new_id_a, id_a, "replacement a.md must not inherit moved file's old node_id");
 
         drop(state);
         let _ = fs::remove_dir_all(&root);
@@ -2675,15 +2701,20 @@ mod tests {
             vec!["旧别名".to_string()]
         );
 
-        // Once `sub/doc.md` returns, migration writes them into `.meta.json`
+        // Once `sub/doc.md` returns (already having its own Tag in `.meta.json`),
+        // migration must UNION both tags instead of overwriting.
         fs::create_dir_all(folder_dir.join("sub")).unwrap();
         fs::write(folder_dir.join("sub/doc.md"), "# 恢复的文件").unwrap();
+        {
+            let mut existing = Dims::new();
+            existing.insert("tags".into(), vec!["已有标签".into()]);
+            state.folder(&lib).unwrap().set_dir_meta_dims("sub/doc.md", &existing).unwrap();
+        }
         state.migrate_folder_props_to_meta_json(&lib).unwrap();
         let f = state.folder(&lib).unwrap();
-        assert_eq!(
-            f.dir_meta_own_dims("sub/doc.md").get("tags"),
-            Some(&vec!["珍贵标签".to_string()])
-        );
+        let tags = f.dir_meta_own_dims("sub/doc.md").get("tags").cloned().unwrap_or_default();
+        assert!(tags.contains(&"已有标签".to_string()), "existing tag lost: {:?}", tags);
+        assert!(tags.contains(&"珍贵标签".to_string()), "migrated tag lost: {:?}", tags);
         assert_eq!(f.dir_meta_own_aliases("sub/doc.md"), vec!["旧别名".to_string()]);
 
         drop(state);

@@ -1090,6 +1090,9 @@ pub async fn props_set(
     let prop_nid = state
         .resolve_to_node_id(&l.id, book_id.as_deref(), &path)
         .unwrap_or_default();
+    if state.props_degraded && !(l.kind == "folder" && l.writable) {
+        return Err("属性数据库未能打开，当前处于临时内存模式，已禁止保存以防重启后丢失。请重启或检查 props.db 后再试。".into());
+    }
     if l.kind == "folder" {
         let f = state.folder(&l)?;
         if l.writable {
