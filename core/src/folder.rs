@@ -1073,10 +1073,13 @@ impl FolderLibrary {
         let mut dirs = vec![String::new()];
         let mut failed = Vec::new();
         walk_dir_names(&self.root, "", 0, &mut dirs, &mut failed);
+        if !failed.is_empty() {
+            return Err(format!("部分目录无法读取，已中止节点扫描：{}", failed.join("；")));
+        }
 
         let mut out = Vec::new();
         for dir in &dirs {
-            let Ok(dir_path) = self.abs(dir) else { continue };
+            let dir_path = self.abs(dir)?;
             let meta = read_meta_object_strict(&dir_path.join(DIR_META_FILE)).ok();
             if !dir.is_empty() {
                 let meta_id = meta.as_ref().and_then(dir_obj_id);
@@ -1094,7 +1097,7 @@ impl FolderLibrary {
                 .and_then(|v| v.as_array())
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let Ok(children) = self.children(dir) else { continue };
+            let children = self.children(dir)?;
             for child in children.into_iter().filter(|e| !e.is_dir) {
                 let meta_id = find_list_item_idx(list, &child.name)
                     .and_then(|i| list[i].as_object())

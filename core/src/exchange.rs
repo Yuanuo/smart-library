@@ -797,6 +797,101 @@ pub fn import_into(
     attach: &mut AttachFn<'_>,
     props: &mut dyn FnMut(i64, &Dims),
 ) -> Result<usize, String> {
+    import_into_with_meta(store, pkg, parent, wrap, None, attach, props, &mut |_, _| {})
+}
+
+/// Rewrite internal `smartlib://open?...` links in `content` whose `lib` matches
+/// `src_lib` (or `.`) and whose `node` or `path` is a numeric note ID in `id_map`.
+fn rewrite_imported_note_links(
+    content: &str,
+    src_lib: Option<&str>,
+    target_lib: Option<&str>,
+    id_map: &std::collections::HashMap<i64, i64>,
+) -> String {
+    if id_map.is_empty() || !content.contains("smartlib://open?") {
+        return content.to_string();
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(pos) = rest.find("smartlib://open?") {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let url_str = &tail[..end];
+        if let Ok(parsed) = url::Url::parse(url_str) {
+            let pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let link_lib = pairs.iter().find(|(k, _)| k == "lib").map(|(_, v)| v.as_str());
+            let same_lib = match (link_lib, src_lib) {
+                (Some("."), _) => true,
+                (Some(ll), Some(sl)) if !sl.is_empty() && ll == sl => true,
+                _ => false,
+            };
+            let mut changed = false;
+            let mut new_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+            if same_lib {
+                for (k, v) in pairs {
+                    if (k == "node" || k == "path")
+                        && v.trim().parse::<i64>().ok().and_then(|old| id_map.get(&old)).is_some()
+                    {
+                        let old = v.trim().parse::<i64>().unwrap();
+                        let new_id = id_map[&old];
+                        if new_id != old {
+                            changed = true;
+                        }
+                        new_pairs.push((k, new_id.to_string()));
+                    } else if k == "lib" && v != "." {
+                        if let Some(tl) = target_lib.filter(|s| !s.is_empty()) {
+                            if tl != v {
+                                changed = true;
+                            }
+                            new_pairs.push((k, tl.to_string()));
+                        } else {
+                            new_pairs.push((k, v));
+                        }
+                    } else {
+                        new_pairs.push((k, v));
+                    }
+                }
+            }
+            if changed {
+                let mut rebuilt = url::Url::parse("smartlib://open").unwrap();
+                {
+                    let mut qp = rebuilt.query_pairs_mut();
+                    for (k, v) in &new_pairs {
+                        qp.append_pair(k, v);
+                    }
+                }
+                out.push_str(rebuilt.as_str());
+            } else {
+                out.push_str(url_str);
+            }
+        } else {
+            out.push_str(url_str);
+        }
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Import a `.smartlib` package into `store`, also restoring node aliases and
+/// remapping internal `smartlib://open?...` links when notes receive new IDs.
+#[allow(clippy::too_many_arguments)]
+pub fn import_into_with_meta(
+    store: &NotesStore,
+    pkg: &mut Package,
+    parent: Option<i64>,
+    wrap: bool,
+    target_lib: Option<&str>,
+    attach: &mut AttachFn<'_>,
+    props: &mut dyn FnMut(i64, &Dims),
+    aliases: &mut dyn FnMut(i64, &[String]),
+) -> Result<usize, String> {
     for name in pkg.names() {
         if let Some(file) = name.strip_prefix("attachments/").filter(|f| crate::attach::is_name(f)) {
             let bytes = pkg.read_bytes(&name)?;
@@ -804,7 +899,10 @@ pub fn import_into(
         }
     }
     let nodes = pkg.manifest["nodes"].as_array().cloned().unwrap_or_default();
+    let src_lib = pkg.manifest["library"]["id"].as_str().map(str::to_string);
     let mut n = 0;
+    let mut id_map: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    let mut created_ids: Vec<i64> = Vec::new();
     // thousands of notes (old packages): one transaction instead of one disk write each
     store.begin()?;
     let done = (|| {
@@ -813,7 +911,34 @@ pub fn import_into(
             parent = Some(store.create(parent, &pkg.title(), "")?);
             n += 1;
         }
-        import_nodes(store, pkg, parent, &nodes, &mut n, attach, props)
+        import_nodes(
+            store,
+            pkg,
+            parent,
+            &nodes,
+            &mut n,
+            attach,
+            props,
+            aliases,
+            &mut id_map,
+            &mut created_ids,
+        )?;
+        if !id_map.is_empty() {
+            for nid in &created_ids {
+                if let Some(note) = store.get(*nid)? {
+                    let rewritten = rewrite_imported_note_links(
+                        &note.content,
+                        src_lib.as_deref(),
+                        target_lib,
+                        &id_map,
+                    );
+                    if rewritten != note.content {
+                        store.update(*nid, None, Some(&rewritten))?;
+                    }
+                }
+            }
+        }
+        Ok(())
     })();
     match done {
         Ok(()) => store.commit()?,
@@ -837,6 +962,7 @@ pub fn props_of(node: &Value) -> Dims {
     crate::props::clean(&out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_nodes(
     store: &NotesStore,
     pkg: &mut Package,
@@ -845,6 +971,9 @@ fn import_nodes(
     n: &mut usize,
     attach: &mut AttachFn<'_>,
     props: &mut dyn FnMut(i64, &Dims),
+    aliases: &mut dyn FnMut(i64, &[String]),
+    id_map: &mut std::collections::HashMap<i64, i64>,
+    created_ids: &mut Vec<i64>,
 ) -> Result<(), String> {
     for node in nodes {
         let title = node["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("（无标题）");
@@ -896,12 +1025,37 @@ fn import_nodes(
             _ => store.create(parent, title, &content)?,
         };
         *n += 1;
+        created_ids.push(id);
+        if let Some(old_id) = node["source_id"].as_i64() {
+            id_map.insert(old_id, id);
+        }
         let own = crate::props::clean(&own);
         if !own.is_empty() {
             props(id, &own);
         }
+        if let Some(arr) = node["aliases"].as_array() {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !list.is_empty() {
+                aliases(id, &list);
+            }
+        }
         let children = node["children"].as_array().cloned().unwrap_or_default();
-        import_nodes(store, pkg, Some(id), &children, n, attach, props)?;
+        import_nodes(
+            store,
+            pkg,
+            Some(id),
+            &children,
+            n,
+            attach,
+            props,
+            aliases,
+            id_map,
+            created_ids,
+        )?;
     }
     Ok(())
 }

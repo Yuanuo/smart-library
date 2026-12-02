@@ -164,6 +164,32 @@ impl Marks {
         Ok(())
     }
 
+    /// Highest non-diary numeric note ID referenced by any mark (by `node_id` or `path`)
+    /// for `lib`. Used to raise `note_id_seq` on upgrade even after trash is purged.
+    pub fn max_numeric_doc_id(&self, lib: &str) -> Result<Option<i64>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT node_id, path FROM marks WHERE lib = ?1")
+            .map_err(err)?;
+        let rows = st
+            .query_map(params![lib], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        let mut max_id: Option<i64> = None;
+        for row in rows {
+            let (nid, path) = row.map_err(err)?;
+            for raw in [nid.as_str(), path.as_str()] {
+                if let Ok(id) = raw.trim().parse::<i64>() {
+                    if id > 0 && !crate::diary::is_reserved_id(id) {
+                        max_id = Some(max_id.map_or(id, |m| m.max(id)));
+                    }
+                }
+            }
+        }
+        Ok(max_id)
+    }
+
     pub fn add(&self, m: &MarkNew, tags: &[String]) -> Result<i64, String> {
         if m.kind != "bookmark" && m.kind != "clip" {
             return Err("不是书签或收藏".into());

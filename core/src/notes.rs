@@ -183,13 +183,157 @@ pub struct DeletedTree {
     pub root: DeletedNode,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FlatDeletedNode {
+    id: i64,
+    parent_id: Option<i64>,
+    title: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    content_type: String,
+    #[serde(default)]
+    position: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FlatDeletedTree {
+    format: String,
+    #[serde(default)]
+    path: Vec<String>,
+    #[serde(default)]
+    parent: Option<i64>,
+    #[serde(default)]
+    ancestors: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    meta: Vec<DeletedMeta>,
+    flat_nodes: Vec<FlatDeletedNode>,
+}
+
+fn deleted_node_depth(node: &DeletedNode) -> usize {
+    let mut stack = vec![(node, 1usize)];
+    let mut max_d = 1usize;
+    while let Some((cur, d)) = stack.pop() {
+        if d > max_d {
+            max_d = d;
+        }
+        for c in &cur.children {
+            stack.push((c, d + 1));
+        }
+    }
+    max_d
+}
+
+fn flatten_deleted_tree(root: &DeletedNode) -> Vec<FlatDeletedNode> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(Option<i64>, &DeletedNode)> = vec![(None, root)];
+    while let Some((parent_id, node)) = stack.pop() {
+        out.push(FlatDeletedNode {
+            id: node.id,
+            parent_id,
+            title: node.title.clone(),
+            content: node.content.clone(),
+            content_type: node.content_type.clone(),
+            position: node.position,
+        });
+        for c in node.children.iter().rev() {
+            stack.push((Some(node.id), c));
+        }
+    }
+    out
+}
+
+fn rebuild_flat_tree(nodes: Vec<FlatDeletedNode>) -> Result<DeletedNode, String> {
+    if nodes.is_empty() {
+        return Err("删除快照里没有节点".into());
+    }
+    let root_id = nodes[0].id;
+    let mut by_parent: HashMap<Option<i64>, Vec<FlatDeletedNode>> = HashMap::new();
+    for n in nodes {
+        by_parent.entry(n.parent_id).or_default().push(n);
+    }
+    let root_flat = by_parent
+        .get_mut(&None)
+        .and_then(|v| {
+            v.iter()
+                .position(|n| n.id == root_id)
+                .map(|idx| v.remove(idx))
+        })
+        .ok_or("删除快照缺少根节点")?;
+
+    // Collect nodes in BFS/DFS order so reversing gives a strict bottom-up
+    // order (every child is built before its parent) without recursion.
+    let mut order: Vec<(FlatDeletedNode, Vec<i64>)> = Vec::new();
+    let mut stack: Vec<FlatDeletedNode> = vec![root_flat];
+    while let Some(cur) = stack.pop() {
+        let cid = cur.id;
+        let children = by_parent.remove(&Some(cid)).unwrap_or_default();
+        let child_ids: Vec<i64> = children.iter().map(|c| c.id).collect();
+        order.push((cur, child_ids));
+        for c in children.into_iter().rev() {
+            stack.push(c);
+        }
+    }
+
+    let mut built: HashMap<i64, DeletedNode> = HashMap::with_capacity(order.len());
+    for (flat, child_ids) in order.into_iter().rev() {
+        let mut children = Vec::with_capacity(child_ids.len());
+        for cid in child_ids {
+            if let Some(child) = built.remove(&cid) {
+                children.push(child);
+            }
+        }
+        built.insert(
+            flat.id,
+            DeletedNode {
+                id: flat.id,
+                title: flat.title,
+                content: flat.content,
+                content_type: flat.content_type,
+                position: flat.position,
+                children,
+            },
+        );
+    }
+    built.remove(&root_id).ok_or_else(|| "删除快照重建根节点失败".into())
+}
+
 impl DeletedTree {
     pub fn encode(&self) -> Result<String, String> {
+        // Use a flat parent-linked representation for deep trees so JSON nesting
+        // stays O(1) and never hits `serde_json`'s default 128 recursion limit.
+        if deleted_node_depth(&self.root) > 32 {
+            let flat = FlatDeletedTree {
+                format: self.format.clone(),
+                path: self.path.clone(),
+                parent: self.parent,
+                ancestors: self.ancestors.clone(),
+                meta: self.meta.clone(),
+                flat_nodes: flatten_deleted_tree(&self.root),
+            };
+            return serde_json::to_string(&flat).map_err(|e| format!("删除快照写入失败：{}", e));
+        }
         serde_json::to_string(self).map_err(|e| format!("删除快照写入失败：{}", e))
     }
 
     pub fn decode(text: &str) -> Result<Self, String> {
-        let tree: DeletedTree = serde_json::from_str(text).map_err(|e| format!("删除快照格式不对：{}", e))?;
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("删除快照格式不对：{}", e))?;
+        if v.get("flat_nodes").is_some() {
+            let flat: FlatDeletedTree = serde_json::from_value(v).map_err(|e| format!("删除快照格式不对：{}", e))?;
+            if flat.format != DELETED_FORMAT {
+                return Err("这不是已删除笔记的快照".into());
+            }
+            let root = rebuild_flat_tree(flat.flat_nodes)?;
+            return Ok(DeletedTree {
+                format: flat.format,
+                path: flat.path,
+                parent: flat.parent,
+                ancestors: flat.ancestors,
+                meta: flat.meta,
+                root,
+            });
+        }
+        let tree: DeletedTree = serde_json::from_value(v).map_err(|e| format!("删除快照格式不对：{}", e))?;
         if tree.format != DELETED_FORMAT {
             return Err("这不是已删除笔记的快照".into());
         }
@@ -251,6 +395,36 @@ fn bump(c: &Connection, names: &[String], delta: i64) -> Result<(), String> {
 
 fn err(e: rusqlite::Error) -> String {
     format!("笔记库出错：{}", e)
+}
+
+/// Fingerprint of a note's title, content_type, and content used to verify
+/// that no node in a subtree was concurrently edited between taking a trash
+/// snapshot and executing the recursive delete.
+pub fn subtree_node_fingerprint(title: &str, content_type: &str, content: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for part in [title.as_bytes(), b"\0", content_type.as_bytes(), b"\0", content.as_bytes()] {
+        for b in part {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    format!("{}:{}:{:016x}", title.len(), content.len(), hash)
+}
+
+/// Collect `(id, fingerprint)` pairs for every node in a `DeletedNode` subtree.
+pub fn subtree_fingerprints(root: &DeletedNode) -> Vec<(i64, String)> {
+    fn walk(node: &DeletedNode, out: &mut Vec<(i64, String)>) {
+        out.push((
+            node.id,
+            subtree_node_fingerprint(&node.title, &node.content_type, &node.content),
+        ));
+        for c in &node.children {
+            walk(c, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out
 }
 
 /// Stable optimistic-concurrency stamp for an internal note (`updated:len:fnv1a64`).
@@ -718,46 +892,48 @@ impl NotesStore {
         self.delete_inner(id, None)
     }
 
-    /// Delete a note and its subtree ONLY if the live set of node IDs in the
-    /// subtree matches `expected_ids` exactly. Prevents swallowing a child note
-    /// created concurrently after the trash snapshot was taken.
-    pub fn delete_matching_subtree(&self, id: i64, expected_ids: &[i64]) -> Result<usize, String> {
-        self.delete_inner(id, Some(expected_ids))
+    /// Delete a note and its subtree ONLY if the live set of `(id, fingerprint)`
+    /// in the subtree matches `expected_nodes` exactly. Prevents swallowing a
+    /// concurrently added child OR a concurrently saved edit to an existing child.
+    pub fn delete_matching_subtree(&self, id: i64, expected_nodes: &[(i64, String)]) -> Result<usize, String> {
+        self.delete_inner(id, Some(expected_nodes))
     }
 
-    fn delete_inner(&self, id: i64, expected_ids: Option<&[i64]>) -> Result<usize, String> {
+    fn delete_inner(&self, id: i64, expected_nodes: Option<&[(i64, String)]>) -> Result<usize, String> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.savepoint().map_err(err)?;
-        let current_ids: Vec<i64> = {
+        let current_rows: Vec<(i64, String, String, String)> = {
             let mut st = tx
                 .prepare(
                     "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT n.id FROM notes n JOIN sub ON n.parent_id = sub.id)
-                     SELECT id FROM notes WHERE id IN (SELECT id FROM sub) ORDER BY id",
+                     SELECT id, title, content_type, content FROM notes WHERE id IN (SELECT id FROM sub) ORDER BY id",
                 )
                 .map_err(err)?;
-            let rows = st.query_map(params![id], |r| r.get::<_, i64>(0)).map_err(err)?;
+            let rows = st
+                .query_map(params![id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(err)?;
             rows.collect::<Result<_, _>>().map_err(err)?
         };
-        if let Some(exp) = expected_ids {
+        if let Some(exp) = expected_nodes {
+            let current_fps: Vec<(i64, String)> = current_rows
+                .iter()
+                .map(|(nid, title, ctype, content)| (*nid, subtree_node_fingerprint(title, ctype, content)))
+                .collect();
             let mut sorted_exp = exp.to_vec();
-            sorted_exp.sort_unstable();
-            sorted_exp.dedup();
-            if current_ids != sorted_exp {
-                return Err("删除期间该笔记的子树已发生变化（例如新增了子笔记），已中止删除以防丢失，请重试".into());
+            sorted_exp.sort_by_key(|(nid, _)| *nid);
+            if current_fps != sorted_exp {
+                return Err("删除期间该笔记的子树已发生变化（例如新增了子笔记或修改了子笔记正文），已中止删除以防丢失，请重试".into());
             }
         }
-        let n = current_ids.len();
-        let contents: Vec<String> = {
-            let mut st = tx
-                .prepare(
-                    "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT n.id FROM notes n JOIN sub ON n.parent_id = sub.id)
-                     SELECT content FROM notes WHERE id IN (SELECT id FROM sub)",
-                )
-                .map_err(err)?;
-            let rows = st.query_map(params![id], |r| r.get::<_, String>(0)).map_err(err)?;
-            rows.collect::<Result<_, _>>().map_err(err)?
-        };
-        for content in &contents {
+        let n = current_rows.len();
+        for (_, _, _, content) in &current_rows {
             bump(&tx, &crate::attach::refs(content), -1)?;
         }
         tx.execute("DELETE FROM notes WHERE id = ?1", params![id]).map_err(err)?;
@@ -1599,18 +1775,48 @@ mod tests {
     }
 
     #[test]
-    fn delete_matching_subtree_aborts_when_concurrent_child_was_added() {
+    fn delete_matching_subtree_aborts_on_concurrent_child_add_or_edit() {
         let store = NotesStore::memory().unwrap();
         let parent = store.create(None, "父笔记", "父").unwrap();
-        let expected_ids = vec![parent];
-        // A child is concurrently added after the trash snapshot was taken
-        let child = store.create(Some(parent), "并发子笔记", "子").unwrap();
-        let err = store.delete_matching_subtree(parent, &expected_ids);
-        assert!(err.is_err(), "must abort delete when live subtree changed");
-        assert!(store.get(parent).unwrap().is_some());
-        assert!(store.get(child).unwrap().is_some());
-        // Retrying with the complete subtree succeeds
-        let removed = store.delete_matching_subtree(parent, &[parent, child]).unwrap();
+        let snap0 = subtree_fingerprints(&store.subtree(parent).unwrap());
+        // 1. A child is concurrently added after the trash snapshot was taken
+        let child = store.create(Some(parent), "并发子笔记", "v1").unwrap();
+        assert!(store.delete_matching_subtree(parent, &snap0).is_err());
+
+        // 2. Existing child is concurrently edited from v1 to v2 after snapshot
+        let snap1 = subtree_fingerprints(&store.subtree(parent).unwrap());
+        store.update(child, None, Some("v2")).unwrap();
+        assert!(store.delete_matching_subtree(parent, &snap1).is_err());
+        assert_eq!(store.get(child).unwrap().unwrap().content, "v2");
+
+        // 3. Retrying with fresh snapshot succeeds
+        let snap2 = subtree_fingerprints(&store.subtree(parent).unwrap());
+        let removed = store.delete_matching_subtree(parent, &snap2).unwrap();
         assert_eq!(removed, 2);
+    }
+
+    #[test]
+    fn deleted_tree_roundtrips_deep_chain_beyond_serde_default_recursion_limit() {
+        let store = NotesStore::memory().unwrap();
+        let mut parent = None;
+        let mut root_id = 0;
+        for depth in 0..75 {
+            let id = store.create(parent, &format!("层级 {}", depth), "内容").unwrap();
+            if depth == 0 {
+                root_id = id;
+            }
+            parent = Some(id);
+        }
+        let tree = DeletedTree {
+            format: DELETED_FORMAT.to_string(),
+            path: vec![],
+            parent: None,
+            ancestors: vec![],
+            meta: vec![],
+            root: store.subtree(root_id).unwrap(),
+        };
+        let encoded = tree.encode().unwrap();
+        let decoded = DeletedTree::decode(&encoded).unwrap();
+        assert_eq!(decoded.len(), 75);
     }
 }
