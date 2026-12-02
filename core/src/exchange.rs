@@ -834,27 +834,33 @@ fn rewrite_imported_note_links(
             let mut changed = false;
             let mut new_pairs: Vec<(String, String)> = Vec::with_capacity(pairs.len());
             if same_lib {
-                for (k, v) in pairs {
-                    if (k == "node" || k == "path")
+                let target_in_map = pairs.iter().any(|(k, v)| {
+                    (k == "node" || k == "path")
                         && v.trim().parse::<i64>().ok().and_then(|old| id_map.get(&old)).is_some()
-                    {
-                        let old = v.trim().parse::<i64>().unwrap();
-                        let new_id = id_map[&old];
-                        if new_id != old {
-                            changed = true;
-                        }
-                        new_pairs.push((k, new_id.to_string()));
-                    } else if k == "lib" && v != "." {
-                        if let Some(tl) = target_lib.filter(|s| !s.is_empty()) {
-                            if tl != v {
+                });
+                if target_in_map {
+                    for (k, v) in pairs {
+                        if (k == "node" || k == "path")
+                            && v.trim().parse::<i64>().ok().and_then(|old| id_map.get(&old)).is_some()
+                        {
+                            let old = v.trim().parse::<i64>().unwrap();
+                            let new_id = id_map[&old];
+                            if new_id != old {
                                 changed = true;
                             }
-                            new_pairs.push((k, tl.to_string()));
+                            new_pairs.push((k, new_id.to_string()));
+                        } else if k == "lib" && v != "." {
+                            if let Some(tl) = target_lib.filter(|s| !s.is_empty()) {
+                                if tl != v {
+                                    changed = true;
+                                }
+                                new_pairs.push((k, tl.to_string()));
+                            } else {
+                                new_pairs.push((k, v));
+                            }
                         } else {
                             new_pairs.push((k, v));
                         }
-                    } else {
-                        new_pairs.push((k, v));
                     }
                 }
             }
@@ -1958,5 +1964,21 @@ mod real {
         drop(lim_w);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rewrite_imported_note_links_preserves_unexported_external_targets() {
+        let mut id_map = std::collections::HashMap::new();
+        id_map.insert(10, 50);
+        let md = "[exported](smartlib://open?lib=src&node=10) and [outside](smartlib://open?lib=src&node=999)";
+        let rewritten = rewrite_imported_note_links(md, Some("src"), Some("dst"), &id_map);
+        assert!(
+            rewritten.contains("smartlib://open?lib=dst&node=50"),
+            "mapped note link must be rewritten: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("smartlib://open?lib=src&node=999"),
+            "unexported note link outside id_map must keep original lib=src: {rewritten}"
+        );
     }
 }

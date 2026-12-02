@@ -283,18 +283,62 @@ impl Exporter<'_> {
             }
             Src::Folder(rel) => {
                 let f = self.state.folder(&self.lib)?;
-                let a = f.article(rel, Some(&RenderOptions::default()))?;
-                let md = smart_library_core::exchange::html_to_md(&a.html.unwrap_or_default());
-                let src = format!("{} · {}", self.lib.title, rel);
-                let file = self.doc(&p.title, &md, &src)?;
-                m.insert("file".into(), json!(file));
                 let name = rel.rsplit('/').next().unwrap_or(rel);
-                if self.with_files && !folder::is_text(name) {
-                    let bytes = std::fs::read(f.root.join(rel)).map_err(|e| format!("{}: {}", rel, e))?;
-                    let original = format!("files/{}", rel);
-                    self.w.add_file(&original, &bytes)?;
-                    self.files += 1;
-                    m.insert("original".into(), json!(original));
+                let src = format!("{} · {}", self.lib.title, rel);
+                if let Some(kind) = folder::EditKind::of(name) {
+                    let raw = f.read_raw(rel)?;
+                    let editor_content = match kind {
+                        folder::EditKind::Markdown => folder::to_editor(&raw),
+                        _ => raw,
+                    };
+                    let file = match kind {
+                        folder::EditKind::Whiteboard => {
+                            let file = self.doc(
+                                &p.title,
+                                &smart_library_core::whiteboard::to_markdown(&editor_content),
+                                &src,
+                            )?;
+                            let data = self.w.add_data(&editor_content, "wb.json")?;
+                            m.insert("whiteboard".into(), json!(data));
+                            file
+                        }
+                        folder::EditKind::MindMap => {
+                            let file = self.doc(
+                                &p.title,
+                                &smart_library_core::mindmap::to_markdown(&editor_content),
+                                &src,
+                            )?;
+                            let data = self.w.add_data(&editor_content, "mm.json")?;
+                            m.insert("mindmap".into(), json!(data));
+                            file
+                        }
+                        folder::EditKind::Markdown => self.doc(&p.title, &editor_content, &src)?,
+                    };
+                    m.insert("file".into(), json!(file));
+                    for att in smart_library_core::attach::refs(&editor_content) {
+                        if self.attached.insert(att.clone()) {
+                            if let Some(path) = f.find_picture(&att) {
+                                if path.exists() {
+                                    let bytes = std::fs::read(&path)
+                                        .map_err(|e| format!("读取文件夹附件图片失败（{}）：{}", att, e))?;
+                                    self.w.add_file(&format!("attachments/{}", att), &bytes)?;
+                                    self.files += 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let a = f.article(rel, Some(&RenderOptions::default()))?;
+                    let md = smart_library_core::exchange::html_to_md(&a.html.unwrap_or_default());
+                    let file = self.doc(&p.title, &md, &src)?;
+                    m.insert("file".into(), json!(file));
+                    if self.with_files && !folder::is_text(name) {
+                        let bytes = std::fs::read(f.root.join(rel)).map_err(|e| format!("{}: {}", rel, e))?;
+                        let original = format!("files/{}", rel);
+                        self.w.add_file(&original, &bytes)?;
+                        self.files += 1;
+                        m.insert("original".into(), json!(original));
+                    }
                 }
             }
             Src::Zim(idx) => {
