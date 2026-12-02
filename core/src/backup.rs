@@ -47,6 +47,7 @@ fn read_limited(mut reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>
 const PENDING_DIR: &str = ".pending_restore";
 const BACKUP_OLD_DIR: &str = ".restore_bak";
 const READY_FILE: &str = "ready.json";
+const ROLLBACK_FAILED_FILE: &str = "rollback_failed.txt";
 /// Marker written after a successful `.smartbak` restore so that on first open
 /// of writable folder libraries, restored `marks.db` bookmarks are preserved
 /// and written back to `.smart-library/meta.json` instead of being wiped by
@@ -1079,6 +1080,16 @@ pub fn apply_pending_restore(
     data_dir: &Path,
 ) -> Result<Option<BackupManifest>, String> {
     let pending = data_dir.join(PENDING_DIR);
+    let rb_failed = pending.join(ROLLBACK_FAILED_FILE);
+    if rb_failed.is_file() {
+        let prev = fs::read_to_string(&rb_failed).unwrap_or_default();
+        return Err(format!(
+            "上次还原失败且自动回滚未完成，已阻止启动以避免加载混合版本数据（请检查 .restore_bak 手动恢复后移除 .pending_restore/{}）：{} {}",
+            ROLLBACK_FAILED_FILE,
+            prev.trim(),
+            ROLLBACK_FAILED_MARKER
+        ));
+    }
     let ready = pending.join(READY_FILE);
     if !ready.is_file() {
         return Ok(None);
@@ -1242,7 +1253,9 @@ pub fn apply_pending_restore(
 
     if let Err(err) = apply_res {
         if let Err(rb_err) = rollback_restore_journal(journal) {
-            return Err(format!("{} {} 回滚失败：{}", err, ROLLBACK_FAILED_MARKER, rb_err));
+            let msg = format!("{} {} 回滚失败：{}", err, ROLLBACK_FAILED_MARKER, rb_err);
+            let _ = fs::write(&rb_failed, msg.as_bytes());
+            return Err(msg);
         }
         return Err(err);
     }
@@ -1620,5 +1633,12 @@ mod tests {
         assert!(check_backup_write_limits("big.bin", MAX_ENTRY_BYTES + 1, 0, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES).is_err());
         assert!(check_backup_write_limits("part.bin", 1024, MAX_RESTORE_BYTES - 512, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES).is_err());
         assert!(check_backup_write_limits("ok.bin", 1024, 0, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES).is_ok());
+
+        // Verify rollback_failed.txt persistently blocks subsequent startups
+        let pending = data.join(PENDING_DIR);
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(pending.join(ROLLBACK_FAILED_FILE), b"disk full during rollback").unwrap();
+        let err = apply_pending_restore(&cfg, &data).unwrap_err();
+        assert!(is_rollback_failed_error(&err), "expected rollback_failed error, got: {}", err);
     }
 }

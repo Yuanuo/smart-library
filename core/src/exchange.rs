@@ -1155,7 +1155,7 @@ pub fn export_folder_dir(
         match crate::folder::EditKind::of(name) {
             Some(crate::folder::EditKind::Markdown) => {
                 let raw = std::fs::read(abs).map_err(|e| format!("{}: {}", src_rel, e))?;
-                let text = String::from_utf8_lossy(&raw);
+                let text = folder.read_raw(src_rel)?;
                 let editor = crate::folder::to_editor(&text);
                 for att in crate::attach::refs(&editor) {
                     used_attachments.insert(att);
@@ -1766,6 +1766,30 @@ mod real {
         assert!(note.content.contains("中文标题"), "got: {}", note.content);
         assert!(note.content.contains("这是中文正文"), "got: {}", note.content);
         assert!(!note.content.contains('\u{FFFD}'), "must not contain replacement char: {}", note.content);
+
+        // Partial export of a single GBK Markdown file with an image in a subdirectory (depth changes)
+        let sub_dir = src.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let pic = "5c990784000000000000000000000001.png";
+        let pic_dir = src.join(".smart-library/attachments/5c/99");
+        std::fs::create_dir_all(&pic_dir).unwrap();
+        std::fs::write(pic_dir.join(pic), b"pngdata").unwrap();
+        let sub_md = format!(
+            "# 子目录中文\n\n![](../.smart-library/attachments/5c/99/{})\n",
+            pic
+        );
+        let (sub_gbk, _, _) = encoding_rs::GBK.encode(&sub_md);
+        std::fs::write(sub_dir.join("pic.md"), sub_gbk.as_ref()).unwrap();
+        let folder2 = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default()).unwrap();
+        let single_pkg = base.join("single-gbk.smartdir");
+        export_folder_dir(&folder2, "单篇GBK", &["sub/pic.md".to_string()], false, &single_pkg, &mut |_, _, _| {}).unwrap();
+        let extract_dir = base.join("single-out");
+        std::fs::create_dir_all(&extract_dir).unwrap();
+        let mut spkg = Package::open(&single_pkg).unwrap();
+        extract_dir_package(&mut spkg, &extract_dir).unwrap();
+        let exported_md = std::fs::read_to_string(extract_dir.join("pic.md")).unwrap();
+        assert!(exported_md.contains("子目录中文"), "got: {}", exported_md);
+        assert!(!exported_md.contains('\u{FFFD}'), "must not contain replacement char: {}", exported_md);
 
         // Writer enforces single-entry and total-package limits
         let lim_path = base.join("lim.smartdir");
