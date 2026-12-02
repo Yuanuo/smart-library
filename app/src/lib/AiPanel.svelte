@@ -135,9 +135,6 @@
   let pickerTimer = null;
   let pickerInputEl = $state();
 
-  // Cache of fetched document texts (`lib|bookId|path` -> { title, text })
-  const docCache = new Map();
-
   const curPreset = $derived(activeAiPreset());
   const aiConfigured = $derived(isAiConfigured(curPreset));
 
@@ -590,16 +587,12 @@
     // 3. Explicitly referenced documents (`refs`)
     for (const r of refs) {
       const nid = r.node_id || r.nodeId || null;
-      const cacheKey = nid ? `${r.lib}|id:${nid}` : `${r.lib}|${r.bookId || ""}|${r.path || ""}`;
-      let fetched = docCache.get(cacheKey);
-      if (!fetched) {
-        try {
-          fetched = await api.aiDocText(r.lib, r.bookId || null, r.path || null, nid);
-          docCache.set(cacheKey, fetched);
-        } catch (e) {
-          blocks.push(`【引用文档《${r.title}》读取失败：${e}】`);
-          continue;
-        }
+      let fetched;
+      try {
+        fetched = await api.aiDocText(r.lib, r.bookId || null, r.path || null, nid);
+      } catch (e) {
+        blocks.push(`【引用文档《${r.title}》读取失败：${e}】`);
+        continue;
       }
       if (fetched?.text) {
         const clipped = fetched.text.length > 18000 ? fetched.text.slice(0, 18000) + "\n…（已截断）" : fetched.text;
