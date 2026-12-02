@@ -1161,7 +1161,8 @@ pub fn export_folder_dir(
                     used_attachments.insert(att);
                 }
                 let depth_changed = src_rel.matches('/').count() != dst_rel.matches('/').count();
-                if depth_changed && !crate::attach::refs(&editor).is_empty() {
+                let has_legacy_assets = text.contains(".assets/");
+                if (depth_changed || has_legacy_assets) && !crate::attach::refs(&editor).is_empty() {
                     let rewritten = crate::folder::attach_to_links(&editor, dst_rel);
                     w.add_file(&zip_path, rewritten.as_bytes())?;
                 } else {
@@ -1205,7 +1206,8 @@ pub fn export_folder_dir(
         }
         let disk = crate::attach::sharded(&attach_root, att)
             .filter(|p| p.is_file())
-            .or_else(|| crate::attach::path_of(&attach_root, att).filter(|p| p.is_file()));
+            .or_else(|| crate::attach::path_of(&attach_root, att).filter(|p| p.is_file()))
+            .or_else(|| folder.find_picture(att));
         if let Some(p) = disk {
             if let Ok(bytes) = std::fs::read(p) {
                 let shard = crate::attach::shard_of(att).unwrap_or_default();

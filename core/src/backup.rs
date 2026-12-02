@@ -448,6 +448,40 @@ fn compression_for_ext(path: &Path) -> CompressionMethod {
     }
 }
 
+/// Cross-process / cross-instance lock guard backed by `<data_dir>/.backup.lock`.
+/// Hot backups acquire an exclusive lock; cross-DB note-delete and trash-restore
+/// operations acquire a shared lock so no note can be dropped between `notes.db`
+/// and `snapshots.db` even when multiple instances share the same data directory.
+pub struct BackupLock(#[allow(dead_code)] File);
+
+const BACKUP_LOCK_FILE: &str = ".backup.lock";
+
+fn open_backup_lock_file(data_dir: &Path) -> Result<File, String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("无法创建数据目录：{}", e))?;
+    let lock_path = data_dir.join(BACKUP_LOCK_FILE);
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| format!("无法打开备份锁文件（{}）：{}", lock_path.display(), e))
+}
+
+pub fn lock_backup_exclusive(data_dir: &Path) -> Result<BackupLock, String> {
+    let f = open_backup_lock_file(data_dir)?;
+    f.lock()
+        .map_err(|e| format!("获取备份独占锁失败：{}", e))?;
+    Ok(BackupLock(f))
+}
+
+pub fn lock_backup_shared(data_dir: &Path) -> Result<BackupLock, String> {
+    let f = open_backup_lock_file(data_dir)?;
+    f.lock_shared()
+        .map_err(|e| format!("获取备份共享锁失败：{}", e))?;
+    Ok(BackupLock(f))
+}
+
 /// Create a consistent `.smartbak` archive from `config_dir` and `data_dir`.
 pub fn create_backup(
     config_dir: &Path,
@@ -456,6 +490,7 @@ pub fn create_backup(
     app_version: &str,
     options: &BackupOptions,
 ) -> Result<BackupResult, String> {
+    let _backup_lock = lock_backup_exclusive(data_dir)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录：{}", e))?;
     }
@@ -628,6 +663,12 @@ pub fn create_backup(
         };
         let manifest_bytes =
             serde_json::to_vec_pretty(&manifest).map_err(|e| format!("序列化清单失败：{}", e))?;
+        if manifest_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "备份清单超过大小上限（{} MB），无法生成可还原的备份包",
+                MAX_MANIFEST_BYTES / (1024 * 1024)
+            ));
+        }
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         zip.start_file("manifest.json", opts)
             .map_err(|e| format!("写入清单失败：{}", e))?;
@@ -933,17 +974,19 @@ fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
-/// Copy a database next to its target, drop the stale WAL/SHM sidecars, and
-/// only then rename it into place.
+/// Copy a database next to its target, rename it into place, and drop stale
+/// WAL/SHM sidecars only after the rename succeeds (so a locked target file
+/// never loses its committed WAL before replacement).
 fn copy_sqlite_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     let tmp = restore_tmp_path(dst, "db");
     let _ = fs::remove_file(&tmp);
     fs::copy(src, &tmp).map_err(|e| format!("复制数据库失败（{}）：{}", src.display(), e))?;
-    remove_sqlite_sidecars(dst);
     fs::rename(&tmp, dst).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("替换数据库失败（{}）：{}", dst.display(), e)
-    })
+    })?;
+    remove_sqlite_sidecars(dst);
+    Ok(())
 }
 
 /// Replace a directory by copying into a sibling, moving the old directory
@@ -1167,9 +1210,11 @@ pub fn apply_pending_restore(
                 let bak = bak_root.join("data").join(db_name);
                 let existed = dst.is_file();
                 backup_existing_sqlite(&dst, &bak)?;
+                // Record in rollback journal BEFORE mutating `dst` so a partial
+                // failure still restores the full pre-restore database from `.restore_bak`.
+                journal.push(RollbackEntry::Sqlite { dst: dst.clone(), bak, existed });
                 copy_sqlite_atomic(&src, &dst)
                     .map_err(|e| format!("还原数据库失败（{}）：{}", db_name, e))?;
-                journal.push(RollbackEntry::Sqlite { dst, bak, existed });
             }
         }
         let pending_ws = pending_data.join("workspace.json");
@@ -1184,6 +1229,7 @@ pub fn apply_pending_restore(
 
         // 3. Restore internal note repos (`repos/<id>/notes.db` + `attachments/`)
         let pending_repos = pending_data.join("repos");
+        let mut restored_repos: HashSet<std::ffi::OsString> = HashSet::new();
         if pending_repos.is_dir() {
             for entry in fs::read_dir(&pending_repos).map_err(|e| e.to_string())?.flatten() {
                 let src_repo = entry.path();
@@ -1191,6 +1237,7 @@ pub fn apply_pending_restore(
                     continue;
                 }
                 let repo_name = entry.file_name();
+                restored_repos.insert(repo_name.clone());
                 let dst_repo = data_dir.join("repos").join(&repo_name);
                 let bak_repo = bak_root.join("data").join("repos").join(&repo_name);
                 fs::create_dir_all(&dst_repo).map_err(|e| e.to_string())?;
@@ -1201,9 +1248,9 @@ pub fn apply_pending_restore(
                     let bak_db = bak_repo.join("notes.db");
                     let existed = dst_db.is_file();
                     backup_existing_sqlite(&dst_db, &bak_db)?;
+                    journal.push(RollbackEntry::Sqlite { dst: dst_db.clone(), bak: bak_db, existed });
                     copy_sqlite_atomic(&src_db, &dst_db)
                         .map_err(|e| format!("还原笔记库失败（{}）：{}", dst_db.display(), e))?;
-                    journal.push(RollbackEntry::Sqlite { dst: dst_db, bak: bak_db, existed });
                     // Drop stale rebuildable index/title caches for this repo.
                     let _ = fs::remove_dir_all(dst_repo.join("index"));
                     let _ = fs::remove_file(dst_repo.join("titles.bin"));
@@ -1233,6 +1280,27 @@ pub fn apply_pending_restore(
                 }
             }
         }
+        // Back up and remove any post-backup repo directories not present in the
+        // restored archive so newly created libraries with default IDs cannot
+        // accidentally inherit orphaned private `notes.db` files.
+        let dst_repos_root = data_dir.join("repos");
+        if dst_repos_root.is_dir() {
+            for entry in fs::read_dir(&dst_repos_root).map_err(|e| e.to_string())?.flatten() {
+                let dst_repo = entry.path();
+                if !dst_repo.is_dir() {
+                    continue;
+                }
+                let repo_name = entry.file_name();
+                if restored_repos.contains(&repo_name) {
+                    continue;
+                }
+                let bak_repo = bak_root.join("data").join("repos").join(&repo_name);
+                backup_existing_dir_atomic(&dst_repo, &bak_repo)?;
+                journal.push(RollbackEntry::Dir { dst: dst_repo.clone(), bak: bak_repo, existed: true });
+                fs::remove_dir_all(&dst_repo)
+                    .map_err(|e| format!("清理多余知识库目录失败（{}）：{}", dst_repo.display(), e))?;
+            }
+        }
 
         // 4. Optional dictionaries
         let pending_dicts = pending_data.join("dicts");
@@ -1248,6 +1316,18 @@ pub fn apply_pending_restore(
             relocate_managed_dict_paths(config_dir, manifest.source_dicts_dir.as_deref(), &dst_dicts);
         }
 
+        // 5. Record that `marks.db` was just restored from a full backup so writable
+        // folder libraries push restored bookmarks back to `.smart-library/meta.json`
+        // instead of letting stale sidecar files overwrite them on first load.
+        // Fail and roll back if this marker cannot be written.
+        let marker_dst = data_dir.join(RESTORE_MARKS_MARKER);
+        let marker_bak = bak_root.join("data").join(RESTORE_MARKS_MARKER);
+        let marker_existed = marker_dst.is_file();
+        backup_existing_file(&marker_dst, &marker_bak)?;
+        write_file_atomic(&marker_dst, b"*")
+            .map_err(|e| format!("写入还原书签优先标记失败：{}", e))?;
+        journal.push(RollbackEntry::File { dst: marker_dst, bak: marker_bak, existed: marker_existed });
+
         Ok(())
     })();
 
@@ -1259,11 +1339,6 @@ pub fn apply_pending_restore(
         }
         return Err(err);
     }
-
-    // Record that `marks.db` was just restored from a full backup so writable
-    // folder libraries push restored bookmarks back to `.smart-library/meta.json`
-    // instead of letting stale sidecar files overwrite them on first load.
-    let _ = fs::write(data_dir.join(RESTORE_MARKS_MARKER), b"*");
 
     // Never replay this archive: if the staging directory cannot be deleted
     // (a locked file, antivirus), remove the commit marker first so the next
@@ -1640,5 +1715,47 @@ mod tests {
         fs::write(pending.join(ROLLBACK_FAILED_FILE), b"disk full during rollback").unwrap();
         let err = apply_pending_restore(&cfg, &data).unwrap_err();
         assert!(is_rollback_failed_error(&err), "expected rollback_failed error, got: {}", err);
+    }
+
+    #[test]
+    fn restore_removes_post_backup_extra_repos_and_fails_when_marks_marker_unwritable() {
+        let root = make_temp_dir("sl-bak-extra-repo").unwrap();
+        let src_cfg = root.0.join("src_cfg");
+        let src_data = root.0.join("src_data");
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("repos/lib-1")).unwrap();
+        let _notes = crate::notes::NotesStore::open(&src_data.join("repos/lib-1/notes.db")).unwrap();
+
+        let archive = root.0.join("snap.smartbak");
+        create_backup(
+            &src_cfg,
+            &src_data,
+            &archive,
+            "26.12.02",
+            &BackupOptions { include_secrets: true, include_dicts: false },
+        )
+        .unwrap();
+
+        // Destination has a post-backup private repo `lib-2`
+        let dst_cfg = root.0.join("dst_cfg");
+        let dst_data = root.0.join("dst_data");
+        fs::create_dir_all(&dst_cfg).unwrap();
+        fs::create_dir_all(dst_data.join("repos/lib-2")).unwrap();
+        let priv_notes = crate::notes::NotesStore::open(&dst_data.join("repos/lib-2/notes.db")).unwrap();
+        priv_notes.create(None, "私人笔记", "机密").unwrap();
+        drop(priv_notes);
+
+        // 1. Making RESTORE_MARKS_MARKER a directory must fail restore & roll back cleanly
+        stage_restore(&archive, &dst_data).unwrap();
+        fs::create_dir_all(dst_data.join(RESTORE_MARKS_MARKER)).unwrap();
+        assert!(apply_pending_restore(&dst_cfg, &dst_data).is_err());
+        assert!(dst_data.join("repos/lib-2/notes.db").is_file(), "rollback must preserve lib-2");
+
+        // 2. Remove blocker -> restore succeeds and removes orphaned post-backup `repos/lib-2`
+        fs::remove_dir_all(dst_data.join(RESTORE_MARKS_MARKER)).unwrap();
+        apply_pending_restore(&dst_cfg, &dst_data).unwrap();
+        assert!(dst_data.join("repos/lib-1/notes.db").is_file());
+        assert!(!dst_data.join("repos/lib-2").exists(), "orphaned post-backup repo must be removed");
+        assert!(dst_data.join(BACKUP_OLD_DIR).join("data/repos/lib-2/notes.db").is_file());
     }
 }
