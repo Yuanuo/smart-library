@@ -851,13 +851,31 @@ impl AppState {
                 (Some(b), String::new())
             } else {
                 let resolved_path = if !m.node_id.is_empty() {
-                    self.resolve_from_node_id(&l.id, &m.node_id)
+                    if let Some(p) = self
+                        .resolve_from_node_id(&l.id, &m.node_id)
                         .map(|t| t.path)
                         .filter(|p| !p.is_empty())
+                    {
+                        Some(p)
+                    } else {
+                        // The mark explicitly identifies a node_id, but that node no
+                        // longer resolves. Only fall back to `m.path` if the node at
+                        // `m.path` still has the SAME node_id; never attach old tags
+                        // to a different file that later occupied the same path.
+                        let current_nid = self.resolve_to_node_id(&l.id, None, &m.path);
+                        if current_nid.as_deref() == Some(m.node_id.as_str()) {
+                            Some(m.path.clone())
+                        } else {
+                            continue;
+                        }
+                    }
                 } else {
-                    None
+                    Some(m.path.clone())
                 };
-                (None, resolved_path.unwrap_or_else(|| m.path.clone()))
+                let Some(path) = resolved_path else {
+                    continue;
+                };
+                (None, path)
             };
             let prop_nid = self
                 .resolve_to_node_id(&l.id, book_id.as_deref(), &path)
@@ -2364,6 +2382,183 @@ mod tests {
                 .unwrap();
         assert_eq!(saved_snap.metas, cur_snap.metas);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_node_marks_does_not_attach_old_tags_to_new_file_at_same_path() {
+        let root = std::env::temp_dir().join(format!("sl-nodeid-reuse-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let folder_dir = root.join("folder");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&folder_dir).unwrap();
+        fs::write(folder_dir.join("doc.md"), "# 旧文档").unwrap();
+
+        let lib = Library {
+            id: "f-reuse".into(),
+            title: "文件夹".into(),
+            kind: "folder".into(),
+            source: folder_dir.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+
+        let state = AppState::new(cfg.clone(), data.clone());
+        state.libraries.write().unwrap().push(lib.clone());
+        let f = state.folder(&lib).unwrap();
+        f.assign_node_ids(false).unwrap();
+        let old_nid = f.stored_node_id("doc.md").unwrap();
+        assert!(!old_nid.is_empty());
+
+        // Add legacy node mark tied to old_nid at "doc.md"
+        state
+            .marks
+            .set_node_tags_by_id(
+                &lib.id,
+                &old_nid,
+                None,
+                "doc.md",
+                &lib.title,
+                "旧文档",
+                &["旧标签".into()],
+            )
+            .unwrap();
+
+        // Replace doc.md with a brand-new file that has a DIFFERENT node_id
+        fs::remove_file(folder_dir.join("doc.md")).unwrap();
+        fs::write(folder_dir.join("doc.md"), "# 全新文档").unwrap();
+        fs::write(
+            folder_dir.join(".meta.json"),
+            r#"{"list":[{"name":"doc.md","id":"n1111111111111111"}]}"#,
+        )
+        .unwrap();
+        // Force fresh folder + node id cache
+        state.folders.write().unwrap().remove(&lib.id);
+        state.folder_node_indexes.write().unwrap().remove(&lib.id);
+        let f2 = state.folder(&lib).unwrap();
+        let new_nid = f2.stored_node_id("doc.md").unwrap();
+        assert_ne!(new_nid, old_nid);
+
+        // Run migration: must NOT copy "旧标签" onto the new file and must NOT delete the old mark
+        state.migrate_node_marks_to_props(Some(&lib.id));
+        let new_dims = f2.dir_meta_own_dims("doc.md");
+        assert!(
+            new_dims.get("tags").is_none_or(|t| !t.contains(&"旧标签".to_string())),
+            "new file at reused path must not inherit old tags: {:?}",
+            new_dims
+        );
+        let remaining = state
+            .marks
+            .list(
+                &smart_library_core::marks::MarkFilter {
+                    kinds: vec!["node".into()],
+                    lib: Some(lib.id.clone()),
+                    ..Default::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(remaining.len(), 1, "old mark should not be deleted");
+        assert_eq!(remaining[0].node_id, old_nid);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restored_backup_marks_win_over_stale_writable_folder_sidecar() {
+        let root = std::env::temp_dir().join(format!("sl-restore-marks-win-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let folder_dir = root.join("folder");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&folder_dir).unwrap();
+        fs::write(folder_dir.join("a.md"), "# 文档 A").unwrap();
+
+        let lib = Library {
+            id: "f-restore".into(),
+            title: "可写文件夹".into(),
+            kind: "folder".into(),
+            source: folder_dir.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        fs::write(
+            cfg.join("libraries.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({ "libraries": [&lib] })).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Add bookmark and take backup
+        let archive = root.join("bak.smartbak");
+        let filter_all = smart_library_core::marks::MarkFilter {
+            lib: Some(lib.id.clone()),
+            ..Default::default()
+        };
+        {
+            let state = AppState::new(cfg.clone(), data.clone());
+            let _ = state.folder(&lib).unwrap();
+            let nid = state.resolve_to_node_id(&lib.id, None, "a.md").unwrap_or_default();
+            state
+                .marks
+                .add(
+                    &smart_library_core::marks::MarkNew {
+                        kind: "clip".into(),
+                        lib: lib.id.clone(),
+                        lib_title: lib.title.clone(),
+                        book_id: None,
+                        path: "a.md".into(),
+                        node_id: nid,
+                        doc_title: "文档 A".into(),
+                        author: String::new(),
+                        quote: "重要书签".into(),
+                        note: String::new(),
+                        lb: None,
+                    },
+                    &[],
+                )
+                .unwrap();
+            state.sidecar_sync(&lib.id);
+            smart_library_core::backup::create_backup(
+                &cfg,
+                &data,
+                &archive,
+                "26.12.01",
+                &smart_library_core::backup::BackupOptions { include_secrets: true, include_dicts: false },
+            )
+            .unwrap();
+
+            // 2. Delete bookmark (updates both marks.db and external folder's .smart-library/meta.json)
+            for m in state.marks.list(&filter_all, 50).unwrap() {
+                state.marks.delete(m.id).unwrap();
+            }
+            state.sidecar_sync(&lib.id);
+            assert!(state.marks.list(&filter_all, 50).unwrap().is_empty());
+        }
+
+        // 3. Stage & apply backup restore
+        smart_library_core::backup::stage_restore(&archive, &data).unwrap();
+        smart_library_core::backup::apply_pending_restore(&cfg, &data).unwrap();
+
+        // 4. Restart AppState and open the writable folder: restored bookmark must survive!
+        let restored_state = AppState::new(cfg.clone(), data.clone());
+        let _ = restored_state.folder(&lib).unwrap();
+        let marks = restored_state.marks.list(&filter_all, 50).unwrap();
+        assert_eq!(marks.len(), 1, "restored bookmark must not be wiped by stale sidecar");
+        assert_eq!(marks[0].quote, "重要书签");
+
+        // Sidecar on disk must also be synced back to include the restored bookmark
+        let sc = smart_library_core::sidecar::read(&folder_dir, &lib.id).unwrap().unwrap();
+        assert_eq!(sc.marks.len(), 1);
+        assert_eq!(sc.marks[0].quote, "重要书签");
+
+        drop(restored_state);
         let _ = fs::remove_dir_all(&root);
     }
 }

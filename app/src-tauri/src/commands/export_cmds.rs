@@ -39,6 +39,7 @@ enum Src {
     Cbeta { book: String, from: Option<String>, to: Option<String> },
     Html(String),
     Folder(String),
+    Zim(usize),
 }
 
 struct Plan {
@@ -176,7 +177,37 @@ impl Exporter<'_> {
         m.insert("title".into(), json!(p.title));
         // the user's properties of the node travel with it
         if let Some((book, path)) = &p.key {
-            let own = self.state.props.get(&self.lib.id, book.as_deref(), path).unwrap_or_default();
+            let mut own = if self.lib.kind == "folder" {
+                self.state
+                    .folder(&self.lib)
+                    .map(|f| f.dir_meta_own_dims(path))
+                    .unwrap_or_default()
+            } else {
+                Dims::new()
+            };
+            let merge_dims = |dst: &mut Dims, src: Dims| {
+                for (k, v) in src {
+                    if k == "tags" {
+                        let entry = dst.entry(k).or_default();
+                        for t in v {
+                            let t = t.trim();
+                            if !t.is_empty() && !entry.iter().any(|x| x == t) {
+                                entry.push(t.to_string());
+                            }
+                        }
+                    } else {
+                        dst.entry(k).or_insert(v);
+                    }
+                }
+            };
+            if let Some(nid) = self.state.resolve_to_node_id(&self.lib.id, book.as_deref(), path) {
+                if let Ok(by_id) = self.state.props.get_by_id(&self.lib.id, &nid) {
+                    merge_dims(&mut own, by_id);
+                }
+            }
+            if let Ok(by_path) = self.state.props.get(&self.lib.id, book.as_deref(), path) {
+                merge_dims(&mut own, by_path);
+            }
             if !own.is_empty() {
                 m.insert("props".into(), json!(own));
             }
@@ -258,6 +289,18 @@ impl Exporter<'_> {
                     self.files += 1;
                     m.insert("original".into(), json!(original));
                 }
+            }
+            Src::Zim(idx) => {
+                let z = self.state.zim(&self.lib)?;
+                let a = {
+                    let mut guard = z.lock().unwrap();
+                    guard.article(*idx, Some(&RenderOptions::default()))?
+                };
+                let md = smart_library_core::exchange::html_to_md(&a.html.unwrap_or_default());
+                let rel = p.key.as_ref().map(|(_, path)| path.as_str()).unwrap_or("");
+                let src = format!("{} · {}", self.lib.title, rel);
+                let file = self.doc(&p.title, &md, src.trim_end_matches([' ', '·']))?;
+                m.insert("file".into(), json!(file));
             }
         }
         for c in &p.children {
@@ -346,6 +389,25 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
                         plans.push(plan_of_note(&s, *id)?);
                     }
                 }
+            }
+        }
+        "zim" => {
+            let z = state.zim(&l)?;
+            let guard = z.lock().unwrap();
+            for i in guard.article_jobs() {
+                let entry = &guard.entries[i];
+                let title = if entry.title.trim().is_empty() {
+                    entry.path.clone()
+                } else {
+                    entry.title.clone()
+                };
+                plans.push(Plan {
+                    title,
+                    src: Src::Zim(i),
+                    note: None,
+                    key: Some((None, entry.path.clone())),
+                    children: Vec::new(),
+                });
             }
         }
         _ => {

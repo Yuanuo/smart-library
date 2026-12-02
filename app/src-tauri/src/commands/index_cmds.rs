@@ -870,76 +870,116 @@ pub async fn build_index(
                     }
                 }
             }
-            if dir.exists() {
-                std::fs::remove_dir_all(&dir).map_err(|e| format!("无法删除旧索引：{}", e))?;
+            // Build the full index into a sibling staging directory first so a
+            // failure or abrupt exit leaves the previous working index intact.
+            let build_dir = dir.with_file_name("index.building");
+            if build_dir.exists() {
+                std::fs::remove_dir_all(&build_dir)
+                    .map_err(|e| format!("无法清理旧的临时索引目录：{}", e))?;
             }
             let mut issues = Vec::new();
-            let stats = match &source {
-                IndexSource::Zim(archive) => {
-                    let mut z = archive.lock().unwrap();
-                    let jobs = z.article_jobs();
-                    let total = jobs.len();
-                    let docs = jobs.into_iter().map(|i| z.index_doc(i));
-                    smart_library_core::search::build_index_with_stage(
-                        &dir,
-                        serde_json::json!({"kind": "zim", "data_version": zim_stamp}),
-                        total,
-                        docs,
-                        &overlay,
-                        progress,
-                        &mut emit_stage,
-                    )?
+            let build_res = (|| -> Result<smart_library_core::search::BuildStats, String> {
+                let stats = match &source {
+                    IndexSource::Zim(archive) => {
+                        let mut z = archive.lock().unwrap();
+                        let jobs = z.article_jobs();
+                        let total = jobs.len();
+                        let docs = jobs.into_iter().map(|i| z.index_doc(i));
+                        smart_library_core::search::build_index_with_stage(
+                            &build_dir,
+                            serde_json::json!({"kind": "zim", "data_version": zim_stamp}),
+                            total,
+                            docs,
+                            &overlay,
+                            progress,
+                            &mut emit_stage,
+                        )?
+                    }
+                    IndexSource::Notes(n) => {
+                        let batch = n
+                            .index_changes(None)?
+                            .expect("an index build reads every note");
+                        let docs = notes::docs(&batch.rows, &lib_title);
+                        let meta = serde_json::json!({ "kind": "notes", "data_version": notes::index_version(batch.revision) });
+                        let stats = smart_library_core::search::build_index_with_stage(
+                            &build_dir,
+                            meta,
+                            docs.len(),
+                            docs.into_iter().map(Ok),
+                            &overlay,
+                            progress,
+                            &mut emit_stage,
+                        )?;
+                        let _ = n.prune_index_changes(batch.revision);
+                        stats
+                    }
+                    IndexSource::Folder(f) => {
+                        let files = f.files();
+                        let meta = serde_json::json!({
+                            "kind": "folder",
+                            "data_version": f.fingerprint(&files),
+                        });
+                        let stats = smart_library_core::search::build_index_with_stage(
+                            &build_dir,
+                            meta,
+                            files.len(),
+                            f.docs_with_properties(&files, Some(&overlay), |issue| issues.push(issue)),
+                            &props::Overlay::default(),
+                            progress,
+                            &mut emit_stage,
+                        )?;
+                        emit_stage("保存快照…");
+                        save_folder_snapshot(&build_dir, &folder_snapshot_map(f, &files, &overlay));
+                        stats
+                    }
+                    IndexSource::Html(bc, t) => {
+                        SearchIndex::build_html_with_stage(bc, t, &build_dir, &overlay, progress, &mut emit_stage)?
+                    }
+                    IndexSource::Cbeta(bc) => {
+                        SearchIndex::build_with_stage(bc, &build_dir, &overlay, progress, &mut emit_stage)?
+                    }
+                };
+                if !matches!(source, IndexSource::Folder(_)) {
+                    issues.extend(stats.skipped.iter().map(|reason| folder::FolderIndexIssue {
+                        path: String::new(), reason: reason.clone(), metadata_only: false,
+                    }));
                 }
-                IndexSource::Notes(n) => {
-                    let batch = n
-                        .index_changes(None)?
-                        .expect("an index build reads every note");
-                    let docs = notes::docs(&batch.rows, &lib_title);
-                    let meta = serde_json::json!({ "kind": "notes", "data_version": notes::index_version(batch.revision) });
-                    let stats = smart_library_core::search::build_index_with_stage(
-                        &dir,
-                        meta,
-                        docs.len(),
-                        docs.into_iter().map(Ok),
-                        &overlay,
-                        progress,
-                        &mut emit_stage,
-                    )?;
-                    let _ = n.prune_index_changes(batch.revision);
-                    stats
-                }
-                IndexSource::Folder(f) => {
-                    let files = f.files();
-                    let meta = serde_json::json!({
-                        "kind": "folder",
-                        "data_version": f.fingerprint(&files),
-                    });
-                    let stats = smart_library_core::search::build_index_with_stage(
-                        &dir,
-                        meta,
-                        files.len(),
-                        f.docs_with_properties(&files, Some(&overlay), |issue| issues.push(issue)),
-                        &props::Overlay::default(),
-                        progress,
-                        &mut emit_stage,
-                    )?;
-                    emit_stage("保存快照…");
-                    save_folder_snapshot(&dir, &folder_snapshot_map(f, &files, &overlay));
-                    stats
-                }
-                IndexSource::Html(bc, t) => {
-                    SearchIndex::build_html_with_stage(bc, t, &dir, &overlay, progress, &mut emit_stage)?
-                }
-                IndexSource::Cbeta(bc) => {
-                    SearchIndex::build_with_stage(bc, &dir, &overlay, progress, &mut emit_stage)?
+                save_index_report(&build_dir, &issues);
+                Ok(stats)
+            })();
+            let stats = match build_res {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                    return Err(e);
                 }
             };
-            if !matches!(source, IndexSource::Folder(_)) {
-                issues.extend(stats.skipped.iter().map(|reason| folder::FolderIndexIssue {
-                    path: String::new(), reason: reason.clone(), metadata_only: false,
-                }));
+            // Drop any cached handle that might have been reopened during the build
+            // so Windows allows renaming `dir` aside.
+            app.state::<AppState>().indexes.write().unwrap().remove(&lib);
+            let old_dir = dir.with_file_name("index.old");
+            if old_dir.exists() {
+                let _ = std::fs::remove_dir_all(&old_dir);
             }
-            save_index_report(&dir, &issues);
+            let moved_old = if dir.exists() {
+                if let Err(e) = std::fs::rename(&dir, &old_dir) {
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                    return Err(format!("无法切换旧索引目录：{}", e));
+                }
+                true
+            } else {
+                false
+            };
+            if let Err(e) = std::fs::rename(&build_dir, &dir) {
+                if moved_old {
+                    let _ = std::fs::rename(&old_dir, &dir);
+                }
+                let _ = std::fs::remove_dir_all(&build_dir);
+                return Err(format!("无法激活新索引目录：{}", e));
+            }
+            if moved_old {
+                let _ = std::fs::remove_dir_all(&old_dir);
+            }
             Ok(format!(
                 "已索引 {} 篇，用时 {:.0} 秒{}",
                 stats.volumes,
