@@ -14,7 +14,7 @@
 import { createDockview } from "dockview-core";
 import { mount, unmount } from "svelte";
 import { emit, emitTo, listen } from "@tauri-apps/api/event";
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { WebviewWindow, getAllWebviewWindows } from "@tauri-apps/api/webviewWindow";
 import * as api from "./api.js";
 import ReaderPanel from "./ReaderPanel.svelte";
 import FolderPanel from "./FolderPanel.svelte";
@@ -1803,9 +1803,39 @@ async function preparePopout(tab, info) {
   return win;
 }
 
+async function prepareAiChatWindow(win) {
+  const id = ++draftCheckSeq;
+  let resolve;
+  const result = new Promise((done) => { resolve = done; });
+  const off = await listen("aichat-draft-checked", ({ payload }) => {
+    if (payload.id === id && payload.label === win.label) resolve(payload.error);
+  });
+  try {
+    const offClosed = await win.once("tauri://destroyed", () => resolve(null));
+    try {
+      await emitTo(win.label, "aichat-check-draft", { id });
+      const error = await result;
+      if (error) {
+        await win.setFocus().catch(() => {});
+        throw new Error(error);
+      }
+    } finally {
+      offClosed();
+    }
+  } finally {
+    off();
+  }
+}
+
 export async function flushDrafts() {
   await prepareClose(readerClose.keys());
   for (const [tab, info] of Object.entries(popouts)) await preparePopout(tab, info);
+  const allWins = await getAllWebviewWindows().catch(() => []);
+  for (const win of allWins) {
+    if (win.label.startsWith("aichat-win-")) {
+      await prepareAiChatWindow(win);
+    }
+  }
 }
 
 /** Close one document (main tab and any pop-out window) after flushing drafts. */

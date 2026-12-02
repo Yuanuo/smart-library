@@ -312,7 +312,7 @@
     return clause.slice(0, 16) || "新会话";
   }
 
-  async function persistSession() {
+  async function persistSession({ throwOnError = false } = {}) {
     if (!messages.length) return;
     const epoch = sessionEpoch;
     const targetSessionId = sessionId;
@@ -339,6 +339,10 @@
       onSessionChange?.({ sessionId: id, title: cleanTitle });
     } catch (e) {
       console.warn("save ai session", e);
+      errorMsg = `保存对话失败：${e?.message || e}`;
+      if (throwOnError) {
+        throw e instanceof Error ? e : new Error(String(e));
+      }
     }
   }
 
@@ -677,8 +681,8 @@
   });
 
   export async function flushBeforeClose() {
-    if (busy) stopStream();
-    await persistSession();
+    if (busy) stopStream({ persist: false });
+    await persistSession({ throwOnError: true });
     return { sessionId, title: sessionTitle || "AI 助手" };
   }
 
@@ -699,7 +703,7 @@
     }
   });
 
-  function stopStream() {
+  function stopStream({ persist = true } = {}) {
     abortedRun = true;
     if (activeReqId) {
       api.aiAbort(activeReqId).catch(() => {});
@@ -711,7 +715,7 @@
       waiter.resolve([]);
     }
     busy = false;
-    persistSession();
+    if (persist) persistSession();
   }
 
   function streamOnce(apiMessages, tools) {

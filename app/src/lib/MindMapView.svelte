@@ -420,7 +420,7 @@
     wait?.disconnect();
     gone = true;
     clearTimeout(timer);
-    if (!readonly && !blocked && mind && dirty && !saving) api.saveNote(lib, path, dataText()).catch(() => {});
+    if (!readonly && !blocked && mind && dirty && !saving) api.saveNote(lib, path, dataText(), loadedStamp).catch(() => {});
     mind?.destroy?.();
   });
 

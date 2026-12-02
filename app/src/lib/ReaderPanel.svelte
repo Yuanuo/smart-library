@@ -212,7 +212,14 @@
         }
         const dirty = hasUnsavedEdits();
         const newStamp = v.stamp ?? null;
-        vol = v;
+        const keepGraphicalDraft =
+          dirty &&
+          vol?.writable &&
+          (vol.content_type === "mindmap" || vol.content_type === "whiteboard") &&
+          v.content_type === vol.content_type;
+        if (!keepGraphicalDraft) {
+          vol = v;
+        }
         error = "";
         // the draft is read once, and again when the note changed outside; a new
         // search or jump in the same note must not take the editor away from the user
