@@ -257,7 +257,7 @@
     } else if (scopeKind === "chat" && initialSessionId && initialSessionId !== loadedInitId) {
       loadedInitId = initialSessionId;
       untrack(() => {
-        api.aiSessionGet(initialSessionId).then((s) => s && applyLoadedSession(s)).catch(() => {});
+        selectSession(initialSessionId);
       });
     }
   });
@@ -358,12 +358,22 @@
   }
 
   async function selectSession(id) {
-    if (busy) stopStream();
+    const epoch = sessionEpoch;
     try {
+      await flushBeforeClose();
       const s = await api.aiSessionGet(id);
-      if (s) applyLoadedSession(s);
+      if (s && epoch === sessionEpoch) applyLoadedSession(s);
     } catch (e) {
       errorMsg = String(e);
+    }
+  }
+
+  async function startNewSession() {
+    try {
+      await flushBeforeClose();
+      newSession();
+    } catch {
+      // Keep the active conversation available for retry.
     }
   }
 
@@ -375,6 +385,7 @@
     sessionTitle = "";
     customTitled = false;
     messages = [];
+    refs = [];
     quotes = [];
     errorMsg = "";
     statusMsg = "";
@@ -404,7 +415,7 @@
     seenIncoming = inc.nonce;
     untrack(() => {
       if (inc.sessionId) {
-        api.aiSessionGet(inc.sessionId).then((s) => s && applyLoadedSession(s)).catch(() => {});
+        selectSession(inc.sessionId);
       }
       if (inc.sourceDoc?.lib && (inc.sourceDoc?.path || inc.sourceDoc?.bookId)) {
         addRefItem(inc.sourceDoc);
@@ -468,6 +479,7 @@
         libTitle: it.lib_title || it.libTitle || "",
       };
       refs = [...refs, entry];
+      dirtySession = true;
       if (!node_id && lib && (path || bookId)) {
         api.resolveNode(lib, bookId, path || null).then((res) => {
           if (!res?.node_id) return;
@@ -487,6 +499,7 @@
 
   function removeRef(i) {
     refs = refs.filter((_, idx) => idx !== i);
+    dirtySession = true;
   }
 
   /** Handle nodes dragged from the left library tree (`data-scope-drop`). */
@@ -1004,7 +1017,7 @@
       {/each}
     </select>
     <span class="grow"></span>
-    <button class="icon-btn" onclick={newSession} title="新建对话">＋新对话</button>
+    <button class="icon-btn" onclick={startNewSession} title="新建对话">＋新对话</button>
     <button class="icon-btn" class:on={showHistory} onclick={() => (showHistory = true)} title="查看、搜索或恢复会话历史">历史</button>
     {#if onPopout}
       <button class="icon-btn" onclick={popOutToWindow} title="在独立窗口中打开">新窗口</button>
