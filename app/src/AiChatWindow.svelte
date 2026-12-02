@@ -31,7 +31,14 @@
         closing = false;
       }
     });
+    const handledCheckIds = new Set();
     const offCheck = win.listen("aichat-check-draft", async ({ payload }) => {
+      const checkId = payload?.id;
+      await emit("aichat-check-ack", { id: checkId, label: win.label }).catch(() => {});
+      if (checkId != null) {
+        if (handledCheckIds.has(checkId)) return;
+        handledCheckIds.add(checkId);
+      }
       let errMsg = null;
       try {
         await panelRef?.flushBeforeClose?.();
@@ -41,7 +48,7 @@
         closeError = errMsg;
       }
       await emit("aichat-draft-checked", {
-        id: payload?.id,
+        id: checkId,
         label: win.label,
         error: errMsg,
       }).catch(() => {});

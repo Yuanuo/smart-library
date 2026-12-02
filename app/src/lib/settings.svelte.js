@@ -336,10 +336,11 @@ export function apply() {
 let pendingSave = null;
 let saving = false;
 let lastSavedJson = "";
-let dirtyBeforeHydrate = false;
 let hydrated = false;
+let loadFailed = false;
 let uiSaveTimer = null;
 const preHydrateUi = new Map(); // key -> { value, migrate }
+let preHydratePatch = null;
 let initialized = false;
 
 function queueDiskSave(snapshot) {
@@ -416,12 +417,15 @@ export function setUi(key, value, { migrate = false } = {}) {
 }
 
 export function update(patch) {
-  dirtyBeforeHydrate = true;
   Object.assign(settings, patch);
   const snapshot = $state.snapshot(settings);
   writeLocalCache(snapshot);
   apply();
-  queueDiskSave(snapshot);
+  if (hydrated) {
+    queueDiskSave(snapshot);
+  } else if (!loadFailed) {
+    preHydratePatch = { ...(preHydratePatch || {}), ...patch };
+  }
 }
 
 export function reset() {
@@ -457,8 +461,9 @@ export function initSettings() {
   loadSettings()
     .then((disk) => {
       hydrated = true;
+      const pendingPatch = preHydratePatch;
+      preHydratePatch = null;
       if (disk && typeof disk === "object" && !Array.isArray(disk)) {
-        if (dirtyBeforeHydrate) return;
         const normalized = normalize(disk);
         let merged = false;
         for (const [k, entry] of preHydrateUi) {
@@ -468,21 +473,29 @@ export function initSettings() {
           merged = true;
         }
         preHydrateUi.clear();
+        if (pendingPatch) {
+          Object.assign(normalized, pendingPatch);
+          merged = true;
+        }
         lastSavedJson = JSON.stringify(normalized);
         Object.assign(settings, normalized);
         writeLocalCache(normalized);
         apply();
-        if (merged) scheduleUiDiskSave();
-      } else if (!dirtyBeforeHydrate && (readLocalCache() !== null || preHydrateUi.size > 0)) {
-        // One-time migration from legacy WebView localStorage to `<config_dir>/settings.json`.
+        if (pendingPatch) queueDiskSave($state.snapshot(settings));
+        else if (merged) scheduleUiDiskSave();
+      } else if (pendingPatch || readLocalCache() !== null || preHydrateUi.size > 0) {
+        // One-time migration from legacy WebView localStorage to `<config_dir>/settings.json`,
+        // or flush user edits made before initial load resolved.
         preHydrateUi.clear();
         queueDiskSave($state.snapshot(settings));
       }
     })
     .catch((e) => {
       // Do NOT mark `hydrated = true` when reading `settings.json` fails:
-      // otherwise UI toggles (e.g. switching folder view) would overwrite
-      // the unreadable disk config with defaults/cache and wipe AI presets.
+      // otherwise UI toggles or theme/font changes would overwrite the
+      // unreadable disk config with defaults/cache and wipe AI presets.
+      loadFailed = true;
+      preHydratePatch = null;
       console.warn("loadSettings failed; keeping disk settings untouched:", e);
     });
 }

@@ -1020,8 +1020,25 @@ async function popOutSearch(id) {
 
 /** A standalone AI chat tab into a window of its own. */
 export async function popOutAiChat(id) {
+  const inst = aiChatPanels.get(id);
+  let saved = null;
+  if (inst?.flushBeforeClose) {
+    try {
+      saved = await inst.flushBeforeClose();
+    } catch (e) {
+      dv?.getPanel(id)?.api.setActive();
+      hooks.onaction?.({
+        type: "error",
+        text: `保存当前对话失败，已取消在新窗口打开：${e?.message || e}`,
+      });
+      return;
+    }
+  }
   const st = aiChatStates[id];
-  const info = { sessionId: st?.sessionId || null, title: st?.title || "AI 助手" };
+  const info = {
+    sessionId: saved?.sessionId || st?.sessionId || null,
+    title: st?.title || "AI 助手",
+  };
   dv?.getPanel(id)?.api.close();
   scheduleSave();
   new WebviewWindow(`aichat-win-${Date.now()}-${++aiChatWinSeq}`, {
@@ -1827,12 +1844,23 @@ async function prepareAiChatWindow(win) {
   });
   let retryTimer = null;
   let timeoutTimer = null;
+  const offAck = await listen("aichat-check-ack", ({ payload }) => {
+    if (payload.id === id && payload.label === win.label) {
+      // Once the standalone window acknowledges receipt, stop retrying and
+      // cancel the readiness timeout so a slow save is never treated as success.
+      clearInterval(retryTimer);
+      retryTimer = null;
+      clearTimeout(timeoutTimer);
+      timeoutTimer = null;
+    }
+  });
   try {
     const offClosed = await win.once("tauri://destroyed", () => finish(null));
     try {
       // Retry emitting the flush check briefly in case the standalone AI window
       // was just created and has not finished mounting its listener yet, and
-      // cap the wait so a never-initialized window cannot hang exit forever.
+      // cap only the readiness wait before ack so a never-initialized window
+      // cannot hang exit forever while a slow save is always awaited.
       const sendCheck = () => emitTo(win.label, "aichat-check-draft", { id }).catch(() => {});
       await sendCheck();
       retryTimer = setInterval(sendCheck, 150);
@@ -1848,6 +1876,7 @@ async function prepareAiChatWindow(win) {
       offClosed();
     }
   } finally {
+    offAck();
     off();
   }
 }
