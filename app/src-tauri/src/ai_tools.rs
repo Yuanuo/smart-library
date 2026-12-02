@@ -1071,13 +1071,29 @@ pub async fn exec_tool_with_policy(
             let mode = arg_nonempty(&args, "mode").unwrap_or_else(|| "append".to_string());
             let content = arg_str(&args, "content").unwrap_or("").to_string();
 
-            let (title, content_type, existing_raw) = match commands::read_writable_raw(&state, &lib, &id) {
+            if state.snapshots_degraded {
+                return err_res("快照数据库当前处于降级内存模式，无法创建修改前恢复点，已阻止 Agent 修改文档");
+            }
+            let lib_id = lib_info.id.clone();
+            let (live_path, store_key) = if let Some(t) = state.resolve_from_node_id(&lib_id, &id) {
+                (t.path, t.node_id)
+            } else {
+                let nid = state
+                    .resolve_to_node_id(&lib_id, None, &id)
+                    .unwrap_or_else(|| id.clone());
+                (id.clone(), nid)
+            };
+
+            let (title, content_type, existing_raw) = match commands::read_writable_raw(&state, &lib_id, &live_path) {
                 Ok(v) => v,
                 Err(e) => return err_res(e),
             };
-            let _ = state
+            if let Err(e) = state
                 .snapshots
-                .create(&lib, &id, "ai", "AI 修改前", &content_type, &existing_raw);
+                .create(&lib_id, &store_key, "ai", "AI 修改前", &content_type, &existing_raw)
+            {
+                return err_res(format!("创建修改前快照失败，已阻止修改文档：{}", e));
+            }
 
             let res: Result<(), String> = if content_type == smart_library_core::mindmap::TYPE {
                 let next_json = if mode == "replace" {
@@ -1086,7 +1102,7 @@ pub async fn exec_tool_with_policy(
                     smart_library_core::mindmap::append_outline_or_json(&existing_raw, &content, &title)
                 };
                 match next_json {
-                    Ok(body) => commands::save_note(lib.clone(), id.clone(), body, None, state).await.map(|_| ()),
+                    Ok(body) => commands::save_note(lib_id.clone(), live_path.clone(), body, None, state).await.map(|_| ()),
                     Err(e) => Err(e),
                 }
             } else if content_type == smart_library_core::whiteboard::TYPE {
@@ -1095,14 +1111,14 @@ pub async fn exec_tool_with_policy(
                 } else {
                     match serde_json::from_str::<Value>(&content) {
                         Ok(v) if v.is_object() && v.get("elements").is_some_and(Value::is_array) => {
-                            commands::save_note(lib.clone(), id.clone(), content, None, state).await.map(|_| ())
+                            commands::save_note(lib_id.clone(), live_path.clone(), content, None, state).await.map(|_| ())
                         }
                         Ok(_) => Err("白板 JSON 缺少 elements 数组，已阻止覆写".into()),
                         Err(e) => Err(format!("白板 JSON 解析失败，已阻止覆写：{}", e)),
                     }
                 }
             } else if mode == "replace" {
-                commands::save_note(lib.clone(), id.clone(), content, None, state).await.map(|_| ())
+                commands::save_note(lib_id.clone(), live_path.clone(), content, None, state).await.map(|_| ())
             } else if lib_info.kind == "folder" {
                 let base = existing_raw.trim_end();
                 let next = if base.is_empty() {
@@ -1110,12 +1126,12 @@ pub async fn exec_tool_with_policy(
                 } else {
                     format!("{}\n\n{}", base, content.trim_start())
                 };
-                commands::save_note(lib.clone(), id.clone(), next, None, state).await.map(|_| ())
+                commands::save_note(lib_id.clone(), live_path.clone(), next, None, state).await.map(|_| ())
             } else {
-                commands::note_append(lib.clone(), id.clone(), content, state).await
+                commands::note_append(lib_id.clone(), live_path.clone(), content, state).await
             };
             match res {
-                Ok(()) => ok_mutated(json!({ "ok": true, "lib": lib, "id": id, "mode": mode }), lib, Some(id)),
+                Ok(()) => ok_mutated(json!({ "ok": true, "lib": lib_id, "id": live_path, "mode": mode }), lib_id, Some(live_path)),
                 Err(e) => err_res(e),
             }
         }

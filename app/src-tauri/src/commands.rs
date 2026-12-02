@@ -129,6 +129,9 @@ pub struct AppState {
     checked_folder_indexes: Mutex<HashSet<String>>,
     /// the stamp of each read-write folder's `meta.json` as we last wrote or read it
     sidecar_seen: Mutex<HashMap<String, String>>,
+    /// writable folder library IDs whose `marks.db` was just restored from `.smartbak`
+    /// and must win over stale `.smart-library/meta.json` marks on first load
+    restored_marks_wins: Mutex<HashSet<String>>,
     indexes: RwLock<HashMap<String, Arc<SearchIndex>>>,
     /// title quick search, per library (built on first use)
     titles: RwLock<HashMap<String, Arc<TitleIndex>>>,
@@ -148,6 +151,9 @@ pub struct AppState {
     bind_cancel: AtomicBool,
     /// true if `marks.db` or `props.db` failed to open on disk and fell back to in-memory
     db_degraded: bool,
+    /// true if `snapshots.db` failed to open on disk and fell back to in-memory;
+    /// destructive operations that rely on durable trash/snapshots must be blocked
+    pub(crate) snapshots_degraded: bool,
     history: History,
     marks: Marks,
     /// user properties of nodes (部类, 时域, 人物, 藏经, 典类)
@@ -155,6 +161,31 @@ pub struct AppState {
     ai_chat: AiChatStore,
     pub(crate) snapshots: SnapshotStore,
     dicts: RwLock<Option<DictManager>>,
+}
+
+fn load_restored_marks_override(data_dir: &Path, libraries: &[Library]) -> HashSet<String> {
+    let marker = data_dir.join(smart_library_core::backup::RESTORE_MARKS_MARKER);
+    let Ok(raw) = std::fs::read_to_string(&marker) else {
+        return HashSet::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        let ids: HashSet<String> = libraries
+            .iter()
+            .filter(|l| l.kind == "folder" && l.writable)
+            .map(|l| l.id.clone())
+            .collect();
+        if ids.is_empty() {
+            let _ = std::fs::remove_file(&marker);
+        } else if let Ok(json) = serde_json::to_vec(&ids.iter().collect::<Vec<_>>()) {
+            let _ = std::fs::write(&marker, json);
+        }
+        return ids;
+    }
+    match serde_json::from_str::<Vec<String>>(trimmed) {
+        Ok(list) => list.into_iter().collect(),
+        Err(_) => HashSet::new(),
+    }
 }
 
 impl AppState {
@@ -193,11 +224,14 @@ impl AppState {
             db_degraded = true;
             AiChatStore::memory().unwrap()
         });
+        let mut snapshots_degraded = false;
         let snapshots = SnapshotStore::open(&data_dir_for_history.with_file_name("snapshots.db")).unwrap_or_else(|e| {
             eprintln!("failed to open snapshots.db: {e}");
             db_degraded = true;
+            snapshots_degraded = true;
             SnapshotStore::memory().unwrap()
         });
+        let restored_marks_wins = load_restored_marks_override(&data_dir, &libraries);
         let state = AppState {
             workspace_file: data_dir.join("workspace.json"),
             window_file,
@@ -220,6 +254,7 @@ impl AppState {
             dirty: Mutex::new(HashMap::new()),
             checked_folder_indexes: Mutex::new(HashSet::new()),
             sidecar_seen: Mutex::new(HashMap::new()),
+            restored_marks_wins: Mutex::new(restored_marks_wins),
             indexes: RwLock::new(HashMap::new()),
             titles: RwLock::new(HashMap::new()),
             nav_ancestors: Mutex::new(HashMap::new()),
@@ -228,6 +263,7 @@ impl AppState {
             building: Mutex::new(HashSet::new()),
             bind_cancel: AtomicBool::new(false),
             db_degraded,
+            snapshots_degraded,
             history,
             marks,
             props,
@@ -456,12 +492,16 @@ impl AppState {
     /// Delete the pictures of an internal library that no note has referred to for `older_than`
     /// seconds; how many and how many bytes.
     pub fn sweep_pictures(&self, lib: &Library, older_than: i64) -> Result<(usize, u64), String> {
+        if self.snapshots_degraded {
+            return Err("快照数据库处于降级模式，已跳过附件清理以防误删快照引用的图片".into());
+        }
         let dir = self.attachments_dir(&lib.id);
         let on_disk: Vec<String> = match std::fs::read_dir(&dir) {
             Ok(rd) => rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| smart_library_core::attach::is_name(n)).collect(),
             Err(_) => Vec::new(),
         };
-        let gone = self.notes(lib)?.sweep_pictures(older_than, &on_disk)?;
+        let protected = self.snapshots.referenced_attachments(&lib.id)?;
+        let gone = self.notes(lib)?.sweep_pictures_excluding(older_than, &on_disk, &protected)?;
         let mut bytes = 0u64;
         let mut n = 0usize;
         for name in gone {
@@ -644,16 +684,47 @@ impl AppState {
     /// The file of a read-write folder replaces what we keep for the library
     /// (it is the copy that travels with the folder).
     fn sidecar_load(&self, l: &Library) -> Result<(), String> {
-        let Some(sc) = smart_library_core::sidecar::read(Path::new(&l.source), &l.id)? else { return Ok(()) };
+        let restored_wins = self.restored_marks_wins.lock().unwrap().contains(&l.id);
+        let Some(sc) = smart_library_core::sidecar::read(Path::new(&l.source), &l.id)? else {
+            if restored_wins {
+                let _ = self.sidecar_write(l);
+                self.clear_restored_marks_override(&l.id);
+            }
+            return Ok(());
+        };
         let props: Vec<(String, String, Dims)> = sc.props.into_iter().map(|(p, d)| (String::new(), p, d)).collect();
         self.props.replace_lib(&l.id, &props)?;
-        let marks: Vec<_> = sc.marks.into_iter().map(|mut m| { m.lib_title = l.title.clone(); m }).collect();
-        self.marks.replace_lib(&l.id, &marks)?;
-        self.note_sidecar(l);
+        if restored_wins {
+            // A `.smartbak` restore just replaced `marks.db`; preserve the restored
+            // bookmarks and sync them back to `.smart-library/meta.json` instead of
+            // letting the external folder's pre-restore sidecar wipe them out.
+            let _ = self.sidecar_write(l);
+            self.clear_restored_marks_override(&l.id);
+        } else {
+            let marks: Vec<_> = sc.marks.into_iter().map(|mut m| { m.lib_title = l.title.clone(); m }).collect();
+            self.marks.replace_lib(&l.id, &marks)?;
+            self.note_sidecar(l);
+        }
         // Immediately migrate any legacy `kind = 'node'` marks imported from an
         // older sidecar into `.meta.json` / `props.db` and sync the search index.
         self.migrate_node_marks_to_props(Some(&l.id));
         Ok(())
+    }
+
+    fn clear_restored_marks_override(&self, lib_id: &str) {
+        let mut guard = self.restored_marks_wins.lock().unwrap();
+        if !guard.remove(lib_id) {
+            return;
+        }
+        let marker = self.data_dir.join(smart_library_core::backup::RESTORE_MARKS_MARKER);
+        if guard.is_empty() {
+            let _ = std::fs::remove_file(&marker);
+        } else {
+            let remaining: Vec<&String> = guard.iter().collect();
+            if let Ok(json) = serde_json::to_vec(&remaining) {
+                let _ = std::fs::write(&marker, json);
+            }
+        }
     }
 
     fn merge_string_lists(primary: Vec<String>, secondary: Vec<String>) -> Vec<String> {
@@ -2624,8 +2695,13 @@ pub async fn save_note(lib: String, id: String, content: String, expected_stamp:
         state.mark_dirty(&lib, [id]);
         return Ok(Some(stamp));
     }
-    notes_of(&state, &lib)?.update(note_id(&id)?, None, Some(&content))?;
-    Ok(None)
+    let next_stamp = notes_of(&state, &lib)?.update_checked(
+        note_id(&id)?,
+        None,
+        Some(&content),
+        expected_stamp.as_deref(),
+    )?;
+    Ok(Some(next_stamp))
 }
 
 #[tauri::command]
@@ -2835,6 +2911,9 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
         let _ = state.props.remove_nodes(&lib, &[id]);
         state.sidecar_sync(&lib);
         return Ok(1);
+    }
+    if state.snapshots_degraded {
+        return Err("快照/回收站数据库未能打开，当前处于临时内存模式；为防止笔记永久丢失，已禁止删除。请重启或检查 snapshots.db 后再试。".into());
     }
     let store = notes_of(&state, &lib)?;
     let nid = note_id(&id)?;
@@ -3799,12 +3878,17 @@ fn open_node_inner(
     if l.kind == "zim" {
         let path = path.ok_or("没有指定文章")?;
         let z = state.zim(&l)?;
-        let mut z = z.lock().unwrap();
-        let i = z.entry_index(&path).ok_or("ZIM 文章不存在")?;
-        let title = z.entries[i].title.clone();
-        let plain = z.article(i, None)?;
-        let (ranges, hits, first_hit_lb) = hits_of(&plain.search_view(), query.as_deref(), phrase);
-        let a = z.article(i, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
+        let (title, a, ranges, hits, first_hit_lb) = {
+            let mut z = z.lock().unwrap();
+            let i = z.entry_index(&path).ok_or("ZIM 文章不存在")?;
+            let title = z.entries[i].title.clone();
+            let plain = z.article(i, None)?;
+            let (ranges, hits, first_hit_lb) = hits_of(&plain.search_view(), query.as_deref(), phrase);
+            let a = z.article(i, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
+            (title, a, ranges, hits, first_hit_lb)
+        };
+        // Release the ZIM mutex BEFORE calling `view_extra(&path)` because
+        // `view_extra -> resolve_to_node_id` locks the same ZIM mutex.
         return Ok(ReaderDto { lib: l.id.clone(), kind: l.kind.clone(), node_id: String::new(), book_id: None, title, parent_title: None, author: String::new(), path: path.clone(), juan: 0, label: String::new(), volumes: vec![],
             chapters: a.headings.iter().map(|h| ChapterDto { title: h.text.clone(), path: path.clone(), lb: Some(h.lb.clone()), depth: h.level.saturating_sub(1) as usize }).collect(),
             lines: line_view(&a.text, &ranges), html: a.html.unwrap_or_default(), hits, first_hit_lb, raw: None, writable: false, stamp: None, view_extra: view_extra(&path), content_type: String::new(), attribution: a.attribution });
@@ -3815,6 +3899,7 @@ fn open_node_inner(
         let path = path.ok_or("没有指定笔记")?;
         let id: i64 = path.parse().map_err(|_| format!("不是笔记：{}", path))?;
         let note = store.get(id)?.ok_or("笔记不存在")?;
+        let note_stamp = notes::note_stamp(note.updated, &note.content);
         let parent_title = state.chapter_parent_title(&l, None, &path);
         if note.content_type == smart_library_core::mindmap::TYPE || note.content_type == smart_library_core::whiteboard::TYPE {
             // a mind map or a whiteboard: the reader shows it with its own component
@@ -3837,7 +3922,7 @@ fn open_node_inner(
                 first_hit_lb: None,
                 raw: Some(note.content),
                 writable: true,
-                stamp: None,
+                stamp: Some(note_stamp),
                 view_extra: view_extra(&path),
                 content_type: if note.content_type == smart_library_core::mindmap::TYPE { "mindmap" } else { "whiteboard" }.into(),
                 attribution: None,
@@ -3879,7 +3964,7 @@ fn open_node_inner(
             first_hit_lb,
             raw: Some(note.content),
             writable: true,
-            stamp: None,
+            stamp: Some(note_stamp),
             view_extra: view_extra(&path),
             content_type: String::new(),
             attribution: None,
@@ -7946,6 +8031,32 @@ mod library_id_tests {
         drop(clone_state);
         drop(state);
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn snapshots_degraded_blocks_destructive_picture_sweep() {
+        let tmp = std::env::temp_dir().join(format!("sl-snap-degraded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cfg = tmp.join("config");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        // Make snapshots.db a directory so SnapshotStore::open fails and degrades to in-memory
+        std::fs::create_dir_all(data.join("snapshots.db")).unwrap();
+
+        let state = AppState::new(cfg, data);
+        assert!(state.snapshots_degraded, "snapshots_degraded must be true when snapshots.db fails to open");
+        let lib = Library {
+            id: "notes-1".into(),
+            title: "笔记".into(),
+            kind: "notes".into(),
+            writable: true,
+            ..Default::default()
+        };
+        assert!(state.sweep_pictures(&lib, 0).is_err());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

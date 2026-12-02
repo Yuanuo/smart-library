@@ -253,6 +253,18 @@ fn err(e: rusqlite::Error) -> String {
     format!("笔记库出错：{}", e)
 }
 
+/// Stable optimistic-concurrency stamp for an internal note (`updated:len:fnv1a64`).
+/// Combining `updated`, byte length, and a 64-bit content hash detects concurrent
+/// modifications (e.g. by AI tools or another window) even within the same second.
+pub fn note_stamp(updated: i64, content: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in content.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{}:{}:{:016x}", updated, content.len(), hash)
+}
+
 impl NotesStore {
     pub fn open(path: &Path) -> Result<NotesStore, String> {
         if let Some(dir) = path.parent() {
@@ -301,7 +313,18 @@ impl NotesStore {
                  snapshot_id INTEGER NOT NULL,
                  name TEXT NOT NULL,
                  PRIMARY KEY (snapshot_id, name)
-             );",
+             );
+             -- monotonic ID counter so deleting the newest note never causes a new note
+             -- to reuse the deleted ID and inherit its snapshots
+             CREATE TABLE IF NOT EXISTS note_id_seq (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 last_id INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT OR IGNORE INTO note_id_seq (id, last_id)
+             VALUES (1, COALESCE((SELECT MAX(id) FROM notes), 0));
+             UPDATE note_id_seq
+             SET last_id = MAX(last_id, COALESCE((SELECT MAX(id) FROM notes), 0))
+             WHERE id = 1;",
         )
         .map_err(err)?;
         // The picture table is new in this version: count what the notes refer to once.
@@ -362,13 +385,25 @@ impl NotesStore {
     /// returned (the caller deletes the files). Pictures in `on_disk` that have no record start
     /// their time now.
     pub fn sweep_pictures(&self, older_than: i64, on_disk: &[String]) -> Result<Vec<String>, String> {
+        let empty = std::collections::HashSet::new();
+        self.sweep_pictures_excluding(older_than, on_disk, &empty)
+    }
+
+    /// Same as [`NotesStore::sweep_pictures`], but skips any attachment name in `protected`
+    /// (for example, attachments still referenced by recoverable manual or AI snapshots).
+    pub fn sweep_pictures_excluding(
+        &self,
+        older_than: i64,
+        on_disk: &[String],
+        protected: &std::collections::HashSet<String>,
+    ) -> Result<Vec<String>, String> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.savepoint().map_err(err)?;
         let t = now();
         for n in on_disk {
             tx.execute("INSERT OR IGNORE INTO attach_refs (name, refs, zero_since) VALUES (?1, 0, ?2)", params![n, t]).map_err(err)?;
         }
-        let gone: Vec<String> = {
+        let candidates: Vec<String> = {
             let mut st = tx
                 .prepare(
                     "SELECT name FROM attach_refs a
@@ -379,6 +414,7 @@ impl NotesStore {
             let rows = st.query_map(params![t - older_than], |r| r.get::<_, String>(0)).map_err(err)?;
             rows.collect::<Result<_, _>>().map_err(err)?
         };
+        let gone: Vec<String> = candidates.into_iter().filter(|n| !protected.contains(n)).collect();
         for n in &gone {
             tx.execute("DELETE FROM attach_refs WHERE name = ?1", params![n]).map_err(err)?;
         }
@@ -496,14 +532,28 @@ impl NotesStore {
                 params![fid, parent, title, content, content_type, pos, t],
             )
             .map_err(err)?;
+            tx.execute("UPDATE note_id_seq SET last_id = MAX(last_id, ?1) WHERE id = 1", params![fid])
+                .map_err(err)?;
             fid
         } else {
+            let seq_last: i64 = tx
+                .query_row("SELECT COALESCE((SELECT last_id FROM note_id_seq WHERE id = 1), 0)", [], |r| r.get(0))
+                .map_err(err)?;
+            let max_live: i64 = tx
+                .query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |r| r.get(0))
+                .map_err(err)?;
+            let next_id = seq_last.max(max_live) + 1;
             tx.execute(
-                "INSERT INTO notes (parent_id, title, content, content_type, position, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                params![parent, title, content, content_type, pos, t],
+                "INSERT INTO notes (id, parent_id, title, content, content_type, position, created, updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![next_id, parent, title, content, content_type, pos, t],
             )
             .map_err(err)?;
-            tx.last_insert_rowid() // before `bump` writes another table
+            tx.execute(
+                "INSERT INTO note_id_seq (id, last_id) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)",
+                params![next_id],
+            )
+            .map_err(err)?;
+            next_id
         };
         bump(&tx, &crate::attach::refs(content), 1)?;
         tx.commit().map_err(err)?;
@@ -511,35 +561,68 @@ impl NotesStore {
     }
 
     pub fn update(&self, id: i64, title: Option<&str>, content: Option<&str>) -> Result<(), String> {
+        self.update_checked(id, title, content, None).map(|_| ())
+    }
+
+    /// Update a note's title and/or content, optionally enforcing an optimistic
+    /// concurrency check against `expected_stamp` (from [`note_stamp`]).
+    /// Returns the new stamp after the write succeeds.
+    pub fn update_checked(
+        &self,
+        id: i64,
+        title: Option<&str>,
+        content: Option<&str>,
+        expected_stamp: Option<&str>,
+    ) -> Result<String, String> {
         let mut c = self.conn.lock().unwrap();
         let tx = c.savepoint().map_err(err)?;
+        let current: Option<(String, i64)> = tx
+            .query_row("SELECT content, updated FROM notes WHERE id = ?1", params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(err)?;
+        let Some((old_content, old_updated)) = current else {
+            return Err("笔记不存在或已被删除，无法保存".into());
+        };
+        if let Some(exp) = expected_stamp {
+            if note_stamp(old_updated, &old_content) != exp {
+                return Err("这篇笔记已在其他地方被修改，已阻止自动保存覆盖。请先复制或导出草稿，再刷新查看最新版本。".into());
+            }
+        }
+        let mut final_updated = old_updated;
         if let Some(t) = title {
             if t.trim().is_empty() {
                 return Err("标题不能为空".into());
             }
+            let ts = now();
             let n = tx
-                .execute("UPDATE notes SET title = ?1, updated = ?2 WHERE id = ?3", params![t.trim(), now(), id])
+                .execute("UPDATE notes SET title = ?1, updated = ?2 WHERE id = ?3", params![t.trim(), ts, id])
                 .map_err(err)?;
             if n == 0 {
                 return Err("笔记不存在或已被删除，无法保存".into());
             }
+            final_updated = ts;
         }
-        if let Some(t) = content {
-            let old: Option<String> = tx.query_row("SELECT content FROM notes WHERE id = ?1", params![id], |r| r.get(0)).ok();
-            let Some(old) = old else {
-                return Err("笔记不存在或已被删除，无法保存".into());
-            };
-            let (before, after) = (crate::attach::refs(&old), crate::attach::refs(t));
+        let final_content = if let Some(t) = content {
+            let (before, after) = (crate::attach::refs(&old_content), crate::attach::refs(t));
             bump(&tx, &after.iter().filter(|n| !before.contains(n)).cloned().collect::<Vec<_>>(), 1)?;
             bump(&tx, &before.iter().filter(|n| !after.contains(n)).cloned().collect::<Vec<_>>(), -1)?;
+            let ts = now();
             let n = tx
-                .execute("UPDATE notes SET content = ?1, updated = ?2 WHERE id = ?3", params![t, now(), id])
+                .execute("UPDATE notes SET content = ?1, updated = ?2 WHERE id = ?3", params![t, ts, id])
                 .map_err(err)?;
             if n == 0 {
                 return Err("笔记不存在或已被删除，无法保存".into());
             }
-        }
-        tx.commit().map_err(err)
+            final_updated = ts;
+            t
+        } else {
+            old_content.as_str()
+        };
+        let next_stamp = note_stamp(final_updated, final_content);
+        tx.commit().map_err(err)?;
+        Ok(next_stamp)
     }
 
     /// Add text at the end of a note, after a blank line.
@@ -1189,8 +1272,8 @@ mod tests {
         let _a = s.create(Some(p), "笔记 1", "甲").unwrap();
         let tree = deleted_tree(&s, p, vec![]);
         s.delete(p).unwrap();
-        // the table is empty, so the next note takes the old root id
-        let other = s.create(None, "书", "新的").unwrap();
+        // Simulate another note occupying the old root id (e.g. via explicit fixed id)
+        let other = s.create_with_id(p, None, "书", "新的", "md").unwrap();
         assert_eq!(other, p);
         let (root, made, _) = s.restore_deleted(&tree).unwrap();
         assert_ne!(root, p);
@@ -1316,5 +1399,54 @@ mod tests {
         assert_eq!(tree.meta[0].aliases, vec!["别称"]);
         let round = DeletedTree::decode(&tree.encode().unwrap()).unwrap();
         assert_eq!(round, tree);
+    }
+
+    #[test]
+    fn deleted_max_note_id_is_never_reused_by_new_notes() {
+        let store = NotesStore::memory().unwrap();
+        let a = store.create(None, "笔记 A", "old content").unwrap();
+        store.delete(a).unwrap();
+        let b = store.create(None, "笔记 B", "new content").unwrap();
+        assert!(b > a, "new note id ({}) must be strictly greater than deleted max id ({})", b, a);
+    }
+
+    #[test]
+    fn sweep_pictures_excluding_preserves_snapshot_referenced_attachments() {
+        let store = NotesStore::memory().unwrap();
+        let pic = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
+        let id = store.create(None, "图文", &format!("![](attach:{})", pic)).unwrap();
+        // Remove picture from current note so refs drops to 0
+        store.update(id, None, Some("已移除图片")).unwrap();
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(pic.to_string());
+        // Even with older_than = 0, protected picture must not be swept
+        let gone = store.sweep_pictures_excluding(0, &[pic.to_string()], &protected).unwrap();
+        assert!(gone.is_empty(), "protected attachment should not be swept: {:?}", gone);
+        // Once no snapshot references it, sweep reclaims it
+        let empty = std::collections::HashSet::new();
+        let gone2 = store.sweep_pictures_excluding(0, &[pic.to_string()], &empty).unwrap();
+        assert_eq!(gone2, vec![pic.to_string()]);
+    }
+
+    #[test]
+    fn update_checked_rejects_stale_stamp_after_concurrent_modification() {
+        let store = NotesStore::memory().unwrap();
+        let id = store.create(None, "协作笔记", "初始正文").unwrap();
+        let n0 = store.get(id).unwrap().unwrap();
+        let stamp0 = note_stamp(n0.updated, &n0.content);
+
+        // Agent appends content without expected_stamp (succeeds)
+        let stamp1 = store.update_checked(id, None, Some("初始正文\n\nAgent 追加"), None).unwrap();
+        assert_ne!(stamp0, stamp1);
+
+        // Editor's stale auto-save with stamp0 must be rejected so Agent's edit is not overwritten
+        let err = store.update_checked(id, None, Some("初始正文 + 本地草稿"), Some(&stamp0));
+        assert!(err.is_err(), "stale stamp save should be rejected");
+        assert_eq!(store.get(id).unwrap().unwrap().content, "初始正文\n\nAgent 追加");
+
+        // Saving with the fresh stamp1 succeeds
+        let stamp2 = store.update_checked(id, None, Some("合并后的正文"), Some(&stamp1)).unwrap();
+        assert_ne!(stamp1, stamp2);
+        assert_eq!(store.get(id).unwrap().unwrap().content, "合并后的正文");
     }
 }

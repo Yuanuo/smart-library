@@ -232,6 +232,25 @@ impl SnapshotStore {
         })
     }
 
+    /// Collect all attachment file names referenced by any non-deleted snapshot
+    /// (manual or AI) of `lib`, so attachment GC does not delete images still
+    /// needed to restore an existing snapshot.
+    pub fn referenced_attachments(&self, lib: &str) -> Result<std::collections::HashSet<String>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT content FROM snapshots WHERE lib = ?1 AND kind != 'deleted'")
+            .map_err(err)?;
+        let rows = st.query_map(params![lib], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut refs = std::collections::HashSet::new();
+        for row in rows {
+            let content = row.map_err(err)?;
+            for name in crate::attach::refs(&content) {
+                refs.insert(name);
+            }
+        }
+        Ok(refs)
+    }
+
     pub fn policy(&self) -> Result<SnapshotPolicy, String> {
         let c = self.conn.lock().unwrap();
         Self::read_policy_locked(&c)
@@ -592,5 +611,20 @@ mod tests {
         store.create_deleted("notes", "2", "笔记 2", "{\"root\":{}}").unwrap();
         assert_eq!(store.remove_lib("notes").unwrap(), 2);
         assert!(store.get(doc.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn referenced_attachments_collects_manual_and_ai_snapshot_images() {
+        let store = SnapshotStore::memory().unwrap();
+        let pic1 = "11111111111111111111111111111111.png";
+        let pic2 = "22222222222222222222222222222222.jpg";
+        let pic_other = "33333333333333333333333333333333.png";
+        store.create("lib1", "1", "manual", "手动", "md", &format!("![](attach:{})", pic1)).unwrap();
+        store.create("lib1", "2", "ai", "AI", "md", &format!("![](attach:{})", pic2)).unwrap();
+        store.create("lib2", "1", "manual", "其他库", "md", &format!("![](attach:{})", pic_other)).unwrap();
+        let refs = store.referenced_attachments("lib1").unwrap();
+        assert!(refs.contains(pic1));
+        assert!(refs.contains(pic2));
+        assert!(!refs.contains(pic_other));
     }
 }
