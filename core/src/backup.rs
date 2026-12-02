@@ -47,6 +47,7 @@ fn read_limited(mut reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>
 const PENDING_DIR: &str = ".pending_restore";
 const BACKUP_OLD_DIR: &str = ".restore_bak";
 const READY_FILE: &str = "ready.json";
+const DONE_FILE: &str = "done.json";
 const ROLLBACK_FAILED_FILE: &str = "rollback_failed.txt";
 /// Marker written after a successful `.smartbak` restore so that on first open
 /// of writable folder libraries, restored `marks.db` bookmarks are preserved
@@ -974,18 +975,48 @@ fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
-/// Copy a database next to its target, rename it into place, and drop stale
-/// WAL/SHM sidecars only after the rename succeeds (so a locked target file
-/// never loses its committed WAL before replacement).
+/// Copy a database next to its target, move any existing WAL/SHM/journal
+/// sidecars aside first (verifying they are not locked), rename the new DB
+/// into place, and remove the moved-aside sidecars.
+/// If any step before commit fails, all sidecars are moved back so the
+/// existing database and its committed WAL remain completely untouched.
 fn copy_sqlite_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     let tmp = restore_tmp_path(dst, "db");
     let _ = fs::remove_file(&tmp);
     fs::copy(src, &tmp).map_err(|e| format!("复制数据库失败（{}）：{}", src.display(), e))?;
-    fs::rename(&tmp, dst).map_err(|e| {
+
+    let mut moved_sidecars: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut s = dst.as_os_str().to_os_string();
+        s.push(suffix);
+        let side = PathBuf::from(s);
+        if side.is_file() {
+            let mut aside_s = side.as_os_str().to_os_string();
+            aside_s.push(".restore-old");
+            let aside = PathBuf::from(aside_s);
+            let _ = fs::remove_file(&aside);
+            if let Err(e) = fs::rename(&side, &aside) {
+                for (orig, saved) in moved_sidecars.into_iter().rev() {
+                    let _ = fs::rename(&saved, &orig);
+                }
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("无法清理旧数据库附属文件（{}）：{}", side.display(), e));
+            }
+            moved_sidecars.push((side, aside));
+        }
+    }
+
+    if let Err(e) = fs::rename(&tmp, dst) {
+        for (orig, saved) in moved_sidecars.into_iter().rev() {
+            let _ = fs::rename(&saved, &orig);
+        }
         let _ = fs::remove_file(&tmp);
-        format!("替换数据库失败（{}）：{}", dst.display(), e)
-    })?;
-    remove_sqlite_sidecars(dst);
+        return Err(format!("替换数据库失败（{}）：{}", dst.display(), e));
+    }
+
+    for (_, aside) in moved_sidecars {
+        let _ = fs::remove_file(&aside);
+    }
     Ok(())
 }
 
@@ -1133,6 +1164,13 @@ pub fn apply_pending_restore(
             ROLLBACK_FAILED_MARKER
         ));
     }
+    let done_marker = pending.join(DONE_FILE);
+    if done_marker.is_file() {
+        // Restore already finished on a prior launch (even if `ready.json` was
+        // momentarily locked during cleanup); never replay it.
+        let _ = fs::remove_dir_all(&pending);
+        return Ok(None);
+    }
     let ready = pending.join(READY_FILE);
     if !ready.is_file() {
         return Ok(None);
@@ -1210,11 +1248,9 @@ pub fn apply_pending_restore(
                 let bak = bak_root.join("data").join(db_name);
                 let existed = dst.is_file();
                 backup_existing_sqlite(&dst, &bak)?;
-                // Record in rollback journal BEFORE mutating `dst` so a partial
-                // failure still restores the full pre-restore database from `.restore_bak`.
-                journal.push(RollbackEntry::Sqlite { dst: dst.clone(), bak, existed });
                 copy_sqlite_atomic(&src, &dst)
                     .map_err(|e| format!("还原数据库失败（{}）：{}", db_name, e))?;
+                journal.push(RollbackEntry::Sqlite { dst, bak, existed });
             }
         }
         let pending_ws = pending_data.join("workspace.json");
@@ -1248,9 +1284,9 @@ pub fn apply_pending_restore(
                     let bak_db = bak_repo.join("notes.db");
                     let existed = dst_db.is_file();
                     backup_existing_sqlite(&dst_db, &bak_db)?;
-                    journal.push(RollbackEntry::Sqlite { dst: dst_db.clone(), bak: bak_db, existed });
                     copy_sqlite_atomic(&src_db, &dst_db)
                         .map_err(|e| format!("还原笔记库失败（{}）：{}", dst_db.display(), e))?;
+                    journal.push(RollbackEntry::Sqlite { dst: dst_db, bak: bak_db, existed });
                     // Drop stale rebuildable index/title caches for this repo.
                     let _ = fs::remove_dir_all(dst_repo.join("index"));
                     let _ = fs::remove_file(dst_repo.join("titles.bin"));
@@ -1280,9 +1316,31 @@ pub fn apply_pending_restore(
                 }
             }
         }
-        // Back up and remove any post-backup repo directories not present in the
-        // restored archive so newly created libraries with default IDs cannot
-        // accidentally inherit orphaned private `notes.db` files.
+        // Back up and remove any post-backup internal notes repo directories not
+        // present in the restored archive so newly created libraries with default
+        // IDs cannot inherit orphaned private `notes.db` files. Only remove
+        // directories that actually contain `notes.db` AND are not bound as an
+        // external library source in the restored `libraries.json`.
+        let bound_sources: Vec<String> = fs::read_to_string(config_dir.join("libraries.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("libraries")
+                    .and_then(|a| a.as_array())
+                    .or_else(|| v.as_array())
+                    .cloned()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let src = item.get("source")?.as_str()?.trim();
+                if src.is_empty() {
+                    return None;
+                }
+                let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
+                Some(normalize_path_key(&p.to_string_lossy()))
+            })
+            .collect();
         let dst_repos_root = data_dir.join("repos");
         if dst_repos_root.is_dir() {
             for entry in fs::read_dir(&dst_repos_root).map_err(|e| e.to_string())?.flatten() {
@@ -1292,6 +1350,18 @@ pub fn apply_pending_restore(
                 }
                 let repo_name = entry.file_name();
                 if restored_repos.contains(&repo_name) {
+                    continue;
+                }
+                if !dst_repo.join("notes.db").is_file() {
+                    continue;
+                }
+                let repo_canon = fs::canonicalize(&dst_repo).unwrap_or_else(|_| dst_repo.clone());
+                let repo_key = normalize_path_key(&repo_canon.to_string_lossy());
+                if bound_sources.iter().any(|src_key| {
+                    src_key == &repo_key
+                        || src_key.starts_with(&format!("{}/", repo_key))
+                        || repo_key.starts_with(&format!("{}/", src_key))
+                }) {
                     continue;
                 }
                 let bak_repo = bak_root.join("data").join("repos").join(&repo_name);
@@ -1340,12 +1410,13 @@ pub fn apply_pending_restore(
         return Err(err);
     }
 
-    // Never replay this archive: if the staging directory cannot be deleted
-    // (a locked file, antivirus), remove the commit marker first so the next
-    // start does not restore the same backup over newer edits.
+    // Persist the durable completion marker BEFORE deleting any staged files
+    // so that even if `ready.json` is locked on Windows and `remove_dir_all`
+    // fails partially, the next launch sees `done.json` and never replays.
+    let _ = write_file_atomic(&done_marker, b"1");
     if let Err(e) = fs::remove_dir_all(&pending) {
-        let _ = fs::rename(&ready, pending.join("done.json"));
-        eprintln!("清理还原暂存目录失败（不会再次还原）：{e}");
+        let _ = fs::rename(&ready, pending.join("ready.done.json"));
+        eprintln!("清理还原暂存目录失败（已写入 done.json，不会再次还原）：{e}");
     }
     Ok(Some(manifest))
 }
