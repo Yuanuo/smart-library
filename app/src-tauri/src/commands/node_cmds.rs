@@ -535,39 +535,72 @@ impl AppState {
                         path: rel,
                     })
                 } else {
-                    if let Some((cid, rel)) = self
+                    let readonly_node_matches_disk = |cid: &str, node: &smart_library_core::node_id::VirtualNode| -> bool {
+                        let Ok(folder) = self.folder(&lib) else { return false; };
+                        let Ok(abs) = folder.abs(&node.rel) else { return false; };
+                        if node.is_dir {
+                            return abs.is_dir()
+                                && (!node.from_meta
+                                    || folder.stored_node_id(&node.rel).as_deref() == Some(cid));
+                        }
+                        if !abs.is_file() {
+                            return false;
+                        }
+                        if node.from_meta {
+                            return folder.stored_node_id(&node.rel).as_deref() == Some(cid);
+                        }
+                        if let Some(meta_id) = folder.stored_node_id(&node.rel) {
+                            if meta_id != cid {
+                                return false;
+                            }
+                        }
+                        let Ok(meta) = std::fs::metadata(&abs) else { return false; };
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos() as u64)
+                            .unwrap_or(0);
+                        meta.len() == node.size && mtime == node.mtime
+                    };
+                    let cached = self
                         .virtual_trees
                         .read()
                         .unwrap()
                         .get(&lib.id)
                         .and_then(|vt| {
                             let cid = vt.canonical_id(nid)?.to_string();
-                            let rel = vt.rel_for_id(&cid)?.to_string();
-                            Some((cid, rel))
-                        })
-                    {
-                        return Some(ResolvedTarget {
-                            lib: lib.id,
-                            node_id: cid,
-                            book_id: None,
-                            path: rel,
+                            let node = vt.node(&cid)?.clone();
+                            Some((cid, node))
                         });
-                    }
-                    let vt_path = self.virtual_tree_path(&lib.id);
-                    if vt_path.is_file() {
-                        let vt = VirtualTree::load(&vt_path);
-                        let found = vt.canonical_id(nid).and_then(|cid| {
-                            let rel = vt.rel_for_id(cid)?;
-                            Some((cid.to_string(), rel.to_string()))
-                        });
-                        self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
-                        if let Some((cid, rel)) = found {
+                    if let Some((cid, node)) = cached {
+                        if readonly_node_matches_disk(&cid, &node) {
                             return Some(ResolvedTarget {
                                 lib: lib.id,
                                 node_id: cid,
                                 book_id: None,
-                                path: rel,
+                                path: node.rel,
                             });
+                        }
+                    } else {
+                        let vt_path = self.virtual_tree_path(&lib.id);
+                        if vt_path.is_file() {
+                            let vt = VirtualTree::load(&vt_path);
+                            let found = vt.canonical_id(nid).and_then(|cid| {
+                                let node = vt.node(cid)?.clone();
+                                Some((cid.to_string(), node))
+                            });
+                            self.virtual_trees.write().unwrap().insert(lib.id.clone(), vt);
+                            if let Some((cid, node)) = found {
+                                if readonly_node_matches_disk(&cid, &node) {
+                                    return Some(ResolvedTarget {
+                                        lib: lib.id,
+                                        node_id: cid,
+                                        book_id: None,
+                                        path: node.rel,
+                                    });
+                                }
+                            }
                         }
                     }
                     if self.sync_readonly_virtual_tree(&lib).is_ok() {
@@ -2559,6 +2592,101 @@ mod tests {
         assert_eq!(sc.marks[0].quote, "重要书签");
 
         drop(restored_state);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn readonly_unindexed_folder_follows_external_rename_and_replacement() {
+        let root = std::env::temp_dir().join(format!("sl-ro-unindexed-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let folder_dir = root.join("folder");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&folder_dir).unwrap();
+        fs::write(folder_dir.join("a.md"), "这是原文 A，内容比较长一些用来区分文件大小").unwrap();
+
+        let lib = Library {
+            id: "ro-unindexed".into(),
+            title: "只读文件夹".into(),
+            kind: "folder".into(),
+            source: folder_dir.to_string_lossy().into_owned(),
+            writable: false,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, data);
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Record a.md's node_id in VirtualTree (no search index exists)
+        let id_a = state.resolve_to_node_id(&lib.id, None, "a.md").unwrap();
+        assert_eq!(state.resolve_from_node_id(&lib.id, &id_a).unwrap().path, "a.md");
+
+        // Externally rename a.md -> b.md and place a DIFFERENT file at a.md
+        fs::rename(folder_dir.join("a.md"), folder_dir.join("b.md")).unwrap();
+        fs::write(folder_dir.join("a.md"), "替代文件").unwrap();
+
+        // Resolving id_a must detect disk mismatch, sync VirtualTree, and open b.md (not the replacement a.md)
+        let resolved = state.resolve_from_node_id(&lib.id, &id_a).unwrap();
+        assert_eq!(resolved.path, "b.md", "old node_id must follow renamed file b.md, not replacement a.md");
+
+        drop(state);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_folder_props_preserves_db_metadata_when_subdir_temporarily_missing() {
+        let root = std::env::temp_dir().join(format!("sl-mig-missing-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg = root.join("config");
+        let data = root.join("data");
+        let folder_dir = root.join("folder");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&folder_dir).unwrap();
+
+        let lib = Library {
+            id: "rw-missing".into(),
+            title: "同步文件夹".into(),
+            kind: "folder".into(),
+            source: folder_dir.to_string_lossy().into_owned(),
+            writable: true,
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        let state = AppState::new(cfg, data);
+        state.libraries.write().unwrap().push(lib.clone());
+
+        // Seed legacy props + alias for a file in a temporarily absent subdir
+        let mut dims = Dims::new();
+        dims.insert("tags".into(), vec!["珍贵标签".into()]);
+        state.props.set(&lib.id, None, "sub/doc.md", &dims).unwrap();
+        state.props.set_aliases(&lib.id, None, "sub/doc.md", &["旧别名".into()]).unwrap();
+
+        // Run migration while `sub/` is missing: must NOT delete props/aliases from props.db
+        state.migrate_folder_props_to_meta_json(&lib).unwrap();
+        assert_eq!(
+            state.props.get(&lib.id, None, "sub/doc.md").unwrap().get("tags"),
+            Some(&vec!["珍贵标签".to_string()])
+        );
+        assert_eq!(
+            state.props.aliases(&lib.id, None, "sub/doc.md").unwrap(),
+            vec!["旧别名".to_string()]
+        );
+
+        // Once `sub/doc.md` returns, migration writes them into `.meta.json`
+        fs::create_dir_all(folder_dir.join("sub")).unwrap();
+        fs::write(folder_dir.join("sub/doc.md"), "# 恢复的文件").unwrap();
+        state.migrate_folder_props_to_meta_json(&lib).unwrap();
+        let f = state.folder(&lib).unwrap();
+        assert_eq!(
+            f.dir_meta_own_dims("sub/doc.md").get("tags"),
+            Some(&vec!["珍贵标签".to_string()])
+        );
+        assert_eq!(f.dir_meta_own_aliases("sub/doc.md"), vec!["旧别名".to_string()]);
+
+        drop(state);
         let _ = fs::remove_dir_all(&root);
     }
 }

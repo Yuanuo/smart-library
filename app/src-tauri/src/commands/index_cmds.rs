@@ -602,6 +602,9 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
                 continue;
             }
             if state.index(&l.id).is_none() {
+                if !l.writable {
+                    let _ = state.sync_readonly_virtual_tree(&l);
+                }
                 continue;
             }
             let dir = state.index_dir(&l.id);
