@@ -1481,6 +1481,18 @@ pub fn import_dir_into_notes(
     attach: &mut AttachFn<'_>,
     props: &mut dyn FnMut(i64, &Dims),
 ) -> Result<usize, String> {
+    import_dir_into_notes_with_meta(store, pkg, parent, wrap, attach, props, &mut |_, _| {})
+}
+
+pub fn import_dir_into_notes_with_meta(
+    store: &NotesStore,
+    pkg: &mut Package,
+    parent: Option<i64>,
+    wrap: bool,
+    attach: &mut AttachFn<'_>,
+    props: &mut dyn FnMut(i64, &Dims),
+    aliases: &mut dyn FnMut(i64, &[String]),
+) -> Result<usize, String> {
     if !pkg.is_dir_package() {
         return Err("这不是文件夹数据包（.smartdir）".into());
     }
@@ -1535,6 +1547,7 @@ pub fn import_dir_into_notes(
         parent: Option<i64>,
         n: &mut usize,
         props: &mut dyn FnMut(i64, &Dims),
+        aliases: &mut dyn FnMut(i64, &[String]),
         depth: usize,
     ) -> Result<(), String> {
         if depth > crate::folder::MAX_DIR_DEPTH {
@@ -1545,17 +1558,9 @@ pub fn import_dir_into_notes(
             ));
         }
         for e in folder.children(rel)? {
-            if e.is_dir {
+            let id = if e.is_dir {
                 let dir_title = if e.title.trim().is_empty() { e.name.as_str() } else { e.title.as_str() };
-                let id = store.create(parent, dir_title, "")?;
-                *n += 1;
-                if let Some(dims) = folder.dir_meta_dims(&e.rel) {
-                    let cleaned = crate::props::clean(&dims);
-                    if !cleaned.is_empty() {
-                        props(id, &cleaned);
-                    }
-                }
-                import_folder_children(folder, &e.rel, store, Some(id), n, props, depth + 1)?;
+                store.create(parent, dir_title, "")?
             } else {
                 let fallback_title = match crate::folder::EditKind::of(&e.name) {
                     Some(crate::folder::EditKind::MindMap) => e.name.strip_suffix(".map.json").unwrap_or(&e.name),
@@ -1563,7 +1568,7 @@ pub fn import_dir_into_notes(
                     _ => e.name.rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty()).unwrap_or(&e.name),
                 };
                 let title = if e.title.trim().is_empty() { fallback_title } else { e.title.as_str() };
-                let id = match crate::folder::EditKind::of(&e.name) {
+                match crate::folder::EditKind::of(&e.name) {
                     Some(crate::folder::EditKind::MindMap) => {
                         let text = std::fs::read_to_string(folder.abs(&e.rel)?).map_err(|err| err.to_string())?;
                         store.create_typed(parent, title, &text, crate::mindmap::TYPE)?
@@ -1584,14 +1589,21 @@ pub fn import_dir_into_notes(
                         };
                         store.create(parent, title, &md)?
                     }
-                };
-                *n += 1;
-                if let Some(dims) = folder.dir_meta_dims(&e.rel) {
-                    let cleaned = crate::props::clean(&dims);
-                    if !cleaned.is_empty() {
-                        props(id, &cleaned);
-                    }
                 }
+            };
+            *n += 1;
+            if let Some(dims) = folder.dir_meta_dims(&e.rel) {
+                let cleaned = crate::props::clean(&dims);
+                if !cleaned.is_empty() {
+                    props(id, &cleaned);
+                }
+            }
+            let names = folder.dir_meta_own_aliases(&e.rel);
+            if !names.is_empty() {
+                aliases(id, &names);
+            }
+            if e.is_dir {
+                import_folder_children(folder, &e.rel, store, Some(id), n, props, aliases, depth + 1)?;
             }
         }
         Ok(())
@@ -1602,10 +1614,15 @@ pub fn import_dir_into_notes(
     let done = (|| {
         let mut parent = parent;
         if wrap {
-            parent = Some(store.create(parent, &pkg.title(), "")?);
+            let root = store.create(parent, &pkg.title(), "")?;
+            let names = folder.dir_meta_own_aliases("");
+            if !names.is_empty() {
+                aliases(root, &names);
+            }
+            parent = Some(root);
             n += 1;
         }
-        import_folder_children(&folder, "", store, parent, &mut n, props, 0)
+        import_folder_children(&folder, "", store, parent, &mut n, props, aliases, 0)
     })();
     match done {
         Ok(()) => store.commit()?,
@@ -1825,8 +1842,9 @@ mod real {
 
         std::fs::write(
             src.join("专题/.meta.json"),
-            r#"{"*": {"canon": "测试藏"}, "list": [{"name": "子节"}, {"name": "说明.md", "period": "现代"}]}"#,
+            r#"{"*": {"canon": "测试藏"}, "list": [{"name": "子节"}, {"name": "说明.md", "period": "现代", "aliases": ["使用指南"]}]}"#,
         ).unwrap();
+        std::fs::write(src.join("专题/子节/.meta.json"), r#"{".":{"aliases":["子目录别名"]}}"#).unwrap();
         std::fs::write(
             src.join("专题/说明.md"),
             format!("正文 ![]( ../.smart-library/attachments/5c/99/{})\n![](../.smart-library/attachments/5c/99/{})", used_pic, used_pic),
@@ -1872,13 +1890,15 @@ mod real {
         let mut pics = Vec::new();
         let mut props_got: Vec<(i64, Dims)> = Vec::new();
         let mut pkg2 = Package::open(&pkg_path).unwrap();
-        let count = import_dir_into_notes(
+        let mut aliases = std::collections::HashMap::new();
+        let count = import_dir_into_notes_with_meta(
             &store,
             &mut pkg2,
             None,
             false,
             &mut |n, b| { pics.push((n.to_string(), b)); Ok(()) },
             &mut |id, d| props_got.push((id, d.clone())),
+            &mut |id, names| { aliases.insert(id, names.to_vec()); },
         ).unwrap();
         assert_eq!(count, 3); // 子节 + 图 + 说明
         assert_eq!(pics.len(), 1);
@@ -1886,6 +1906,8 @@ mod real {
         let top = store.children(None).unwrap();
         assert_eq!(top[0].title, "子节");
         assert_eq!(top[1].title, "说明");
+        assert_eq!(aliases[&top[0].id], ["子目录别名"]);
+        assert_eq!(aliases[&top[1].id], ["使用指南"]);
         let note = store.get(top[1].id).unwrap().unwrap();
         assert!(note.content.contains(&format!("![](attach:{})", used_pic)), "{}", note.content);
         let note_dims = &props_got.iter().find(|(id, _)| *id == note.id).unwrap().1;

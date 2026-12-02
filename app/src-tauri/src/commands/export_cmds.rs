@@ -643,13 +643,14 @@ pub async fn import_package(
             let mut pending_props: Vec<(i64, Dims)> = Vec::new();
             let mut pending_aliases: Vec<(i64, Vec<String>)> = Vec::new();
             let notes = if is_dir {
-                smart_library_core::exchange::import_dir_into_notes(
+                smart_library_core::exchange::import_dir_into_notes_with_meta(
                     &store,
                     &mut pkg,
                     parent,
                     wrap,
                     &mut |name, bytes| keep_picture(&dir, name, &bytes),
                     &mut |id, dims| pending_props.push((id, dims.clone())),
+                    &mut |id, list| pending_aliases.push((id, list.to_vec())),
                 )?
             } else {
                 smart_library_core::exchange::import_into_with_meta(
@@ -694,13 +695,14 @@ pub async fn import_package(
         let mut pending_props: Vec<(i64, Dims)> = Vec::new();
         let mut pending_aliases: Vec<(i64, Vec<String>)> = Vec::new();
         let notes = if is_dir {
-            smart_library_core::exchange::import_dir_into_notes(
+            smart_library_core::exchange::import_dir_into_notes_with_meta(
                 &store,
                 &mut pkg,
                 None,
                 false,
                 &mut |name, bytes| keep_picture(&dir, name, &bytes),
                 &mut |id, dims| pending_props.push((id, dims.clone())),
+                &mut |id, list| pending_aliases.push((id, list.to_vec())),
             )?
         } else {
             smart_library_core::exchange::import_into_with_meta(
