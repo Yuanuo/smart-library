@@ -442,6 +442,9 @@ pub struct PackageWriter {
     dest: std::path::PathBuf,
     tmp: std::path::PathBuf,
     docs: usize,
+    total_bytes: u64,
+    max_entry_bytes: u64,
+    max_package_bytes: u64,
 }
 
 impl Drop for PackageWriter {
@@ -468,7 +471,29 @@ impl PackageWriter {
             dest: path.to_path_buf(),
             tmp,
             docs: 0,
+            total_bytes: 0,
+            max_entry_bytes: MAX_ENTRY_BYTES,
+            max_package_bytes: MAX_PACKAGE_BYTES,
         })
+    }
+
+    fn check_write_limits(&mut self, name: &str, len: u64) -> Result<(), String> {
+        if len > self.max_entry_bytes {
+            return Err(format!(
+                "条目 {} 超过单文件大小上限（{} MB），无法生成可导入的数据包",
+                name,
+                self.max_entry_bytes / (1024 * 1024)
+            ));
+        }
+        let next = self.total_bytes.saturating_add(len);
+        if next > self.max_package_bytes {
+            return Err(format!(
+                "数据包总大小超过上限（{} GB），无法生成可导入的数据包",
+                self.max_package_bytes / (1024 * 1024 * 1024)
+            ));
+        }
+        self.total_bytes = next;
+        Ok(())
     }
 
     fn zip_mut(&mut self) -> &mut zip::ZipWriter<std::fs::File> {
@@ -502,6 +527,7 @@ impl PackageWriter {
     pub fn add_doc(&mut self, markdown: &str) -> Result<String, String> {
         self.docs += 1;
         let name = format!("docs/{:06}.md", self.docs);
+        self.check_write_limits(&name, markdown.len() as u64)?;
         self.zip_mut().start_file(&name, Self::options()).map_err(zerr)?;
         self.zip_mut().write_all(markdown.as_bytes()).map_err(zerr)?;
         Ok(name)
@@ -509,6 +535,7 @@ impl PackageWriter {
 
     /// Add a file as it is (`name` is the path in the package).
     pub fn add_file(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.check_write_limits(name, bytes.len() as u64)?;
         self.zip_mut().start_file(name, Self::options_for(name)).map_err(zerr)?;
         self.zip_mut().write_all(bytes).map_err(zerr)
     }
@@ -523,15 +550,22 @@ impl PackageWriter {
     pub fn add_data(&mut self, content: &str, ext: &str) -> Result<String, String> {
         self.docs += 1;
         let name = format!("docs/{:06}.{}", self.docs, ext);
+        self.check_write_limits(&name, content.len() as u64)?;
         self.zip_mut().start_file(&name, Self::options()).map_err(zerr)?;
         self.zip_mut().write_all(content.as_bytes()).map_err(zerr)?;
         Ok(name)
     }
 
     pub fn finish(mut self, manifest: &Value) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(manifest).map_err(zerr)?;
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "manifest.json 超过大小上限（{} MB）",
+                MAX_MANIFEST_BYTES / (1024 * 1024)
+            ));
+        }
         let mut zip = self.zip.take().expect("PackageWriter already finished");
         zip.start_file("manifest.json", Self::options()).map_err(zerr)?;
-        let text = serde_json::to_string_pretty(manifest).map_err(zerr)?;
         zip.write_all(text.as_bytes()).map_err(zerr)?;
         let file = zip.finish().map_err(zerr)?;
         drop(file);
@@ -1377,8 +1411,7 @@ pub fn import_dir_into_notes(
                         store.create_typed(parent, title, &text, crate::whiteboard::TYPE)?
                     }
                     Some(crate::folder::EditKind::Markdown) => {
-                        let raw = std::fs::read(folder.abs(&e.rel)?).map_err(|err| err.to_string())?;
-                        let text = String::from_utf8_lossy(&raw);
+                        let text = folder.read_raw(&e.rel)?;
                         let md = crate::folder::to_editor(&text);
                         store.create(parent, title, &md)?
                     }
@@ -1696,6 +1729,53 @@ mod real {
         let note_dims = &props_got.iter().find(|(id, _)| *id == note.id).unwrap().1;
         assert_eq!(note_dims.get("canon"), Some(&vec!["测试藏".to_string()]));
         assert_eq!(note_dims.get("period"), Some(&vec!["现代".to_string()]));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_dir_into_notes_preserves_gbk_markdown_and_writer_enforces_limits() {
+        let base = std::env::temp_dir().join(format!("smart-library-gbk-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // Write a GBK-encoded markdown file ("# 中文标题\n\n这是中文正文。")
+        let (gbk_bytes, _, had_errors) = encoding_rs::GBK.encode("# 中文标题\n\n这是中文正文。");
+        assert!(!had_errors);
+        std::fs::write(src.join("gbk.md"), gbk_bytes.as_ref()).unwrap();
+
+        let folder = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default()).unwrap();
+        let pkg_path = base.join("gbk.smartdir");
+        export_folder_dir(&folder, "GBK 测试", &[], true, &pkg_path, &mut |_, _, _| {}).unwrap();
+
+        let store = NotesStore::memory().unwrap();
+        let mut pkg = Package::open(&pkg_path).unwrap();
+        let count = import_dir_into_notes(
+            &store,
+            &mut pkg,
+            None,
+            false,
+            &mut |_, _| Ok(()),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        let top = store.children(None).unwrap();
+        let note = store.get(top[0].id).unwrap().unwrap();
+        assert!(note.content.contains("中文标题"), "got: {}", note.content);
+        assert!(note.content.contains("这是中文正文"), "got: {}", note.content);
+        assert!(!note.content.contains('\u{FFFD}'), "must not contain replacement char: {}", note.content);
+
+        // Writer enforces single-entry and total-package limits
+        let lim_path = base.join("lim.smartdir");
+        let mut lim_w = PackageWriter::create(&lim_path).unwrap();
+        lim_w.max_entry_bytes = 16;
+        lim_w.max_package_bytes = 24;
+        assert!(lim_w.add_file("files/too-big.bin", &[0u8; 17]).is_err());
+        lim_w.add_file("files/a.bin", &[0u8; 16]).unwrap();
+        assert!(lim_w.add_file("files/b.bin", &[0u8; 9]).is_err());
+        drop(lim_w);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -47,6 +47,11 @@ fn read_limited(mut reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>
 const PENDING_DIR: &str = ".pending_restore";
 const BACKUP_OLD_DIR: &str = ".restore_bak";
 const READY_FILE: &str = "ready.json";
+/// Marker written after a successful `.smartbak` restore so that on first open
+/// of writable folder libraries, restored `marks.db` bookmarks are preserved
+/// and written back to `.smart-library/meta.json` instead of being wiped by
+/// the external folder's pre-restore sidecar.
+pub const RESTORE_MARKS_MARKER: &str = ".restore_marks_override";
 
 const CONFIG_FILES: &[&str] = &[
     "settings.json",
@@ -306,21 +311,49 @@ fn read_library_summaries(config_dir: &Path) -> Vec<BackupLibrarySummary> {
         .collect()
 }
 
+fn check_backup_write_limits(
+    archive_path: &str,
+    entry_bytes: u64,
+    current_total: u64,
+    max_entry: u64,
+    max_total: u64,
+) -> Result<(), String> {
+    if entry_bytes > max_entry {
+        return Err(format!(
+            "备份条目超过单文件大小上限（{}）：{} 字节（上限 {} GB）",
+            archive_path,
+            entry_bytes,
+            max_entry / (1024 * 1024 * 1024)
+        ));
+    }
+    if current_total.saturating_add(entry_bytes) > max_total {
+        return Err(format!(
+            "备份总大小超过上限（上限 {} GB），无法生成可恢复的备份包",
+            max_total / (1024 * 1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
 fn add_bytes_to_zip(
     zip: &mut ZipWriter<File>,
     archive_path: &str,
     bytes: &[u8],
     method: CompressionMethod,
     files: &mut Vec<BackupFileEntry>,
+    total_bytes: &mut u64,
 ) -> Result<(), String> {
+    let len = bytes.len() as u64;
+    check_backup_write_limits(archive_path, len, *total_bytes, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES)?;
     let opts = SimpleFileOptions::default().compression_method(method);
     zip.start_file(archive_path, opts)
         .map_err(|e| format!("写入备份条目失败（{}）：{}", archive_path, e))?;
     zip.write_all(bytes)
         .map_err(|e| format!("写入备份内容失败（{}）：{}", archive_path, e))?;
+    *total_bytes = total_bytes.saturating_add(len);
     files.push(BackupFileEntry {
         path: archive_path.to_string(),
-        bytes: bytes.len() as u64,
+        bytes: len,
     });
     Ok(())
 }
@@ -331,14 +364,26 @@ fn add_file_to_zip(
     disk_path: &Path,
     method: CompressionMethod,
     files: &mut Vec<BackupFileEntry>,
+    total_bytes: &mut u64,
 ) -> Result<(), String> {
     let mut f = File::open(disk_path)
         .map_err(|e| format!("读取文件失败（{}）：{}", disk_path.display(), e))?;
+    if let Ok(meta) = f.metadata() {
+        check_backup_write_limits(
+            archive_path,
+            meta.len(),
+            *total_bytes,
+            MAX_ENTRY_BYTES,
+            MAX_RESTORE_BYTES,
+        )?;
+    }
     let opts = SimpleFileOptions::default().compression_method(method);
     zip.start_file(archive_path, opts)
         .map_err(|e| format!("写入备份条目失败（{}）：{}", archive_path, e))?;
     let written = std::io::copy(&mut f, zip)
         .map_err(|e| format!("复制文件内容失败（{}）：{}", archive_path, e))?;
+    check_backup_write_limits(archive_path, written, *total_bytes, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES)?;
+    *total_bytes = total_bytes.saturating_add(written);
     files.push(BackupFileEntry {
         path: archive_path.to_string(),
         bytes: written,
@@ -422,6 +467,7 @@ pub fn create_backup(
             .map_err(|e| format!("无法创建备份文件（{}）：{}", tmp_zip_path.display(), e))?;
         let mut zip = ZipWriter::new(file);
         let mut files: Vec<BackupFileEntry> = Vec::new();
+        let mut total_bytes: u64 = 0;
 
         // 1. Config files
         for name in CONFIG_FILES {
@@ -446,40 +492,16 @@ pub fn create_backup(
                 &bytes,
                 CompressionMethod::Deflated,
                 &mut files,
+                &mut total_bytes,
             )?;
         }
 
-        // 2. Top-level SQLite databases (hot snapshot via VACUUM INTO)
-        for db_name in TOP_SQLITE_DBS {
-            let src = data_dir.join(db_name);
-            if !src.is_file() {
-                continue;
-            }
-            let snap = tmp_dir.0.join(db_name);
-            snapshot_sqlite(&src, &snap)?;
-            add_file_to_zip(
-                &mut zip,
-                &format!("data/{}", db_name),
-                &snap,
-                CompressionMethod::Deflated,
-                &mut files,
-            )?;
-            let _ = fs::remove_file(&snap);
-        }
-
-        // 3. Workspace layout
-        let ws = data_dir.join("workspace.json");
-        if ws.is_file() {
-            add_file_to_zip(
-                &mut zip,
-                "data/workspace.json",
-                &ws,
-                CompressionMethod::Deflated,
-                &mut files,
-            )?;
-        }
-
-        // 4. Internal notes libraries (`repos/<id>/notes.db` + `attachments/`)
+        // 2. Internal notes libraries (`repos/<id>/notes.db` + `attachments/`)
+        // IMPORTANT: Snapshot internal `notes.db` BEFORE `snapshots.db` (trash).
+        // Deleting a note writes its trash copy into `snapshots.db` first and
+        // then deletes the row from `notes.db`. Taking `notes.db` before
+        // `snapshots.db` guarantees a note deleted during a hot backup is
+        // captured in at least one of them (never lost from both).
         let repos_dir = data_dir.join("repos");
         if repos_dir.is_dir() {
             let mut repo_entries: Vec<_> = fs::read_dir(&repos_dir)
@@ -505,6 +527,7 @@ pub fn create_backup(
                         &snap,
                         CompressionMethod::Deflated,
                         &mut files,
+                        &mut total_bytes,
                     )?;
                     let _ = fs::remove_file(&snap);
                 }
@@ -519,6 +542,7 @@ pub fn create_backup(
                             &full,
                             compression_for_ext(&full),
                             &mut files,
+                            &mut total_bytes,
                         )?;
                     }
                 }
@@ -530,9 +554,42 @@ pub fn create_backup(
                         &vt_file,
                         CompressionMethod::Deflated,
                         &mut files,
+                        &mut total_bytes,
                     )?;
                 }
             }
+        }
+
+        // 3. Top-level SQLite databases (hot snapshot via VACUUM INTO, after `notes.db`)
+        for db_name in TOP_SQLITE_DBS {
+            let src = data_dir.join(db_name);
+            if !src.is_file() {
+                continue;
+            }
+            let snap = tmp_dir.0.join(db_name);
+            snapshot_sqlite(&src, &snap)?;
+            add_file_to_zip(
+                &mut zip,
+                &format!("data/{}", db_name),
+                &snap,
+                CompressionMethod::Deflated,
+                &mut files,
+                &mut total_bytes,
+            )?;
+            let _ = fs::remove_file(&snap);
+        }
+
+        // 4. Workspace layout
+        let ws = data_dir.join("workspace.json");
+        if ws.is_file() {
+            add_file_to_zip(
+                &mut zip,
+                "data/workspace.json",
+                &ws,
+                CompressionMethod::Deflated,
+                &mut files,
+                &mut total_bytes,
+            )?;
         }
 
         // 5. Optional imported dictionaries (`data/dicts/`)
@@ -548,6 +605,7 @@ pub fn create_backup(
                         &full,
                         compression_for_ext(&full),
                         &mut files,
+                        &mut total_bytes,
                     )?;
                 }
             }
@@ -941,6 +999,79 @@ fn copy_dir_recursive(src: &Path, dst: &Path, depth: usize) -> Result<(), String
     Ok(())
 }
 
+const ROLLBACK_FAILED_MARKER: &str = "[rollback_failed]";
+
+pub fn is_rollback_failed_error(err: &str) -> bool {
+    err.contains(ROLLBACK_FAILED_MARKER)
+}
+
+enum RollbackEntry {
+    File { dst: PathBuf, bak: PathBuf, existed: bool },
+    Sqlite { dst: PathBuf, bak: PathBuf, existed: bool },
+    Dir { dst: PathBuf, bak: PathBuf, existed: bool },
+}
+
+fn rollback_restore_journal(journal: Vec<RollbackEntry>) -> Result<(), String> {
+    let mut errs = Vec::new();
+    for entry in journal.into_iter().rev() {
+        let res = match entry {
+            RollbackEntry::File { dst, bak, existed } => {
+                if existed {
+                    if bak.is_file() {
+                        copy_file_atomic(&bak, &dst)
+                    } else {
+                        Err(format!("缺少回滚备份文件：{}", bak.display()))
+                    }
+                } else if dst.is_file() {
+                    fs::remove_file(&dst)
+                        .map_err(|e| format!("清理新建文件失败（{}）：{}", dst.display(), e))
+                } else {
+                    Ok(())
+                }
+            }
+            RollbackEntry::Sqlite { dst, bak, existed } => {
+                if existed {
+                    if bak.is_file() {
+                        copy_sqlite_atomic(&bak, &dst)
+                    } else {
+                        Err(format!("缺少回滚数据库备份：{}", bak.display()))
+                    }
+                } else {
+                    remove_sqlite_sidecars(&dst);
+                    if dst.is_file() {
+                        fs::remove_file(&dst)
+                            .map_err(|e| format!("清理新建数据库失败（{}）：{}", dst.display(), e))
+                    } else {
+                        Ok(())
+                    }
+                }
+            }
+            RollbackEntry::Dir { dst, bak, existed } => {
+                if existed {
+                    if bak.is_dir() {
+                        replace_dir_atomic(&bak, &dst)
+                    } else {
+                        Err(format!("缺少回滚目录备份：{}", bak.display()))
+                    }
+                } else if dst.is_dir() {
+                    fs::remove_dir_all(&dst)
+                        .map_err(|e| format!("清理新建目录失败（{}）：{}", dst.display(), e))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(e) = res {
+            errs.push(e);
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("；"))
+    }
+}
+
 /// Apply a staged restore if `<data_dir>/.pending_restore/ready.json` exists.
 /// MUST be called at startup before `AppState::new` opens any SQLite databases.
 pub fn apply_pending_restore(
@@ -970,126 +1101,156 @@ pub fn apply_pending_restore(
     fs::create_dir_all(config_dir).map_err(|e| format!("创建配置目录失败：{}", e))?;
     fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败：{}", e))?;
 
-    // 1. Restore config files (strictly whitelisted to `CONFIG_FILES`)
-    let pending_cfg = pending.join("config");
-    if pending_cfg.is_dir() {
-        let mut cfg_files = Vec::new();
-        collect_dir_files(&pending_cfg, &pending_cfg, &mut cfg_files, 0)?;
-        for (rel, src) in cfg_files {
-            if !CONFIG_FILES.contains(&rel.as_str()) {
-                continue;
+    let mut journal: Vec<RollbackEntry> = Vec::new();
+    let apply_res = (|| -> Result<(), String> {
+        // 1. Restore config files (strictly whitelisted to `CONFIG_FILES`)
+        let pending_cfg = pending.join("config");
+        if pending_cfg.is_dir() {
+            let mut cfg_files = Vec::new();
+            collect_dir_files(&pending_cfg, &pending_cfg, &mut cfg_files, 0)?;
+            for (rel, src) in cfg_files {
+                if !CONFIG_FILES.contains(&rel.as_str()) {
+                    continue;
+                }
+                let dst = config_dir.join(&rel);
+                let bak = bak_root.join("config").join(&rel);
+                let existed = dst.is_file();
+                backup_existing_file(&dst, &bak)?;
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let bytes = fs::read(&src)
+                    .map_err(|e| format!("读取备份中的配置文件失败（{}）：{}", rel, e))?;
+                // A backup is untrusted input: never restore ownership flags that
+                // allow deleting an existing directory, and never re-enable an MCP
+                // listener whose token the archive's author already knows.
+                let bytes = match rel.as_str() {
+                    "libraries.json" => match sanitize_libraries_for_restore(&bytes) {
+                        Some(bytes) => bytes,
+                        None => {
+                            eprintln!("备份里的 libraries.json 格式无效，已保留当前知识库列表");
+                            continue;
+                        }
+                    },
+                    "mcp.json" => match strip_mcp_secrets(&bytes) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            eprintln!("备份里的 mcp.json 无法解析，已保留当前设置：{e}");
+                            continue;
+                        }
+                    },
+                    _ => bytes,
+                };
+                write_file_atomic(&dst, &bytes)
+                    .map_err(|e| format!("还原配置文件失败（{}）：{}", rel, e))?;
+                journal.push(RollbackEntry::File { dst, bak, existed });
             }
-            let dst = config_dir.join(&rel);
-            let bak = bak_root.join("config").join(&rel);
+        }
+
+        // 2. Restore top-level data files (`*.db`, `workspace.json`)
+        let pending_data = pending.join("data");
+        for db_name in TOP_SQLITE_DBS {
+            let src = pending_data.join(db_name);
+            if src.is_file() {
+                let dst = data_dir.join(db_name);
+                let bak = bak_root.join("data").join(db_name);
+                let existed = dst.is_file();
+                backup_existing_sqlite(&dst, &bak)?;
+                copy_sqlite_atomic(&src, &dst)
+                    .map_err(|e| format!("还原数据库失败（{}）：{}", db_name, e))?;
+                journal.push(RollbackEntry::Sqlite { dst, bak, existed });
+            }
+        }
+        let pending_ws = pending_data.join("workspace.json");
+        if pending_ws.is_file() {
+            let dst = data_dir.join("workspace.json");
+            let bak = bak_root.join("data").join("workspace.json");
+            let existed = dst.is_file();
             backup_existing_file(&dst, &bak)?;
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let bytes = fs::read(&src)
-                .map_err(|e| format!("读取备份中的配置文件失败（{}）：{}", rel, e))?;
-            // A backup is untrusted input: never restore ownership flags that
-            // allow deleting an existing directory, and never re-enable an MCP
-            // listener whose token the archive's author already knows.
-            let bytes = match rel.as_str() {
-                "libraries.json" => match sanitize_libraries_for_restore(&bytes) {
-                    Some(bytes) => bytes,
-                    None => {
-                        eprintln!("备份里的 libraries.json 格式无效，已保留当前知识库列表");
-                        continue;
-                    }
-                },
-                "mcp.json" => match strip_mcp_secrets(&bytes) {
-                    Ok(bytes) => bytes,
-                    Err(e) => {
-                        eprintln!("备份里的 mcp.json 无法解析，已保留当前设置：{e}");
-                        continue;
-                    }
-                },
-                _ => bytes,
-            };
-            write_file_atomic(&dst, &bytes)
-                .map_err(|e| format!("还原配置文件失败（{}）：{}", rel, e))?;
+            copy_file_atomic(&pending_ws, &dst).map_err(|e| format!("还原工作区失败：{}", e))?;
+            journal.push(RollbackEntry::File { dst, bak, existed });
         }
-    }
 
-    // 2. Restore top-level data files (`*.db`, `workspace.json`)
-    let pending_data = pending.join("data");
-    for db_name in TOP_SQLITE_DBS {
-        let src = pending_data.join(db_name);
-        if src.is_file() {
-            let dst = data_dir.join(db_name);
-            backup_existing_sqlite(&dst, &bak_root.join("data").join(db_name))?;
-            copy_sqlite_atomic(&src, &dst)
-                .map_err(|e| format!("还原数据库失败（{}）：{}", db_name, e))?;
-        }
-    }
-    let pending_ws = pending_data.join("workspace.json");
-    if pending_ws.is_file() {
-        let dst = data_dir.join("workspace.json");
-        backup_existing_file(&dst, &bak_root.join("data").join("workspace.json"))?;
-        copy_file_atomic(&pending_ws, &dst).map_err(|e| format!("还原工作区失败：{}", e))?;
-    }
+        // 3. Restore internal note repos (`repos/<id>/notes.db` + `attachments/`)
+        let pending_repos = pending_data.join("repos");
+        if pending_repos.is_dir() {
+            for entry in fs::read_dir(&pending_repos).map_err(|e| e.to_string())?.flatten() {
+                let src_repo = entry.path();
+                if !src_repo.is_dir() {
+                    continue;
+                }
+                let repo_name = entry.file_name();
+                let dst_repo = data_dir.join("repos").join(&repo_name);
+                let bak_repo = bak_root.join("data").join("repos").join(&repo_name);
+                fs::create_dir_all(&dst_repo).map_err(|e| e.to_string())?;
 
-    // 3. Restore internal note repos (`repos/<id>/notes.db` + `attachments/`)
-    let pending_repos = pending_data.join("repos");
-    if pending_repos.is_dir() {
-        for entry in fs::read_dir(&pending_repos).map_err(|e| e.to_string())?.flatten() {
-            let src_repo = entry.path();
-            if !src_repo.is_dir() {
-                continue;
-            }
-            let repo_name = entry.file_name();
-            let dst_repo = data_dir.join("repos").join(&repo_name);
-            let bak_repo = bak_root.join("data").join("repos").join(&repo_name);
-            fs::create_dir_all(&dst_repo).map_err(|e| e.to_string())?;
+                let src_db = src_repo.join("notes.db");
+                if src_db.is_file() {
+                    let dst_db = dst_repo.join("notes.db");
+                    let bak_db = bak_repo.join("notes.db");
+                    let existed = dst_db.is_file();
+                    backup_existing_sqlite(&dst_db, &bak_db)?;
+                    copy_sqlite_atomic(&src_db, &dst_db)
+                        .map_err(|e| format!("还原笔记库失败（{}）：{}", dst_db.display(), e))?;
+                    journal.push(RollbackEntry::Sqlite { dst: dst_db, bak: bak_db, existed });
+                    // Drop stale rebuildable index/title caches for this repo.
+                    let _ = fs::remove_dir_all(dst_repo.join("index"));
+                    let _ = fs::remove_file(dst_repo.join("titles.bin"));
+                }
 
-            let src_db = src_repo.join("notes.db");
-            if src_db.is_file() {
-                let dst_db = dst_repo.join("notes.db");
-                backup_existing_sqlite(&dst_db, &bak_repo.join("notes.db"))?;
-                copy_sqlite_atomic(&src_db, &dst_db)
-                    .map_err(|e| format!("还原笔记库失败（{}）：{}", dst_db.display(), e))?;
-                // Drop stale rebuildable index/title caches for this repo.
-                let _ = fs::remove_dir_all(dst_repo.join("index"));
-                let _ = fs::remove_file(dst_repo.join("titles.bin"));
-            }
-
-            let src_att = src_repo.join("attachments");
-            if src_att.is_dir() {
-                let dst_att = dst_repo.join("attachments");
-                if dst_att.is_dir() {
+                let src_att = src_repo.join("attachments");
+                if src_att.is_dir() {
+                    let dst_att = dst_repo.join("attachments");
                     let bak_att = bak_repo.join("attachments");
-                    backup_existing_dir_atomic(&dst_att, &bak_att)?;
-                }
-                replace_dir_atomic(&src_att, &dst_att)?;
-            }
-
-            let src_vt = src_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
-            if src_vt.is_file() {
-                let dst_vt = dst_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
-                if dst_vt.is_file() {
-                    if let Some(p) = bak_repo.join(crate::node_id::VIRTUAL_TREE_FILE).parent() {
-                        let _ = fs::create_dir_all(p);
+                    let existed = dst_att.is_dir();
+                    if existed {
+                        backup_existing_dir_atomic(&dst_att, &bak_att)?;
                     }
-                    let _ = fs::copy(&dst_vt, bak_repo.join(crate::node_id::VIRTUAL_TREE_FILE));
+                    replace_dir_atomic(&src_att, &dst_att)?;
+                    journal.push(RollbackEntry::Dir { dst: dst_att, bak: bak_att, existed });
                 }
-                fs::copy(&src_vt, &dst_vt)
-                    .map_err(|e| format!("还原只读库节点映射失败（{}）：{}", dst_vt.display(), e))?;
+
+                let src_vt = src_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
+                if src_vt.is_file() {
+                    let dst_vt = dst_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
+                    let bak_vt = bak_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
+                    let existed = dst_vt.is_file();
+                    backup_existing_file(&dst_vt, &bak_vt)?;
+                    copy_file_atomic(&src_vt, &dst_vt)
+                        .map_err(|e| format!("还原只读库节点映射失败（{}）：{}", dst_vt.display(), e))?;
+                    journal.push(RollbackEntry::File { dst: dst_vt, bak: bak_vt, existed });
+                }
             }
         }
+
+        // 4. Optional dictionaries
+        let pending_dicts = pending_data.join("dicts");
+        if manifest.include_dicts && pending_dicts.is_dir() {
+            let dst_dicts = data_dir.join("dicts");
+            let bak_dicts = bak_root.join("data").join("dicts");
+            let existed = dst_dicts.is_dir();
+            if existed {
+                backup_existing_dir_atomic(&dst_dicts, &bak_dicts)?;
+            }
+            replace_dir_atomic(&pending_dicts, &dst_dicts)?;
+            journal.push(RollbackEntry::Dir { dst: dst_dicts.clone(), bak: bak_dicts, existed });
+            relocate_managed_dict_paths(config_dir, manifest.source_dicts_dir.as_deref(), &dst_dicts);
+        }
+
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        if let Err(rb_err) = rollback_restore_journal(journal) {
+            return Err(format!("{} {} 回滚失败：{}", err, ROLLBACK_FAILED_MARKER, rb_err));
+        }
+        return Err(err);
     }
 
-    // 4. Optional dictionaries
-    let pending_dicts = pending_data.join("dicts");
-    if manifest.include_dicts && pending_dicts.is_dir() {
-        let dst_dicts = data_dir.join("dicts");
-        if dst_dicts.is_dir() {
-            let bak_dicts = bak_root.join("data").join("dicts");
-            backup_existing_dir_atomic(&dst_dicts, &bak_dicts)?;
-        }
-        replace_dir_atomic(&pending_dicts, &dst_dicts)?;
-        relocate_managed_dict_paths(config_dir, manifest.source_dicts_dir.as_deref(), &dst_dicts);
-    }
+    // Record that `marks.db` was just restored from a full backup so writable
+    // folder libraries push restored bookmarks back to `.smart-library/meta.json`
+    // instead of letting stale sidecar files overwrite them on first load.
+    let _ = fs::write(data_dir.join(RESTORE_MARKS_MARKER), b"*");
 
     // Never replay this archive: if the staging directory cannot be deleted
     // (a locked file, antivirus), remove the commit marker first so the next
@@ -1383,11 +1544,17 @@ mod tests {
         fs::write(dst_data.join(PENDING_DIR).join("data/workspace.json"), b"{}").unwrap();
         fs::create_dir_all(dst_data.join("workspace.json")).unwrap();
         assert!(apply_pending_restore(&dst_cfg, &dst_data).is_err());
+        // Failed restore must automatically roll back settings.json so no mixed-version state remains.
+        let rolled_back = fs::read_to_string(dst_cfg.join("settings.json")).unwrap();
+        assert!(rolled_back.contains("light"), "expected rollback to light, got: {}", rolled_back);
         let first_bak = fs::read_to_string(dst_data.join(BACKUP_OLD_DIR).join("config/settings.json")).unwrap();
         assert!(first_bak.contains("light"));
 
-        // Second attempt fails again: original .restore_bak must STILL hold "light", not "dark".
+        // Second attempt fails again: original .restore_bak must STILL hold "light", not "dark",
+        // and settings.json remains rolled back to "light".
         assert!(apply_pending_restore(&dst_cfg, &dst_data).is_err());
+        let rolled_back2 = fs::read_to_string(dst_cfg.join("settings.json")).unwrap();
+        assert!(rolled_back2.contains("light"), "expected rollback to light on retry, got: {}", rolled_back2);
         let second_bak = fs::read_to_string(dst_data.join(BACKUP_OLD_DIR).join("config/settings.json")).unwrap();
         assert!(second_bak.contains("light"));
 
@@ -1406,5 +1573,52 @@ mod tests {
             .collect();
         assert!(paths.contains(&dst_data.join("dicts").to_string_lossy().as_ref()));
         assert!(paths.contains(&"C:/custom-external-dicts"));
+    }
+
+    #[test]
+    fn backup_snapshots_notes_before_snapshots_db_and_enforces_size_limits() {
+        let root = make_temp_dir("sl-bak-order").unwrap();
+        let cfg = root.0.join("config");
+        let data = root.0.join("data");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::create_dir_all(data.join("repos/lib-1")).unwrap();
+        // Create valid SQLite databases for notes.db and snapshots.db
+        let _notes = crate::notes::NotesStore::open(&data.join("repos/lib-1/notes.db")).unwrap();
+        let _snaps = crate::snapshots::SnapshotStore::open(&data.join("snapshots.db")).unwrap();
+
+        let archive = root.0.join("order.smartbak");
+        create_backup(
+            &cfg,
+            &data,
+            &archive,
+            "26.12.01",
+            &BackupOptions { include_secrets: true, include_dicts: false },
+        )
+        .unwrap();
+
+        let info = inspect_backup(&archive).unwrap();
+        let notes_pos = info
+            .manifest
+            .files
+            .iter()
+            .position(|f| f.path == "data/repos/lib-1/notes.db")
+            .expect("notes.db must be in manifest");
+        let snaps_pos = info
+            .manifest
+            .files
+            .iter()
+            .position(|f| f.path == "data/snapshots.db")
+            .expect("snapshots.db must be in manifest");
+        assert!(
+            notes_pos < snaps_pos,
+            "notes.db (idx {}) must be snapshotted before snapshots.db (idx {})",
+            notes_pos,
+            snaps_pos
+        );
+
+        // Verify write-side size limits mirror restore-side limits
+        assert!(check_backup_write_limits("big.bin", MAX_ENTRY_BYTES + 1, 0, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES).is_err());
+        assert!(check_backup_write_limits("part.bin", 1024, MAX_RESTORE_BYTES - 512, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES).is_err());
+        assert!(check_backup_write_limits("ok.bin", 1024, 0, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES).is_ok());
     }
 }
