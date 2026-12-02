@@ -509,8 +509,24 @@ impl AppState {
             return Ok(n.clone());
         }
         let n = Arc::new(NotesStore::open(&self.data_dir.join("repos").join(&lib.id).join("notes.db"))?);
+        let mut floor: i64 = 0;
         if let Ok(Some(max_snap_id)) = self.snapshots.max_numeric_doc_id(&lib.id) {
-            let _ = n.raise_id_floor(max_snap_id);
+            floor = floor.max(max_snap_id);
+        }
+        if let Ok(Some(max_mark_id)) = self.marks.max_numeric_doc_id(&lib.id) {
+            floor = floor.max(max_mark_id);
+        }
+        if let Ok(all_props) = self.props.all(&lib.id) {
+            for (_, p, _) in all_props {
+                if let Ok(id) = p.trim().parse::<i64>() {
+                    if id > 0 && !smart_library_core::diary::is_reserved_id(id) {
+                        floor = floor.max(id);
+                    }
+                }
+            }
+        }
+        if floor > 0 {
+            let _ = n.raise_id_floor(floor);
         }
         self.notes.write().unwrap().insert(lib.id.clone(), n.clone());
         Ok(n)
@@ -680,7 +696,7 @@ impl AppState {
     /// Called after each change; a failure (a folder on a read-only disk …)
     /// does not stop the change, the data stays in our own files.
     fn sidecar_sync(&self, lib: &str) {
-        if self.db_degraded {
+        if self.marks_degraded || self.props_degraded {
             return;
         }
         let Ok(l) = self.library(lib) else { return };
@@ -698,7 +714,7 @@ impl AppState {
     }
 
     fn sidecar_write(&self, l: &Library) -> Result<bool, String> {
-        if self.db_degraded {
+        if self.marks_degraded || self.props_degraded {
             return Err("本地属性或收藏数据库处于只读降级状态，已跳过同步以保护文件夹元数据".into());
         }
         let props = self.props.all(&l.id)?.into_iter().filter(|(b, _, _)| b.is_empty()).map(|(_, p, d)| (p, d)).collect();
@@ -727,14 +743,13 @@ impl AppState {
             return Ok(());
         };
         let mut props: Vec<(String, String, Dims)> = sc.props.into_iter().map(|(p, d)| (String::new(), p, d)).collect();
-        // Preserve any unmigrated `props.db` entries whose target path is
-        // temporarily missing on disk (e.g. cloud sync still pulling a subdir)
-        // so opening the folder does not wipe them.
+        // Preserve (and merge) any unmigrated `props.db` entries whose target path
+        // is temporarily missing on disk (e.g. cloud sync still pulling a subdir)
+        // so opening the folder does not wipe or overwrite newer local Tags.
         if let Ok(existing_props) = self.props.all(&l.id) {
-            let sidecar_keys: HashSet<String> = props.iter().map(|(_, p, _)| p.clone()).collect();
             let root = Path::new(&l.source);
             for (b, p, d) in existing_props {
-                if !b.is_empty() || d.is_empty() || sidecar_keys.contains(&p) {
+                if !b.is_empty() || d.is_empty() {
                     continue;
                 }
                 let missing_on_disk = if smart_library_core::node_id::is_hashed_node_id(&p) {
@@ -743,7 +758,22 @@ impl AppState {
                 } else {
                     !root.join(&p).exists()
                 };
-                if missing_on_disk {
+                if !missing_on_disk {
+                    continue;
+                }
+                if let Some((_, _, side_dims)) = props.iter_mut().find(|(sb, sp, _)| sb.is_empty() && sp == &p) {
+                    for (k, v) in d {
+                        if k == "tags" {
+                            let existing = side_dims.remove("tags").unwrap_or_default();
+                            let merged = Self::merge_string_lists(existing, v);
+                            if !merged.is_empty() {
+                                side_dims.insert(k, merged);
+                            }
+                        } else {
+                            side_dims.entry(k).or_insert(v);
+                        }
+                    }
+                } else {
                     props.push((b, p, d));
                 }
             }
@@ -2194,18 +2224,56 @@ pub async fn set_folder_writable(id: String, writable: bool, state: State<'_, Ap
 
 // ------------------------------------------------------------ internal libraries
 
+/// Acquire an exclusive cross-process/cross-instance lock on `<config_dir>/.registry.lock`.
+fn lock_registry_file(config_dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
+    let path = config_dir.join(".registry.lock");
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("无法打开知识库注册表锁：{}", e))?;
+    f.lock().map_err(|e| format!("获取知识库注册表锁失败：{}", e))?;
+    Ok(f)
+}
+
 /// Add an internal (read-write) library; `Err` if the name is taken or empty.
 fn add_notes_library(state: &AppState, title: &str, requested_id: Option<&str>) -> Result<Library, String> {
     let title = title.trim().to_string();
     if title.is_empty() {
         return Err("请填写知识库名称".into());
     }
+    let _reg_lock = lock_registry_file(&state.config_dir)?;
     let lib = {
         let mut libs = state.libraries.write().unwrap();
+        // Reload from disk under the registry lock so another running instance's
+        // newly created library is visible and its ID / registry entry is never clobbered.
+        if state.config_dir.join("libraries.json").is_file() {
+            let disk_libs = load_registry(&state.config_dir);
+            for dl in disk_libs {
+                if !libs.iter().any(|l| l.id == dl.id) {
+                    libs.push(dl);
+                }
+            }
+        }
         if libs.iter().any(|l| l.title == title) {
             return Err("已经有同名的知识库".into());
         }
-        let id = library_id(requested_id, "notes", &libs)?;
+        let id = if let Some(req) = requested_id {
+            library_id(Some(req), "notes", &libs)?
+        } else {
+            let mut candidate = library_id(None, "notes", &libs)?;
+            let mut n = 2usize;
+            while state.data_dir.join("repos").join(&candidate).join("notes.db").exists()
+                || libs.iter().any(|l| l.id == candidate)
+            {
+                candidate = format!("notes-{n}");
+                n += 1;
+            }
+            candidate
+        };
         let lib = Library { id, kind: "notes".into(), title, source: String::new(), tree: String::new(), exts: Vec::new(), max_mb: 0, writable: true, remote: String::new(), ..Default::default() };
         libs.push(lib.clone());
         lib
@@ -2405,13 +2473,18 @@ fn diary_note(state: &AppState, date: &str) -> Result<(Arc<NotesStore>, NewNoteD
     };
     state.titles.write().unwrap().remove(&lib.id);
     let store = state.notes(&lib)?;
-    let ensure_diary_node = |fixed_id: i64, expected_parent: Option<i64>, expected_title: &str| -> Result<i64, String> {
+    let ensure_diary_node = |fixed_id: i64, expected_parent: Option<i64>, expected_title: &str, check_day_title: bool| -> Result<i64, String> {
         if let Some(existing) = store.get(fixed_id)? {
-            if existing.parent == expected_parent {
+            let title_matches_diary = !check_day_title
+                || existing.title == expected_title
+                || existing.title.contains(date)
+                || existing.title.contains("日记");
+            if existing.parent == expected_parent && title_matches_diary {
                 return Ok(fixed_id);
             }
-            // Pre-upgrade regular note occupied this date ID under a different parent;
-            // do not hijack it — find or create the real diary node under `expected_parent`.
+            // Pre-upgrade regular note occupied this date ID (either under a different
+            // parent or even under the same month folder); do not hijack it — find or
+            // create the real diary node under `expected_parent`.
             if let Some(found) = store
                 .children(expected_parent)?
                 .into_iter()
@@ -2423,9 +2496,9 @@ fn diary_note(state: &AppState, date: &str) -> Result<(Arc<NotesStore>, NewNoteD
         }
         store.create_with_id(fixed_id, expected_parent, expected_title, "", "md")
     };
-    let year_id = ensure_diary_node(ids[0], None, &titles[0])?;
-    let month_id = ensure_diary_node(ids[1], Some(year_id), &titles[1])?;
-    let day_id = ensure_diary_node(ids[2], Some(month_id), &titles[2])?;
+    let year_id = ensure_diary_node(ids[0], None, &titles[0], false)?;
+    let month_id = ensure_diary_node(ids[1], Some(year_id), &titles[1], false)?;
+    let day_id = ensure_diary_node(ids[2], Some(month_id), &titles[2], true)?;
     let dto = NewNoteDto { lib: lib.id, chain: store.chain(day_id)?.iter().map(|i| i.to_string()).collect(), id: day_id.to_string() };
     Ok((store, dto))
 }
@@ -2788,6 +2861,7 @@ fn folder_protected_pictures(state: &AppState, lib: &str) -> (HashSet<String>, b
 
 #[tauri::command]
 pub async fn save_note(lib: String, id: String, content: String, expected_stamp: Option<String>, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let _write_guard = state.doc_write_lock.lock().unwrap();
     let content = state.upgrade_smartlib_links_on_save(&lib, &content);
     if let Some(f) = rw_folder(&state, &lib)? {
         let key = format!("{}|{}", lib, id);
@@ -3058,15 +3132,8 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
     // properties, tags and other names go with the notes (they are removed below)
     let mut meta = Vec::new();
     collect_deleted_meta(&state, &lib, &root, &mut meta)?;
-    fn collect_subtree_ids(node: &notes::DeletedNode, out: &mut Vec<i64>) {
-        out.push(node.id);
-        for c in &node.children {
-            collect_subtree_ids(c, out);
-        }
-    }
-    let mut expected_ids = Vec::new();
-    collect_subtree_ids(&root, &mut expected_ids);
-    let gone: Vec<String> = expected_ids.iter().map(|i| i.to_string()).collect();
+    let expected_fps = notes::subtree_fingerprints(&root);
+    let gone: Vec<String> = expected_fps.iter().map(|(i, _)| i.to_string()).collect();
     let tree = notes::DeletedTree {
         format: notes::DELETED_FORMAT.to_string(),
         // where it stood, by titles: restoring rebuilds this path
@@ -3079,7 +3146,7 @@ pub async fn delete_note(lib: String, id: String, state: State<'_, AppState>) ->
     let meta = state.snapshots.create_deleted(&lib, &id, &note.title, &tree.encode()?)?;
     // its pictures keep their files while it waits in the trash
     let _ = store.hold_deleted_pictures(meta.id, &tree);
-    let n = match store.delete_matching_subtree(nid, &expected_ids) {
+    let n = match store.delete_matching_subtree(nid, &expected_fps) {
         Ok(n) => n,
         Err(e) => {
             // the notes stayed: the snapshot would only be a copy of them
@@ -3171,6 +3238,9 @@ pub async fn restore_deleted_note(lib: String, id: i64, state: State<'_, AppStat
         return Err("这不是这个知识库的已删除笔记".into());
     }
     let tree = notes::DeletedTree::decode(&rec.content)?;
+    if !tree.meta.is_empty() && state.props_degraded {
+        return Err("属性数据库处于临时内存模式，恢复将丢失该笔记的标签与别名，已中止恢复。请重启或检查 props.db 后再试。".into());
+    }
     let store = notes_of(&state, &lib)?;
     // only entries of the first version can fall back; a title path always rebuilds
     let relocated = if tree.path.is_empty() {
@@ -8047,6 +8117,8 @@ mod library_id_tests {
 
         let mut state = AppState::new(tmp.join("cfg"), tmp.join("data"));
         state.db_degraded = true;
+        state.marks_degraded = true;
+        state.props_degraded = true;
         let lib = Library {
             id: "folder-1".into(),
             kind: "folder".into(),

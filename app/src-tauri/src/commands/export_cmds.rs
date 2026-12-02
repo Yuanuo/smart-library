@@ -211,9 +211,14 @@ impl Exporter<'_> {
             if !own.is_empty() {
                 m.insert("props".into(), json!(own));
             }
+            let aliases = self.state.folder_node_aliases(&self.lib, book.as_deref(), path);
+            if !aliases.is_empty() {
+                m.insert("aliases".into(), json!(aliases));
+            }
         }
         let mut children: Vec<Value> = Vec::new();
         if let Some(id) = p.note {
+            m.insert("source_id".into(), json!(id));
             let store = self.state.notes(&self.lib)?;
             let n = store.get(id)?.ok_or("笔记不存在")?;
             let file = if n.content_type == smart_library_core::whiteboard::TYPE {
@@ -236,7 +241,9 @@ impl Exporter<'_> {
             for name in smart_library_core::attach::refs(&n.content) {
                 if self.attached.insert(name.clone()) {
                     if let Some(path) = smart_library_core::attach::path_of(&self.state.attachments_dir(&self.lib.id), &name) {
-                        if let Ok(bytes) = std::fs::read(path) {
+                        if path.exists() {
+                            let bytes = std::fs::read(&path)
+                                .map_err(|e| format!("读取笔记附件图片失败（{}）：{}", name, e))?;
                             self.w.add_file(&format!("attachments/{}", name), &bytes)?;
                             self.files += 1;
                         }
@@ -447,7 +454,10 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
         for p in &plans {
             nodes.push(ex.node(p)?);
         }
-        let manifest = smart_library_core::exchange::manifest(&l.title, &l.kind, &l.source, if whole { "library" } else { "nodes" }, nodes);
+        let mut manifest = smart_library_core::exchange::manifest(&l.title, &l.kind, &l.source, if whole { "library" } else { "nodes" }, nodes);
+        if let Some(lib_obj) = manifest.get_mut("library").and_then(|v| v.as_object_mut()) {
+            lib_obj.insert("id".into(), serde_json::json!(l.id));
+        }
         let (docs, files) = (ex.done, ex.files);
         let _ = app2.emit(
             "export-progress",
@@ -587,6 +597,7 @@ pub async fn import_package(
             let wrap = pkg.manifest["scope"] == "library";
             let dir = state.attachments_dir(&lib_id);
             let mut pending_props: Vec<(i64, Dims)> = Vec::new();
+            let mut pending_aliases: Vec<(i64, Vec<String>)> = Vec::new();
             let notes = if is_dir {
                 smart_library_core::exchange::import_dir_into_notes(
                     &store,
@@ -597,17 +608,22 @@ pub async fn import_package(
                     &mut |id, dims| pending_props.push((id, dims.clone())),
                 )?
             } else {
-                smart_library_core::exchange::import_into(
+                smart_library_core::exchange::import_into_with_meta(
                     &store,
                     &mut pkg,
                     parent,
                     wrap,
+                    Some(&lib_id),
                     &mut |name, bytes| keep_picture(&dir, name, &bytes),
                     &mut |id, dims| pending_props.push((id, dims.clone())),
+                    &mut |id, list| pending_aliases.push((id, list.to_vec())),
                 )?
             };
             for (id, dims) in pending_props {
                 state.props.set(&lib_id, None, &id.to_string(), &dims)?;
+            }
+            for (id, list) in pending_aliases {
+                state.props.set_aliases(&lib_id, None, &id.to_string(), &list)?;
             }
             Ok(ImportDone { status: status_of(&state), title: state.library(&lib_id)?.title, notes })
         })
@@ -632,6 +648,7 @@ pub async fn import_package(
         let dir = state.attachments_dir(&lib.id);
         let lib_id = lib.id.clone();
         let mut pending_props: Vec<(i64, Dims)> = Vec::new();
+        let mut pending_aliases: Vec<(i64, Vec<String>)> = Vec::new();
         let notes = if is_dir {
             smart_library_core::exchange::import_dir_into_notes(
                 &store,
@@ -642,17 +659,22 @@ pub async fn import_package(
                 &mut |id, dims| pending_props.push((id, dims.clone())),
             )?
         } else {
-            smart_library_core::exchange::import_into(
+            smart_library_core::exchange::import_into_with_meta(
                 &store,
                 &mut pkg,
                 None,
                 false,
+                Some(&lib_id),
                 &mut |name, bytes| keep_picture(&dir, name, &bytes),
                 &mut |id, dims| pending_props.push((id, dims.clone())),
+                &mut |id, list| pending_aliases.push((id, list.to_vec())),
             )?
         };
         for (id, dims) in pending_props {
             state.props.set(&lib_id, None, &id.to_string(), &dims)?;
+        }
+        for (id, list) in pending_aliases {
+            state.props.set_aliases(&lib_id, None, &id.to_string(), &list)?;
         }
         state.titles.write().unwrap().remove(&lib.id);
         Ok(ImportDone { status: status_of(&state), title, notes })
