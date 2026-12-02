@@ -87,6 +87,9 @@ fn main() {
                 Some(dirs) => dirs,
                 None => (app.path().app_config_dir()?, app.path().app_data_dir()?),
             };
+            let _ = std::fs::create_dir_all(&data_dir);
+            let data_lock = smart_library_core::instance_lock::acquire_path_lock("data", &data_dir, "数据目录")
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             if let Err(e) = smart_library_core::backup::apply_pending_restore(&config_dir, &data_dir) {
                 eprintln!("failed to apply pending restore: {e}");
                 if smart_library_core::backup::is_rollback_failed_error(&e) {
@@ -99,6 +102,7 @@ fn main() {
                 smart_library_core::backup::disarm_failed_restore(&data_dir, &e);
             }
             let state = AppState::new(config_dir.clone(), data_dir);
+            state.set_data_lock(data_lock);
             if let Some(main_win) = app.get_webview_window("main") {
                 if let Some(ws) = state.saved_window_state() {
                     if ws.width >= 400 && ws.height >= 300 {

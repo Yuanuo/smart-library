@@ -24,6 +24,7 @@ pub mod exchange;
 pub mod folder;
 pub mod history;
 mod html_out;
+pub mod instance_lock;
 pub mod library;
 pub mod mindmap;
 pub mod whiteboard;

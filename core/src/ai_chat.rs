@@ -601,6 +601,32 @@ impl AiChatStore {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM ai_sessions", []).map_err(err)
     }
+
+    /// Highest positive non-reserved numeric document ID still referenced by AI
+    /// chat sessions for `lib` (checking both `node_id` and `path`), used as a
+    /// floor so upgraded internal notes libraries never reuse an ID and inherit
+    /// old private conversations.
+    pub fn max_numeric_doc_id(&self, lib: &str) -> Result<Option<i64>, String> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c
+            .prepare("SELECT node_id, path FROM ai_sessions WHERE lib = ?1")
+            .map_err(err)?;
+        let rows = st
+            .query_map(params![lib], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(err)?;
+        let mut best: Option<i64> = None;
+        for row in rows {
+            let (node_id, path) = row.map_err(err)?;
+            for raw in [node_id, path] {
+                if let Ok(id) = raw.trim().parse::<i64>() {
+                    if id > 0 && !crate::diary::is_reserved_id(id) {
+                        best = Some(best.map_or(id, |b| b.max(id)));
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
 }
 
 #[cfg(test)]
@@ -670,5 +696,25 @@ mod tests {
         assert_eq!(store.list_sessions(None, None, 20).unwrap().len(), 1);
         assert_eq!(store.clear().unwrap(), 1);
         assert!(store.list_sessions(None, None, 20).unwrap().is_empty());
+    }
+
+    #[test]
+    fn max_numeric_doc_id_tracks_node_id_and_path_ignoring_diary_ids() {
+        let store = AiChatStore::memory().unwrap();
+        assert_eq!(store.max_numeric_doc_id("notes-1").unwrap(), None);
+        store
+            .save_session_with_node(None, "doc", "notes-1", "", "42", None, "旧笔记", "旧笔记", "[]", "[]")
+            .unwrap();
+        store
+            .save_session_with_node(None, "doc", "notes-1", "105", "105", None, "新笔记", "新笔记", "[]", "[]")
+            .unwrap();
+        // Diary reserved ID (e.g. 20261202) and non-numeric paths must be ignored
+        store
+            .save_session_with_node(None, "doc", "notes-1", "20261202", "20261202", None, "日记", "日记", "[]", "[]")
+            .unwrap();
+        store
+            .save_session_with_node(None, "doc", "notes-1", "abc", "foo/bar.md", None, "非数字", "非数字", "[]", "[]")
+            .unwrap();
+        assert_eq!(store.max_numeric_doc_id("notes-1").unwrap(), Some(105));
     }
 }

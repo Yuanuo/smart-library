@@ -47,7 +47,7 @@ fn read_limited(mut reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>
 const PENDING_DIR: &str = ".pending_restore";
 const BACKUP_OLD_DIR: &str = ".restore_bak";
 const READY_FILE: &str = "ready.json";
-const DONE_FILE: &str = "done.json";
+const RESTORE_DONE_MARKER: &str = ".restore_done";
 const ROLLBACK_FAILED_FILE: &str = "rollback_failed.txt";
 /// Marker written after a successful `.smartbak` restore so that on first open
 /// of writable folder libraries, restored `marks.db` bookmarks are preserved
@@ -798,6 +798,10 @@ pub fn inspect_backup(archive_path: &Path) -> Result<BackupInspection, String> {
 /// any SQLite connection is opened.
 pub fn stage_restore(archive_path: &Path, data_dir: &Path) -> Result<BackupManifest, String> {
     let inspection = inspect_backup(archive_path)?;
+    let done_marker = data_dir.join(RESTORE_DONE_MARKER);
+    if done_marker.is_file() {
+        let _ = fs::remove_file(&done_marker);
+    }
     let pending = data_dir.join(PENDING_DIR);
     if pending.exists() {
         fs::remove_dir_all(&pending)
@@ -1164,11 +1168,13 @@ pub fn apply_pending_restore(
             ROLLBACK_FAILED_MARKER
         ));
     }
-    let done_marker = pending.join(DONE_FILE);
+    let done_marker = data_dir.join(RESTORE_DONE_MARKER);
     if done_marker.is_file() {
         // Restore already finished on a prior launch (even if `ready.json` was
         // momentarily locked during cleanup); never replay it.
-        let _ = fs::remove_dir_all(&pending);
+        if !pending.exists() || fs::remove_dir_all(&pending).is_ok() {
+            let _ = fs::remove_file(&done_marker);
+        }
         return Ok(None);
     }
     let ready = pending.join(READY_FILE);
@@ -1320,27 +1326,31 @@ pub fn apply_pending_restore(
         // present in the restored archive so newly created libraries with default
         // IDs cannot inherit orphaned private `notes.db` files. Only remove
         // directories that actually contain `notes.db` AND are not bound as an
-        // external library source in the restored `libraries.json`.
-        let bound_sources: Vec<String> = fs::read_to_string(config_dir.join("libraries.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| {
-                v.get("libraries")
-                    .and_then(|a| a.as_array())
-                    .or_else(|| v.as_array())
-                    .cloned()
-            })
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|item| {
-                let src = item.get("source")?.as_str()?.trim();
-                if src.is_empty() {
-                    return None;
-                }
-                let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
-                Some(normalize_path_key(&p.to_string_lossy()))
-            })
-            .collect();
+        // external library source in either the restored OR pre-restore `libraries.json`.
+        let collect_bound_sources = |path: &Path| -> Vec<String> {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| {
+                    v.get("libraries")
+                        .and_then(|a| a.as_array())
+                        .or_else(|| v.as_array())
+                        .cloned()
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|item| {
+                    let src = item.get("source")?.as_str()?.trim();
+                    if src.is_empty() {
+                        return None;
+                    }
+                    let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
+                    Some(normalize_path_key(&p.to_string_lossy()))
+                })
+                .collect()
+        };
+        let mut bound_sources = collect_bound_sources(&config_dir.join("libraries.json"));
+        bound_sources.extend(collect_bound_sources(&bak_root.join("config").join("libraries.json")));
         let dst_repos_root = data_dir.join("repos");
         if dst_repos_root.is_dir() {
             for entry in fs::read_dir(&dst_repos_root).map_err(|e| e.to_string())?.flatten() {
@@ -1410,13 +1420,19 @@ pub fn apply_pending_restore(
         return Err(err);
     }
 
-    // Persist the durable completion marker BEFORE deleting any staged files
-    // so that even if `ready.json` is locked on Windows and `remove_dir_all`
-    // fails partially, the next launch sees `done.json` and never replays.
+    // Persist the durable completion marker OUTSIDE `.pending_restore/` BEFORE
+    // deleting any staged files so that even if `ready.json` is locked on Windows
+    // and `remove_dir_all` partially deletes `.pending_restore/`, the next launch
+    // still sees `<data_dir>/.restore_done` and never replays.
     let _ = write_file_atomic(&done_marker, b"1");
-    if let Err(e) = fs::remove_dir_all(&pending) {
-        let _ = fs::rename(&ready, pending.join("ready.done.json"));
-        eprintln!("清理还原暂存目录失败（已写入 done.json，不会再次还原）：{e}");
+    match fs::remove_dir_all(&pending) {
+        Ok(()) => {
+            let _ = fs::remove_file(&done_marker);
+        }
+        Err(e) => {
+            let _ = fs::rename(&ready, pending.join("ready.done.json"));
+            eprintln!("清理还原暂存目录失败（已写入 .restore_done，不会再次还原）：{e}");
+        }
     }
     Ok(Some(manifest))
 }
@@ -1828,5 +1844,71 @@ mod tests {
         assert!(dst_data.join("repos/lib-1/notes.db").is_file());
         assert!(!dst_data.join("repos/lib-2").exists(), "orphaned post-backup repo must be removed");
         assert!(dst_data.join(BACKUP_OLD_DIR).join("data/repos/lib-2/notes.db").is_file());
+    }
+
+    #[test]
+    fn restore_done_marker_outside_pending_prevents_replay_and_preserves_post_backup_bound_folder() {
+        let root = make_temp_dir("sl-bak-p1-01-03").unwrap();
+        let src_cfg = root.0.join("src_cfg");
+        let src_data = root.0.join("src_data");
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("repos/lib-1")).unwrap();
+        fs::write(src_cfg.join("libraries.json"), b"{\"libraries\":[]}").unwrap();
+        let n = crate::notes::NotesStore::open(&src_data.join("repos/lib-1/notes.db")).unwrap();
+        n.create(None, "备份笔记", "原始内容").unwrap();
+        drop(n);
+
+        let archive = root.0.join("snap.smartbak");
+        create_backup(
+            &src_cfg,
+            &src_data,
+            &archive,
+            "26.12.02",
+            &BackupOptions { include_secrets: true, include_dicts: false },
+        )
+        .unwrap();
+
+        let dst_cfg = root.0.join("dst_cfg");
+        let dst_data = root.0.join("dst_data");
+        fs::create_dir_all(&dst_cfg).unwrap();
+        // P1-03: external folder bound AFTER backup inside `data/repos/post-bound`
+        let post_bound = dst_data.join("repos/post-bound");
+        fs::create_dir_all(&post_bound).unwrap();
+        fs::write(post_bound.join("article.md"), "# 原文").unwrap();
+        let _decoy = crate::notes::NotesStore::open(&post_bound.join("notes.db")).unwrap();
+        drop(_decoy);
+        let pre_libs = serde_json::json!({
+            "libraries": [{
+                "id": "post-bound",
+                "kind": "folder",
+                "title": "后绑定原文",
+                "source": post_bound.to_string_lossy().to_string()
+            }]
+        });
+        fs::write(dst_cfg.join("libraries.json"), serde_json::to_vec(&pre_libs).unwrap()).unwrap();
+
+        stage_restore(&archive, &dst_data).unwrap();
+        apply_pending_restore(&dst_cfg, &dst_data).unwrap();
+        assert!(
+            post_bound.join("article.md").is_file(),
+            "post-backup bound folder source under repos/ must not be deleted by restore"
+        );
+
+        // P1-01: Simulate leftover `.pending_restore/ready.json` with `.restore_done`
+        // outside `.pending_restore/` (as when `ready.json` was locked on Windows).
+        let pending = dst_data.join(PENDING_DIR);
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(pending.join(READY_FILE), b"{\"version\":1}").unwrap();
+        fs::write(dst_data.join(RESTORE_DONE_MARKER), b"1").unwrap();
+        // Write a new note after restore and verify a second startup never replays!
+        let restored_notes = crate::notes::NotesStore::open(&dst_data.join("repos/lib-1/notes.db")).unwrap();
+        let new_id = restored_notes.create(None, "还原后新增", "必须保留").unwrap();
+        drop(restored_notes);
+
+        let replay = apply_pending_restore(&dst_cfg, &dst_data).unwrap();
+        assert!(replay.is_none(), "completed restore must not replay on next startup");
+        assert!(dst_data.join("repos/lib-1/notes.db").is_file());
+        let check = crate::notes::NotesStore::open(&dst_data.join("repos/lib-1/notes.db")).unwrap();
+        assert!(check.get(new_id).unwrap().is_some(), "post-restore note must remain intact");
     }
 }

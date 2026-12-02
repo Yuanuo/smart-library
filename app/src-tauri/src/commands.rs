@@ -114,6 +114,10 @@ pub struct AppState {
     /// Serializes read-modify-write appends (folder Markdown append, mindmap clips)
     /// so concurrent appends never overwrite each other.
     pub(crate) doc_write_lock: Mutex<()>,
+    /// Process-wide exclusive lock on `<data_dir>` (held from startup until exit).
+    data_lock: Mutex<Option<smart_library_core::instance_lock::PathLock>>,
+    /// Exclusive locks on mounted read-write external folders, keyed by library ID.
+    folder_locks: Mutex<HashMap<String, smart_library_core::instance_lock::PathLock>>,
     pub(crate) libraries: RwLock<Vec<Library>>,
     sources: RwLock<HashMap<String, Arc<Bookcase>>>,
     html: RwLock<HashMap<String, Arc<HtmlTree>>>,
@@ -258,6 +262,8 @@ impl AppState {
             settings_lock: Mutex::new(()),
             backup_gate: Arc::new(RwLock::new(())),
             doc_write_lock: Mutex::new(()),
+            data_lock: Mutex::new(None),
+            folder_locks: Mutex::new(HashMap::new()),
             config_dir,
             data_dir,
             libraries: RwLock::new(libraries),
@@ -332,6 +338,36 @@ impl AppState {
 
     pub(crate) fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    /// Hold the process-wide `<data_dir>` exclusive lock for the lifetime of `AppState`.
+    pub fn set_data_lock(&self, lock: smart_library_core::instance_lock::PathLock) {
+        *self.data_lock.lock().unwrap() = Some(lock);
+    }
+
+    /// Acquire and retain an exclusive lock on a writable external folder library.
+    fn acquire_folder_lock(&self, lib_id: &str, source: &str) -> Result<(), String> {
+        let key = smart_library_core::instance_lock::canonical_path_key(Path::new(source));
+        {
+            let locks = self.folder_locks.lock().unwrap();
+            if let Some(existing) = locks.get(lib_id) {
+                if existing.canonical_key() == key {
+                    return Ok(());
+                }
+            }
+        }
+        let lock = smart_library_core::instance_lock::acquire_path_lock(
+            "folder",
+            Path::new(source),
+            "可写文件夹知识库",
+        )?;
+        self.folder_locks.lock().unwrap().insert(lib_id.to_string(), lock);
+        Ok(())
+    }
+
+    /// Release any exclusive writable-folder lock held for `lib_id`.
+    fn release_folder_lock(&self, lib_id: &str) {
+        self.folder_locks.lock().unwrap().remove(lib_id);
     }
 
     pub(crate) fn library(&self, id: &str) -> Result<Library, String> {
@@ -427,6 +463,9 @@ impl AppState {
         if let Some(f) = self.folders.read().unwrap().get(&lib.id) {
             return Ok(f.clone());
         }
+        if lib.writable {
+            self.acquire_folder_lock(&lib.id, &lib.source)?;
+        }
         let f = Arc::new(FolderLibrary::open(Path::new(&lib.source), filter_of(lib))?.with_writable(lib.writable));
         // Insert into cache BEFORE sidecar_load / queue_folder_property_changes so
         // downstream `index_overlay -> resolve_from_node_id -> folder()` never recurses.
@@ -515,6 +554,9 @@ impl AppState {
         }
         if let Ok(Some(max_mark_id)) = self.marks.max_numeric_doc_id(&lib.id) {
             floor = floor.max(max_mark_id);
+        }
+        if let Ok(Some(max_ai_id)) = self.ai_chat.max_numeric_doc_id(&lib.id) {
+            floor = floor.max(max_ai_id);
         }
         if let Ok(all_props) = self.props.all(&lib.id) {
             for (_, p, _) in all_props {
@@ -696,20 +738,28 @@ impl AppState {
     /// Called after each change; a failure (a folder on a read-only disk …)
     /// does not stop the change, the data stays in our own files.
     fn sidecar_sync(&self, lib: &str) {
-        if self.marks_degraded || self.props_degraded {
+        if self.marks_degraded {
             return;
         }
         let Ok(l) = self.library(lib) else { return };
-        if l.kind == "folder" && l.writable {
-            if self.sidecar_write(&l).is_err() {
-                // If writing `.smart-library/meta.json` fails (e.g. file locked or
-                // disk temporarily read-only), record that `marks.db` is newer so
-                // the next load pushes our marks back instead of letting the stale
-                // sidecar wipe them out.
-                self.mark_restored_marks_override(&l.id);
-            } else {
-                self.clear_restored_marks_override(&l.id);
-            }
+        if l.kind != "folder" || !l.writable {
+            return;
+        }
+        if self.props_degraded {
+            // `marks.db` is healthy while `props.db` is degraded: we cannot write
+            // `.smart-library/meta.json` without risking dropping props, so record
+            // that `marks.db` is newer until `props.db` recovers.
+            self.mark_restored_marks_override(&l.id);
+            return;
+        }
+        if self.sidecar_write(&l).is_err() {
+            // If writing `.smart-library/meta.json` fails (e.g. file locked or
+            // disk temporarily read-only), record that `marks.db` is newer so
+            // the next load pushes our marks back instead of letting the stale
+            // sidecar wipe them out.
+            self.mark_restored_marks_override(&l.id);
+        } else {
+            self.clear_restored_marks_override(&l.id);
         }
     }
 
@@ -1866,6 +1916,7 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
     state.indexes.write().unwrap().remove(&canonical);
     state.html.write().unwrap().remove(&canonical);
     state.folders.write().unwrap().remove(&canonical);
+    state.release_folder_lock(&canonical);
     state.checked_folder_indexes.lock().unwrap().remove(&canonical);
     state.zims.write().unwrap().remove(&canonical);
     state.notes.write().unwrap().remove(&canonical);
@@ -1879,7 +1930,30 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
     state.titles.write().unwrap().remove(&canonical);
     state.save_registry()?;
     if repo.exists() {
-        let _ = std::fs::remove_dir_all(&repo);
+        let repo_key = smart_library_core::instance_lock::canonical_path_key(&repo);
+        let mut protected_sources: Vec<String> = Vec::new();
+        if !own_lib && !removed.source.trim().is_empty() {
+            protected_sources.push(smart_library_core::instance_lock::canonical_path_key(Path::new(&removed.source)));
+        }
+        for other in state.libraries.read().unwrap().iter() {
+            if !other.source.trim().is_empty() {
+                protected_sources.push(smart_library_core::instance_lock::canonical_path_key(Path::new(&other.source)));
+            }
+        }
+        let overlaps_source = protected_sources.iter().any(|src_key| {
+            src_key == &repo_key
+                || src_key.starts_with(&format!("{}/", repo_key))
+                || repo_key.starts_with(&format!("{}/", src_key))
+        });
+        if overlaps_source {
+            // Never delete a bound source directory during unbind; only remove app-owned cache artifacts.
+            let _ = std::fs::remove_dir_all(repo.join("index"));
+            let _ = std::fs::remove_file(repo.join("titles.bin"));
+            let _ = std::fs::remove_file(repo.join("zim.bin"));
+            let _ = std::fs::remove_file(repo.join(smart_library_core::node_id::VIRTUAL_TREE_FILE));
+        } else {
+            let _ = std::fs::remove_dir_all(&repo);
+        }
     }
     if let Some(local_dir) = remote_dir {
         if local_dir.is_dir() {
@@ -1928,11 +2002,17 @@ pub async fn add_folder(
     state: State<'_, AppState>,
 ) -> Result<StatusDto, String> {
     let canon = folder::canonical(&path)?;
-    if writable.unwrap_or(false) {
+    let writable_flag = writable.unwrap_or(false);
+    let mut pending_folder_lock = None;
+    if writable_flag {
         // Read-write mode can create, move and delete files: verify the folder
-        // is actually writable before storing the flag (set_folder_writable
-        // already does this when switching later).
+        // is actually writable and not already mounted writable by another instance.
         check_dir_writable(Path::new(&canon))?;
+        pending_folder_lock = Some(smart_library_core::instance_lock::acquire_path_lock(
+            "folder",
+            Path::new(&canon),
+            "可写文件夹知识库",
+        )?);
     }
     let exts = FolderFilter::parse_exts(&exts);
     if exts.is_empty() {
@@ -1973,6 +2053,9 @@ pub async fn add_folder(
         id
     };
     state.save_registry()?;
+    if let Some(lock) = pending_folder_lock {
+        state.folder_locks.lock().unwrap().insert(new_id.clone(), lock);
+    }
     if let Ok(l) = state.library(&new_id) {
         prepare_writable_folder(&state, &l);
     }
@@ -2014,10 +2097,18 @@ pub async fn relink_library(id: String, path: String, state: State<'_, AppState>
     if same_path(&path, &original.source) {
         return Ok(status_of(&state));
     }
+    let mut new_folder_lock = None;
     let bookcase = match original.kind.as_str() {
         "folder" => {
             if !original.remote.is_empty() {
                 git_cmds::validate_relinked_repo(&state, &path, &original.remote)?;
+            }
+            if original.writable {
+                new_folder_lock = Some(smart_library_core::instance_lock::acquire_path_lock(
+                    "folder",
+                    Path::new(&path),
+                    "可写文件夹知识库",
+                )?);
             }
             None
         }
@@ -2051,6 +2142,9 @@ pub async fn relink_library(id: String, path: String, state: State<'_, AppState>
         }
         Ok(true)
     })?;
+    if let Some(lock) = new_folder_lock {
+        state.folder_locks.lock().unwrap().insert(id.clone(), lock);
+    }
     if let Some(bookcase) = bookcase {
         state.sources.write().unwrap().insert(path, bookcase);
     }
@@ -2199,14 +2293,21 @@ pub async fn set_folder_writable(id: String, writable: bool, state: State<'_, Ap
     };
     if writable {
         check_dir_writable(Path::new(&candidate.source))?;
+        state.acquire_folder_lock(&id, &candidate.source)?;
         candidate.writable = true;
         // Merge sidecar + props.db into `.meta.json` BEFORE flipping `writable`.
-        state.sidecar_enable(&candidate)?;
+        if let Err(e) = state.sidecar_enable(&candidate) {
+            state.release_folder_lock(&id);
+            return Err(e);
+        }
     }
     {
         let mut libs = state.libraries.write().unwrap();
         let l = libs.iter_mut().find(|l| l.id == id).ok_or("找不到这个知识库")?;
         l.writable = writable;
+    }
+    if !writable {
+        state.release_folder_lock(&id);
     }
     state.folders.write().unwrap().remove(&id);
     state.titles.write().unwrap().remove(&id);
@@ -8284,6 +8385,38 @@ mod library_id_tests {
         assert!(state.sweep_pictures(&lib, 0).is_err());
 
         drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writable_folder_lock_prevents_concurrent_mount_across_instances() {
+        let tmp = std::env::temp_dir().join(format!("sl-folder-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let folder_dir = tmp.join("shared-folder");
+        std::fs::create_dir_all(&folder_dir).unwrap();
+        std::fs::write(folder_dir.join("note.md"), "# 共享目录").unwrap();
+
+        let s1 = AppState::new(tmp.join("cfg1"), tmp.join("data1"));
+        let s2 = AppState::new(tmp.join("cfg2"), tmp.join("data2"));
+        let lib = Library {
+            id: "f1".into(),
+            kind: "folder".into(),
+            title: "共享".into(),
+            source: folder_dir.to_string_lossy().into_owned(),
+            writable: true,
+            ..Default::default()
+        };
+
+        assert!(s1.folder(&lib).is_ok(), "first instance mounts writable folder");
+        let err = s2.folder(&lib).err().expect("second instance must be blocked while first holds lock");
+        assert!(err.contains("已有另一个 Smart Library 实例"), "unexpected err: {err}");
+
+        // Releasing the lock (as on unbind or switching to read-only) unblocks instance 2
+        s1.release_folder_lock(&lib.id);
+        assert!(s2.folder(&lib).is_ok(), "second instance succeeds after lock release");
+
+        drop(s2);
+        drop(s1);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
