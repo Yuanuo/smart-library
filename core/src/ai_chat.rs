@@ -133,6 +133,17 @@ impl AiChatStore {
         messages_json: &str,
         refs_json: &str,
     ) -> Result<i64, String> {
+        self.save_session_checked(id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, None)
+    }
+
+    /// Continue the loaded conversation. If another window continued it first,
+    /// store this window's version as a separate conversation and return its ID.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_session_checked(
+        &self, id: Option<i64>, scope_kind: &str, lib: &str, node_id: &str,
+        path: &str, book_id: Option<&str>, title: &str, doc_title: &str,
+        messages_json: &str, refs_json: &str, previous: Option<(&str, &str)>,
+    ) -> Result<i64, String> {
         let c = self.conn.lock().unwrap();
         let ts = now();
         if let Some(existing_id) = id.filter(|&x| x > 0) {
@@ -141,8 +152,9 @@ impl AiChatStore {
                     "UPDATE ai_sessions
                      SET scope_kind = ?2, lib = ?3, node_id = ?4, path = ?5, book_id = ?6,
                          title = ?7, doc_title = ?8, messages_json = ?9, refs_json = ?10, updated = ?11
-                     WHERE id = ?1",
-                    params![existing_id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, ts],
+                     WHERE id = ?1 AND (?12 IS NULL OR (messages_json = ?12 AND refs_json = ?13))",
+                    params![existing_id, scope_kind, lib, node_id, path, book_id, title, doc_title, messages_json, refs_json, ts,
+                        previous.map(|p| p.0), previous.map(|p| p.1)],
                 )
                 .map_err(err)?;
             if n > 0 {
@@ -632,6 +644,24 @@ impl AiChatStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_windows_can_continue_the_same_conversation_without_losing_a_turn() {
+        let store = AiChatStore::memory().unwrap();
+        let save = |id, messages, previous: Option<(&str, &str)>| {
+            store.save_session_checked(id, "chat", "", "", "", None, "讨论", "", messages, "[]", previous).unwrap()
+        };
+        let initial = r#"["开始"]"#;
+        let first = r#"["开始","第一种方案"]"#;
+        let second = r#"["开始","第二种方案"]"#;
+        let id = save(None, initial, None);
+        assert_eq!(save(Some(id), first, Some((initial, "[]"))), id);
+        let other = save(Some(id), second, Some((initial, "[]")));
+        assert_ne!(other, id);
+        assert_eq!(store.get_session(id).unwrap().unwrap().messages_json, first);
+        assert_eq!(store.get_session(other).unwrap().unwrap().messages_json, second);
+        assert_eq!(save(Some(other), r#"["开始","第二种方案","继续"]"#, Some((second, "[]"))), other);
+    }
 
     #[test]
     fn saves_lists_and_clears_sessions() {

@@ -264,15 +264,20 @@
 
   let sessionEpoch = 0;
   let dirtySession = false;
+  function saveState(row = null) {
+    return { id: row?.id ?? null, messages: row?.messages_json, refs: row?.refs_json, pending: Promise.resolve() };
+  }
+  let savedSession = saveState();
 
   async function loadLatestDocSession(lib, path) {
     const reqEpoch = sessionEpoch;
     try {
       const s = await api.aiSessionLatest(lib, path);
-      if (reqEpoch !== sessionEpoch) return;
+      if (reqEpoch !== sessionEpoch || busy || sending || dirtySession) return;
       if (s) applyLoadedSession(s);
       else {
         sessionEpoch += 1;
+        savedSession = saveState();
         dirtySession = false;
         sessionId = null;
         messages = [];
@@ -282,7 +287,9 @@
   }
 
   function applyLoadedSession(s) {
+    if (busy || sending) stopStream();
     sessionEpoch += 1;
+    savedSession = saveState(s);
     dirtySession = false;
     sessionId = s.id;
     sessionTitle = s.title || "";
@@ -314,30 +321,45 @@
 
   async function persistSession({ throwOnError = false } = {}) {
     if (!messages.length) return;
-    const epoch = sessionEpoch;
-    const targetSessionId = sessionId;
+    const saved = savedSession;
     const firstUser = messages.find((m) => m.role === "user")?.content || "";
     const cleanTitle = (sessionTitle || "").trim() || fallbackTitle(firstUser);
     const resolvedKind = scopeKind === "unified" ? (doc ? "doc" : searchContext ? "search" : "chat") : scopeKind;
-    try {
+    const payload = {
+      scopeKind: resolvedKind,
+      lib: doc?.lib || "",
+      path: doc?.path || "",
+      bookId: doc?.bookId || null,
+      title: cleanTitle,
+      docTitle: doc?.title || (searchContext ? `搜索：${searchContext?.query || "全部"}` : "工作区会话"),
+      messagesJson: JSON.stringify(messages),
+      refsJson: JSON.stringify(refs),
+    };
+    // Stopping a stream and its completion callback can both request a save.
+    // Use the ID and baseline returned by the preceding write in this panel.
+    const write = saved.pending.then(async () => {
+      if (saved.messages === payload.messagesJson && saved.refs === payload.refsJson) return;
       const id = await api.aiSessionSave({
-        id: targetSessionId,
-        scopeKind: resolvedKind,
-        lib: doc?.lib || "",
-        path: doc?.path || "",
-        bookId: doc?.bookId || null,
-        title: cleanTitle,
-        docTitle: doc?.title || (searchContext ? `搜索：${searchContext?.query || "全部"}` : "工作区会话"),
-        messagesJson: JSON.stringify(messages),
-        refsJson: JSON.stringify(refs),
+        ...payload,
+        id: saved.id,
+        previousMessagesJson: saved.messages ?? null,
+        previousRefsJson: saved.refs ?? null,
       });
-      // Do not overwrite the active session's ID if the user switched to or
-      // created another conversation while this save IPC was in flight.
-      if (epoch !== sessionEpoch) return;
-      sessionId = id;
-      dirtySession = false;
+      if (saved === savedSession && saved.id != null && id !== saved.id) {
+        statusMsg = "此对话已有其他修改，本次续写已另存为一条对话。";
+      }
+      saved.id = id;
+      saved.messages = payload.messagesJson;
+      saved.refs = payload.refsJson;
+    });
+    saved.pending = write.catch(() => {});
+    try {
+      await write;
+      if (saved !== savedSession) return;
+      sessionId = saved.id;
+      dirtySession = saved.messages !== JSON.stringify(messages) || saved.refs !== JSON.stringify(refs);
       if (!sessionTitle) sessionTitle = cleanTitle;
-      onSessionChange?.({ sessionId: id, title: cleanTitle });
+      onSessionChange?.({ sessionId, title: cleanTitle });
     } catch (e) {
       console.warn("save ai session", e);
       errorMsg = `保存对话失败：${e?.message || e}`;
@@ -378,8 +400,9 @@
   }
 
   function newSession() {
-    if (busy) stopStream();
+    if (busy || sending) stopStream({ persist: false });
     sessionEpoch += 1;
+    savedSession = saveState();
     dirtySession = false;
     sessionId = null;
     sessionTitle = "";
@@ -631,7 +654,7 @@
   let reqCounter = 0;
   let unlistenStream = null;
   let cachedTools = null;
-  let abortedRun = false;
+  let runSequence = 0;
   let pendingStream = null; // { reqId, resolve, reject }
 
   async function ensureTools() {
@@ -708,16 +731,7 @@
 
   onDestroy(() => {
     const shouldSave = dirtySession || busy;
-    abortedRun = true;
-    if (activeReqId) {
-      api.aiAbort(activeReqId).catch(() => {});
-      activeReqId = null;
-    }
-    if (pendingStream) {
-      const waiter = pendingStream;
-      pendingStream = null;
-      waiter.resolve([]);
-    }
+    stopStream({ persist: false });
     unlistenStream?.();
     if (shouldSave && messages.length) {
       persistSession();
@@ -725,7 +739,8 @@
   });
 
   function stopStream({ persist = true } = {}) {
-    abortedRun = true;
+    runSequence += 1;
+    sending = false;
     if (activeReqId) {
       api.aiAbort(activeReqId).catch(() => {});
       activeReqId = null;
@@ -772,14 +787,18 @@
     }
     errorMsg = "";
     statusMsg = "";
-    abortedRun = false;
     if (customText == null) input = "";
 
     sending = true;
+    const epoch = sessionEpoch;
+    const run = ++runSequence;
+    const isCurrent = () => run === runSequence && epoch === sessionEpoch;
     let contextBlock;
     try {
       contextBlock = await gatherContextBlocks();
+      if (!isCurrent()) return;
     } catch (e) {
+      if (!isCurrent()) return;
       sending = false;
       errorMsg = String(e);
       return;
@@ -816,9 +835,9 @@
     try {
       const tools = await ensureTools();
       for (let round = 0; round < MAX_ROUNDS; round++) {
-        if (abortedRun) break;
+        if (!isCurrent()) break;
         const toolCalls = await streamOnce(apiMessages, tools);
-        if (abortedRun || !toolCalls.length) break;
+        if (!isCurrent() || !toolCalls.length) break;
 
         const last = messages[messages.length - 1];
         apiMessages.push({
@@ -828,7 +847,7 @@
         });
 
         for (const tc of toolCalls) {
-          if (abortedRun) break;
+          if (!isCurrent()) break;
           const logItem = {
             id: tc.id,
             name: tc.name,
@@ -853,6 +872,7 @@
                 };
               }
             }
+            if (!isCurrent()) break;
             if (!res) res = await api.aiExecTool(tc.name, tc.arguments || "{}");
           } catch (e) {
             res = { ok: false, output: String(e), mutated: false };
@@ -875,15 +895,16 @@
         }
       }
     } catch (e) {
-      errorMsg = String(e);
+      if (isCurrent()) errorMsg = String(e);
     } finally {
+      if (!isCurrent()) return;
       busy = false;
       activeReqId = null;
       pendingStream = null;
       const u0 = messages[0]?.content || "";
       const a0 = messages[1]?.content || "";
       await persistSession();
-      if (isFirstExchange && sessionId && a0.trim()) {
+      if (epoch === sessionEpoch && isFirstExchange && sessionId && a0.trim()) {
         const targetId = sessionId;
         api
           .aiSummarizeTitle(toBackendAiConfig(curPreset), u0, a0)

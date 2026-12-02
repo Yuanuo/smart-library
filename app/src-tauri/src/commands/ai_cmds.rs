@@ -289,6 +289,8 @@ pub async fn ai_session_save(
     doc_title: Option<String>,
     messages_json: String,
     refs_json: Option<String>,
+    previous_messages_json: Option<String>,
+    previous_refs_json: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<i64, String> {
     let lib_str = lib.as_deref().unwrap_or("");
@@ -306,7 +308,7 @@ pub async fn ai_session_save(
     if state.ai_chat_degraded {
         return Err("AI 对话数据库未能打开，当前处于临时内存模式，已禁止保存以防重启后丢失。请重启或检查 ai_chat.db 后再试。".into());
     }
-    state.ai_chat.save_session_with_node(
+    state.ai_chat.save_session_checked(
         id,
         &scope_kind,
         lib_str,
@@ -317,6 +319,7 @@ pub async fn ai_session_save(
         doc_title.as_deref().unwrap_or(""),
         &messages_json,
         refs_json.as_deref().unwrap_or("[]"),
+        previous_messages_json.as_deref().zip(previous_refs_json.as_deref()),
     )
 }
 
