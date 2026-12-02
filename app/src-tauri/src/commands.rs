@@ -548,6 +548,9 @@ impl AppState {
             return Ok(n.clone());
         }
         let n = Arc::new(NotesStore::open(&self.data_dir.join("repos").join(&lib.id).join("notes.db"))?);
+        if lib.id == smart_library_core::diary::LIBRARY_ID || lib.title == smart_library_core::diary::LIBRARY {
+            n.prepare_diary_days()?;
+        }
         let mut floor: i64 = 0;
         if let Ok(Some(max_snap_id)) = self.snapshots.max_numeric_doc_id(&lib.id) {
             floor = floor.max(max_snap_id);
@@ -2574,18 +2577,12 @@ fn diary_note(state: &AppState, date: &str) -> Result<(Arc<NotesStore>, NewNoteD
     };
     state.titles.write().unwrap().remove(&lib.id);
     let store = state.notes(&lib)?;
-    let ensure_diary_node = |fixed_id: i64, expected_parent: Option<i64>, expected_title: &str, check_day_title: bool| -> Result<i64, String> {
+    let ensure_diary_folder = |fixed_id: i64, expected_parent: Option<i64>, expected_title: &str| -> Result<i64, String> {
         if let Some(existing) = store.get(fixed_id)? {
-            let title_matches_diary = !check_day_title
-                || existing.title == expected_title
-                || existing.title.contains(date)
-                || existing.title.contains("日记");
-            if existing.parent == expected_parent && title_matches_diary {
+            if existing.parent == expected_parent {
                 return Ok(fixed_id);
             }
-            // Pre-upgrade regular note occupied this date ID (either under a different
-            // parent or even under the same month folder); do not hijack it — find or
-            // create the real diary node under `expected_parent`.
+            // A legacy note at another location already owns the year/month ID.
             if let Some(found) = store
                 .children(expected_parent)?
                 .into_iter()
@@ -2597,9 +2594,9 @@ fn diary_note(state: &AppState, date: &str) -> Result<(Arc<NotesStore>, NewNoteD
         }
         store.create_with_id(fixed_id, expected_parent, expected_title, "", "md")
     };
-    let year_id = ensure_diary_node(ids[0], None, &titles[0], false)?;
-    let month_id = ensure_diary_node(ids[1], Some(year_id), &titles[1], false)?;
-    let day_id = ensure_diary_node(ids[2], Some(month_id), &titles[2], true)?;
+    let year_id = ensure_diary_folder(ids[0], None, &titles[0])?;
+    let month_id = ensure_diary_folder(ids[1], Some(year_id), &titles[1])?;
+    let day_id = store.diary_day(ids[2], month_id, date, &titles[2])?;
     let dto = NewNoteDto { lib: lib.id, chain: store.chain(day_id)?.iter().map(|i| i.to_string()).collect(), id: day_id.to_string() };
     Ok((store, dto))
 }

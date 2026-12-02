@@ -466,6 +466,10 @@ impl NotesStore {
                  updated INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS notes_parent ON notes(parent_id, position);
+             CREATE TABLE IF NOT EXISTS diary_days (
+                 day INTEGER PRIMARY KEY,
+                 note_id INTEGER NOT NULL
+             );
               CREATE TABLE IF NOT EXISTS note_index_changes (
                   revision INTEGER PRIMARY KEY AUTOINCREMENT,
                   note_id INTEGER NOT NULL
@@ -711,6 +715,52 @@ impl NotesStore {
     /// Create a note with an explicit numeric `id` (used for fixed diary node IDs).
     pub fn create_with_id(&self, id: i64, parent: Option<i64>, title: &str, content: &str, content_type: &str) -> Result<i64, String> {
         self.create_inner(Some(id), parent, title, content, content_type)
+    }
+
+    /// Remember existing dated entries before the user can rename one from the tree.
+    pub fn prepare_diary_days(&self) -> Result<(), String> {
+        self.conn.lock().unwrap().execute_batch(
+            "INSERT OR IGNORE INTO diary_days(day, note_id)
+             SELECT id, id FROM notes
+             WHERE id BETWEEN 10000000 AND 99999999 AND id % 100 BETWEEN 1 AND 31
+               AND parent_id = id - id % 100
+               AND title = printf('%04d-%02d-%02d 日记', id / 10000, id / 100 % 100, id % 100);"
+        ).map_err(err)
+    }
+
+    /// Keep a day's identity across title edits, including days whose normal ID
+    /// was already occupied by a legacy note. Keep the mapping across trash/undo.
+    pub fn diary_day(&self, date_id: i64, month: i64, date: &str, title: &str) -> Result<i64, String> {
+        self.begin()?;
+        let result = (|| {
+            let c = self.conn.lock().unwrap();
+            let mapped = c.query_row(
+                "SELECT n.id FROM diary_days d JOIN notes n ON n.id = d.note_id WHERE d.day = ?1 AND n.parent_id = ?2",
+                params![date_id, month], |r| r.get::<_, i64>(0),
+            ).optional().map_err(err)?;
+            drop(c);
+            if let Some(id) = mapped {
+                return Ok(id);
+            }
+            let id = match self.get(date_id)? {
+                None => self.create_with_id(date_id, Some(month), title, "", "md")?,
+                // Use the existing recognition rules once for older databases.
+                Some(n) if n.parent == Some(month) && (n.title == title || n.title.contains(date) || n.title.contains("日记")) => date_id,
+                Some(_) => match self.children(Some(month))?.into_iter().find(|n| n.title == title) {
+                    Some(day) => day.id,
+                    None => self.create(Some(month), title, "")?,
+                },
+            };
+            self.conn.lock().unwrap().execute(
+                "INSERT INTO diary_days(day, note_id) VALUES(?1, ?2) ON CONFLICT(day) DO UPDATE SET note_id = excluded.note_id",
+                params![date_id, id],
+            ).map_err(err)?;
+            Ok(id)
+        })();
+        match result {
+            Ok(id) => { self.commit()?; Ok(id) }
+            Err(e) => { self.rollback(); Err(e) }
+        }
     }
 
     fn create_inner(&self, fixed_id: Option<i64>, parent: Option<i64>, title: &str, content: &str, content_type: &str) -> Result<i64, String> {
@@ -1716,6 +1766,23 @@ mod tests {
         let stamp2 = store.update_checked(id, None, Some("合并后的正文"), Some(&stamp1)).unwrap();
         assert_ne!(stamp1, stamp2);
         assert_eq!(store.get(id).unwrap().unwrap().content, "合并后的正文");
+    }
+
+    #[test]
+    fn renamed_diary_reopens_the_same_text() {
+        let store = NotesStore::memory().unwrap();
+        let month = store.create_with_id(20261200, None, "12月", "", "md").unwrap();
+        // A previous version created yesterday's entry without a day mapping.
+        store.create_with_id(20261201, Some(month), "2026-12-01 日记", "昨天的正文", "md").unwrap();
+        store.prepare_diary_days().unwrap();
+        store.update(20261201, Some("昨天的活动"), None).unwrap();
+        assert_eq!(store.diary_day(20261201, month, "2026-12-01", "2026-12-01 日记").unwrap(), 20261201);
+        let today = || store.diary_day(20261202, month, "2026-12-02", "2026-12-02 日记").unwrap();
+        let id = today();
+        store.update(id, Some("和家人去公园"), Some("午后散步")).unwrap();
+        assert_eq!(today(), id);
+        assert_eq!(store.get(today()).unwrap().unwrap().content, "午后散步");
+        assert_eq!(store.children(Some(month)).unwrap().len(), 2);
     }
 
     #[test]
