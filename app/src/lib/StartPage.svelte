@@ -1,8 +1,11 @@
 <script>
   // Interactive Start Page rendered in the empty Dockview workspace.
-  // Gives newcomers immediate visibility into libraries, AI assistant / built-in
-  // Agent, local MCP service, and creation tools without blocking modal wizards.
+  // Adapts between first-run onboarding (4 feature cards + expanded 2-step guide)
+  // and returning users (recent items upfront + collapsed completed guide).
+  import { onMount, untrack } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import Icon from "./Icon.svelte";
+  import * as api from "./api.js";
   import { settings } from "./settings.svelte.js";
   import { kv } from "./kv.svelte.js";
   import { formatShortcut, formatCombo } from "./shortcuts.js";
@@ -10,20 +13,80 @@
   let { state: st, actions = {} } = $props();
 
   const HIDE_KEY = "sl.start.hideGuide";
-  const hideGuide = $derived(kv.get(HIDE_KEY, "0") === "1");
-  function toggleGuide(v) {
-    kv.set(HIDE_KEY, v ? "1" : "0");
-  }
+  const RECENT_LIMIT = 5;
 
   const libraryCount = $derived(st?.libraries?.length ?? 0);
   const hasLibs = $derived(libraryCount > 0);
+  const libraryKey = $derived((st?.libraries ?? []).map((l) => l.id).join("|"));
   const hasIndexedLib = $derived((st?.libraries ?? []).some((l) => l.index_ready));
   const aiReady = $derived(!!st?.aiConfigured);
   const mcpRunning = $derived(!!st?.mcpRunning);
   const step1Done = $derived(hasLibs);
   const step2Done = $derived(hasIndexedLib);
   const doneCount = $derived((step1Done ? 1 : 0) + (step2Done ? 1 : 0));
+  const allStepsDone = $derived(step1Done && step2Done);
 
+  // Completed onboarding collapses by default; users can still expand it temporarily.
+  // Before completion, respect the persisted manual hide preference.
+  let showCompletedGuide = $state(false);
+  const guideCollapsed = $derived(allStepsDone ? !showCompletedGuide : kv.get(HIDE_KEY, "0") === "1");
+  function toggleGuide(collapse) {
+    if (allStepsDone) {
+      showCompletedGuide = !collapse;
+    } else {
+      kv.set(HIDE_KEY, collapse ? "1" : "0");
+    }
+  }
+
+  let recentItems = $state([]);
+  let recentSeq = 0;
+
+  async function loadRecent() {
+    const seq = ++recentSeq;
+    if (!hasLibs) {
+      recentItems = [];
+      return;
+    }
+    try {
+      const list = await api.recentList("", RECENT_LIMIT);
+      if (seq === recentSeq) recentItems = Array.isArray(list) ? list : [];
+    } catch {
+      if (seq === recentSeq) recentItems = [];
+    }
+  }
+
+  $effect(() => {
+    libraryKey;
+    untrack(loadRecent);
+  });
+
+  onMount(() => {
+    let alive = true;
+    let unlisten = null;
+    listen("data-changed", () => {
+      if (alive) loadRecent();
+    })
+      .then((fn) => {
+        if (alive) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  });
+
+  function ago(t) {
+    const s = Math.max(0, Date.now() / 1000 - t);
+    if (s < 60) return "刚刚";
+    if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
+    if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
+    if (s < 86400 * 30) return `${Math.floor(s / 86400)} 天前`;
+    return new Date(t * 1000).toLocaleDateString("zh-CN");
+  }
+
+  const showRecent = $derived(hasLibs && recentItems.length > 0);
   const searchKey = $derived(formatShortcut("search", settings.shortcuts) || formatCombo("Ctrl+H"));
   const aiKey = $derived(formatShortcut("ai", settings.shortcuts) || formatCombo("Ctrl+Shift+A"));
 </script>
@@ -48,6 +111,32 @@
       </div>
     </header>
 
+    {#if showRecent}
+      <section class="recent" aria-label="最近访问">
+        <div class="recent-head">
+          <span class="recent-title">
+            <Icon name="clock" size={15} />
+            <strong>最近访问</strong>
+          </span>
+          <button type="button" class="link" onclick={() => actions.onrecent?.()}>查看更多…</button>
+        </div>
+        <ul class="recent-list">
+          {#each recentItems as it (it.lib + "|" + it.path + "|" + (it.node_id || ""))}
+            <li>
+              <button type="button" class="recent-row" onclick={() => actions.onopenrecent?.(it)}>
+                <span class="r-title">
+                  <span class="r-title-main">{it.title}</span>
+                  {#if it.parent_title}<span class="r-title-sub">{it.parent_title}</span>{/if}
+                </span>
+                <span class="r-meta">{it.lib_title}{it.lb ? ` · ${it.lb}` : ""}</span>
+                <span class="r-when">{ago(it.opened)}</span>
+              </button>
+            </li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
+
     <section class="cards" aria-label="核心功能入口">
       <article class="card">
         <div class="card-head">
@@ -66,7 +155,7 @@
         </div>
       </article>
 
-      <article class="card accent-card">
+      <article class="card" class:accent-card={!aiReady}>
         <div class="card-head">
           <span class="card-icon"><Icon name="sparkles" size={18} /></span>
           <h2>AI 助手 &amp; 知识库 Agent</h2>
@@ -78,7 +167,7 @@
           随时伴读问答与 <code>@</code> 跨文档引用；内置 Agent 可主动搜索知识库、整理标签并直接生成笔记、脑图与白板。
         </p>
         <div class="card-actions">
-          <button type="button" class="primary" onclick={() => actions.onai?.()}>
+          <button type="button" class:primary={!showRecent || !aiReady} onclick={() => actions.onai?.()}>
             {aiReady ? "打开 AI 助手" : "1 分钟快速配置"}
           </button>
           <button type="button" onclick={() => actions.onsettings?.("ai")}>模型设置…</button>
@@ -121,7 +210,7 @@
       </article>
     </section>
 
-    {#if !hideGuide}
+    {#if !guideCollapsed}
       <section class="guide" aria-label="新手上手清单">
         <div class="guide-head">
           <strong>快速上手（{doneCount}/2 项准备就绪）</strong>
@@ -147,7 +236,9 @@
       </section>
     {:else}
       <div class="guide-collapsed">
-        <button type="button" class="link" onclick={() => toggleGuide(false)}>显示快速上手清单</button>
+        <button type="button" class="link muted" onclick={() => toggleGuide(false)}>
+          {allStepsDone ? "快速上手（2/2 已完成）· 展开" : `显示快速上手清单（${doneCount}/2）`}
+        </button>
       </div>
     {/if}
 
@@ -176,6 +267,30 @@
   .hero-actions button {
     display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; font-size: 13.5px;
   }
+
+  .recent {
+    background: var(--paper); border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .recent-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 0 4px 4px; font-size: 13.5px;
+  }
+  .recent-title { display: inline-flex; align-items: center; gap: 6px; color: var(--ink); }
+  .recent-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+  .recent-row {
+    width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; align-items: baseline;
+    text-align: left; border: none; background: transparent; border-radius: 6px; padding: 7px 8px;
+    color: var(--ink); font-size: 13.5px;
+  }
+  .recent-row:hover { background: var(--accent-soft); }
+  .r-title { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
+  .r-title-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .r-title-sub {
+    flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: 12px; color: var(--muted);
+  }
+  .r-meta, .r-when { font-size: 12px; color: var(--muted); white-space: nowrap; }
 
   .cards {
     display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px;

@@ -998,6 +998,8 @@
           onbind: (kind = "") => (binding = { path: "", kind }),
           onsearch: () => openSearch(),
           onquick: () => openQuickSearch(),
+          onrecent: () => openRecent(),
+          onopenrecent: (it) => openRecentItem(it),
           onai: () => {
             if (!settings.aiOn) updateSettings({ aiOn: true });
             setAiOpen(true);

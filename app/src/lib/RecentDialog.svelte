@@ -2,6 +2,7 @@
   // The reading history: every document opened so far, newest first, with
   // the position where it was left. Click to open there.
   import { onMount, untrack } from "svelte";
+  import { emit } from "@tauri-apps/api/event";
   import * as api from "./api.js";
 
   // `embedded`: shown in a window of its own (no backdrop, stays open);
@@ -52,11 +53,13 @@
   async function remove(it) {
     await api.recentRemove(it.lib, it.path, it.node_id || null).catch(() => {});
     items = items.filter((x) => x !== it);
+    emit("data-changed").catch(() => {});
   }
 
   async function clearAll() {
     await api.recentClear().catch(() => {});
     items = [];
+    emit("data-changed").catch(() => {});
   }
 
   function key(e) {
