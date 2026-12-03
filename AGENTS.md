@@ -5,7 +5,8 @@
 - 针对具体文档/节点的弹窗，统一使用 `.dialog.dialog-shell` 容器与 `DialogHeader` 组件（参考 `TagDialog.svelte`、`PropsDialog.svelte`）。
 - 标题格式为 `<功能名>：<文档/节点名称>`（例如 `标签：${title}`、`文档快照：${title}`）。
 - 标题下方通过 `DialogHeader` 的 `path` 属性展示文档全路径（优先使用 `libPanel.nodePath(...)` 获取完整树路径）。
-- 弹窗主体使用 `.dialog-content`，底部按钮栏直接使用 `.actions`（遵循全局 `.dialog-shell > .actions` 样式，不要自定义 `.footer-actions`）。
+- 弹窗主体使用 `.dialog-content`，底部按钮栏直接使用 `.actions`（遵循全局 `.dialog-shell > .actions` 样式，统一右对齐 `justify-content: flex-end`，不要自定义 `.footer-actions`）。
+- 路径/文件选择类表单项（如重新定位、导入、导出路径）将输入框与「选择文件夹… / 选择文件…」按钮放在同一行（输入框 `flex: 1; min-width: 0`，按钮 `flex: none; white-space: nowrap`）。
 - 保持设计风格统一与美观：复用全局 CSS 变量（`--paper`、`--bg`、`--line`、`--ink`、`--muted`、`--accent`、`--hl` 等）；同类表单项的控件高度、标签对齐和上下间距须保持一致，不要用固定 `min-height` 的空元素造成条目间距不等。
 - 命名统一：标签相关面向用户的界面文案（右键菜单、弹窗标题、表单项等）统一使用 `标签`。
 

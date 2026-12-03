@@ -292,4 +292,4 @@ body.move-blocked, body.move-blocked * { cursor: not-allowed !important; }
 .dialog-shell > .dialog-content,
 .dialog-shell > form > .dialog-content { min-height: 0; overflow-y: auto; padding: 14px 22px; overscroll-behavior: contain; }
 .dialog-shell > .actions,
-.dialog-shell > form > .actions { flex: none; margin: 0; padding: 12px 22px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.dialog-shell > form > .actions { flex: none; display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin: 0; padding: 12px 22px; border-top: 1px solid var(--line); flex-wrap: wrap; }

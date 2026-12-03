@@ -1650,9 +1650,8 @@
     onrules={propsLib?.kind === "folder" ? () => { const id = propsLib.id; propsDlg = null; openIndexDialog(id, "rules"); } : null}
     onrelink={propsLib && propsLib.kind !== "notes" ? () => { const lib = propsLib; propsDlg = null; relinkDialog = lib; } : null}
     onclose={() => (propsDlg = null)}
-    onsaved={(r) => {
+    onsaved={() => {
       workspace.refreshLibraryTabProps(propsDlg?.lib);
-      notice = r.updating ? "属性已保存。" : "属性已保存。建立索引后才能用在搜索过滤里。";
     }}
   />
 {/if}
