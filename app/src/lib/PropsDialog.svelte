@@ -373,12 +373,19 @@
             </div>
           </div>
           {#if onrelink}
+            {@const isPackage = library.kind === "cbeta" || library.kind === "html" || library.kind === "zim"}
             <div class="action-row">
               <div class="action-info">
-                <strong>重新定位资料源</strong>
-                <span class="muted">资料移动位置后，重新指向新路径并保留知识库 ID 与关联记录。</span>
+                <strong>{isPackage ? "重新定位 / 升级数据包" : "重新定位资料源"}</strong>
+                <span class="muted">
+                  {isPackage
+                    ? "数据包移动位置或升级新版后，重新指向新路径（或原地重载），保留知识库 ID、书签、标签与阅读记录。"
+                    : "资料移动位置后，重新指向新路径并保留知识库 ID 与关联记录。"}
+                </span>
               </div>
-              <button type="button" onclick={onrelink} disabled={building || gitUpdating}>重新定位资料源…</button>
+              <button type="button" onclick={onrelink} disabled={building || gitUpdating}>
+                {isPackage ? "重新定位 / 升级…" : "重新定位资料源…"}
+              </button>
             </div>
           {/if}
         </fieldset>

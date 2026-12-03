@@ -180,11 +180,29 @@
     await libPanel?.refreshFolderRules(id);
   }
 
-  async function relinkSource(library, path) {
-    st = await api.relinkLibrary(library.id, path);
-    workspace.refreshLibraryReaders(library.id);
-    await startIndex(library.id);
-    await libPanel?.refreshLibrarySource(library).catch((e) => { error = String(e); });
+  function bookcaseSiblings(library) {
+    if (!library || (library.kind !== "cbeta" && library.kind !== "html") || !library.source) return [];
+    const norm = (s) => (s || "").replace(/[\\/]+/g, "/").toLowerCase();
+    const srcKey = norm(library.source);
+    return libraries.filter(
+      (l) => l.id !== library.id && (l.kind === "cbeta" || l.kind === "html") && norm(l.source) === srcKey,
+    );
+  }
+
+  async function relinkSource(library, path, relinkSiblings = false) {
+    const siblingIds = relinkSiblings ? new Set(bookcaseSiblings(library).map((s) => s.id)) : new Set();
+    st = await api.relinkLibrary(library.id, path, relinkSiblings);
+    const norm = (s) => (s || "").replace(/[\\/]+/g, "/").toLowerCase();
+    const updatedPrimary = (st?.libraries || []).find((l) => l.id === library.id);
+    const targetSrc = norm(updatedPrimary?.source || path);
+    const affected = (st?.libraries || []).filter(
+      (l) => l.id === library.id || (siblingIds.has(l.id) && norm(l.source) === targetSrc),
+    );
+    for (const target of affected) {
+      workspace.refreshLibraryReaders(target.id);
+      startIndex(target.id);
+      await libPanel?.refreshLibrarySource(target).catch((e) => { error = String(e); });
+    }
     if (library.remote) checkGitStatus(false, false);
   }
   let titlesProgress = $state({}); // lib id -> { done, total }: title list being built
@@ -959,6 +977,7 @@
       un0a.then((f) => f());
       un0b.then((f) => f());
       un1.then((f) => f());
+      un1q.then((f) => f());
       un2.then((f) => f());
       offClose.then((f) => f());
       window.removeEventListener("beforeunload", flush);
@@ -1601,7 +1620,12 @@
 {/if}
 
 {#if relinkDialog}
-  <RelinkLibraryDialog library={relinkDialog} onapply={relinkSource} onclose={() => (relinkDialog = null)} />
+  <RelinkLibraryDialog
+    library={relinkDialog}
+    siblings={bookcaseSiblings(relinkDialog)}
+    onapply={relinkSource}
+    onclose={() => (relinkDialog = null)}
+  />
 {/if}
 
 {#if localGitDlg}

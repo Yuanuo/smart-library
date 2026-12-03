@@ -9,7 +9,8 @@ export const bindLibraries = (path, cbetaTree, htmlTrees, libraryIds = {}) =>
 export const inspectFolder = (path) => invoke("inspect_folder", { path });
 export const addFolder = (path, title, exts, maxMb, writable = false, libraryId = "") => invoke("add_folder", { path, title, exts, maxMb, writable, libraryId });
 export const setFolderFilter = (id, exts, maxMb) => invoke("set_folder_filter", { id, exts, maxMb });
-export const relinkLibrary = (id, path) => invoke("relink_library", { id, path });
+export const relinkLibrary = (id, path, relinkSiblings = false) =>
+  invoke("relink_library", { id, path, relinkSiblings });
 /** Read-write mode of a folder library on or off (ask the user to accept the rules first: writable.js). */
 export const setFolderWritable = (id, writable) => invoke("set_folder_writable", { id, writable });
 export const addZim = (path, libraryId = "") => invoke("add_zim", { path, libraryId });

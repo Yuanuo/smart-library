@@ -1119,6 +1119,7 @@ impl AppState {
         if old.source != libs[pos].source {
             self.html.write().unwrap().remove(id);
             self.zims.write().unwrap().remove(id);
+            self.cbeta_nav_ids.write().unwrap().remove(id);
             self.sidecar_seen.lock().unwrap().remove(id);
             if !libs.iter().any(|l| l.source == old.source) {
                 self.sources.write().unwrap().remove(&old.source);
@@ -2088,26 +2089,45 @@ pub async fn set_folder_filter(id: String, exts: String, max_mb: u64, state: Sta
     Ok(status_of(&state))
 }
 
-/// Move a binding to the same data at a new location, preserving its library ID.
+/// Move or upgrade a binding to a new location (or reload an in-place updated
+/// package for CBETA/HTML/ZIM), preserving its library ID and all personal data.
+/// When `relink_siblings` is true for CBETA/HTML, other bound libraries from the
+/// same old bookcase whose trees exist in the new package are upgraded together.
 #[tauri::command]
-pub async fn relink_library(id: String, path: String, state: State<'_, AppState>) -> Result<StatusDto, String> {
-    let original = state.library(&id)?;
+pub async fn relink_library(
+    id: String,
+    path: String,
+    relink_siblings: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<StatusDto, String> {
+    relink_library_inner(&state, &id, &path, relink_siblings.unwrap_or(false))?;
+    Ok(status_of(&state))
+}
+
+fn relink_library_inner(
+    state: &AppState,
+    id: &str,
+    path: &str,
+    relink_siblings: bool,
+) -> Result<Vec<String>, String> {
+    let original = state.library(id)?;
     let path = match original.kind.as_str() {
         "notes" => return Err("内部知识库没有可更改的资料源路径".into()),
-        "folder" => folder::canonical(&path)?,
+        "folder" => folder::canonical(path)?,
         _ => {
             let path = std::fs::canonicalize(path.trim().trim_matches('"')).map_err(|e| e.to_string())?;
             folder::strip_win_prefix(&path.to_string_lossy())
         }
     };
-    if same_path(&path, &original.source) {
-        return Ok(status_of(&state));
+    let in_place = same_path(&path, &original.source);
+    if in_place && original.kind == "folder" {
+        return Ok(Vec::new());
     }
     let mut new_folder_lock = None;
-    let bookcase = match original.kind.as_str() {
+    let (bookcase, available_trees) = match original.kind.as_str() {
         "folder" => {
             if !original.remote.is_empty() {
-                git_cmds::validate_relinked_repo(&state, &path, &original.remote)?;
+                git_cmds::validate_relinked_repo(state, &path, &original.remote)?;
             }
             if original.writable {
                 new_folder_lock = Some(smart_library_core::instance_lock::acquire_path_lock(
@@ -2116,46 +2136,107 @@ pub async fn relink_library(id: String, path: String, state: State<'_, AppState>
                     "可写文件夹知识库",
                 )?);
             }
-            None
+            (None, Vec::new())
         }
         "zim" => {
             if let Some(error) = zim_probe_error(&path) { return Err(error); }
-            None
+            (None, Vec::new())
         }
         "cbeta" | "html" => {
             let bookcase = Arc::new(open_bookcase_at(&path)?);
-            let matches = classify_trees(&bookcase).into_iter().any(|tree| {
-                tree.id == original.tree && matches!((&*original.kind, tree.group), ("cbeta", TreeGroup::Cbeta) | ("html", TreeGroup::Html(_)))
+            let trees = classify_trees(&bookcase);
+            let matches = trees.iter().any(|tree| {
+                tree.id == original.tree
+                    && matches!((&*original.kind, &tree.group), ("cbeta", TreeGroup::Cbeta) | ("html", TreeGroup::Html(_)))
             });
             if !matches { return Err("新位置的数据包缺少这个知识库正在使用的目录".into()); }
-            Some(bookcase)
+            (Some(bookcase), trees)
         }
         _ => return Err("这种知识库没有可更改的资料源路径".into()),
     };
-    state.edit_library_source(&id, |libraries, current| {
-        if current.source != original.source || current.kind != original.kind || current.tree != original.tree {
-            return Err("资料源设置已变化，请重新打开此对话框".into());
+
+    // Determine which libraries to relink (primary + optional compatible siblings sharing the same bookcase)
+    let mut targets: Vec<String> = vec![original.id.clone()];
+    if relink_siblings && matches!(original.kind.as_str(), "cbeta" | "html") {
+        let building = state.building.lock().unwrap();
+        let libs = state.libraries.read().unwrap();
+        for other in libs.iter() {
+            if other.id == original.id || building.contains(&other.id) {
+                continue;
+            }
+            if !matches!(other.kind.as_str(), "cbeta" | "html") || !same_path(&other.source, &original.source) {
+                continue;
+            }
+            let has_tree = available_trees.iter().any(|tree| {
+                tree.id == other.tree
+                    && matches!((&*other.kind, &tree.group), ("cbeta", TreeGroup::Cbeta) | ("html", TreeGroup::Html(_)))
+            });
+            if !has_tree {
+                continue;
+            }
+            let conflicts = !in_place
+                && libs.iter().any(|l| {
+                    l.id != other.id
+                        && !targets.contains(&l.id)
+                        && l.kind == other.kind
+                        && l.tree == other.tree
+                        && same_path(&l.source, &path)
+                });
+            if !conflicts {
+                targets.push(other.id.clone());
+            }
         }
-        if current.kind == "folder" {
-            let existing = libraries.iter().filter(|l| l.kind == "folder" && l.id != id).map(|l| l.source.as_str()).collect::<Vec<_>>();
-            if let Some(error) = folder::conflict(&existing, &path) { return Err(error); }
-        } else if libraries.iter().any(|l| l.id != id && l.kind == current.kind && l.tree == current.tree && same_path(&l.source, &path)) {
-            return Err("新位置的这份资料已经绑定为其他知识库".into());
+    }
+
+    for tid in &targets {
+        let is_primary = tid == &original.id;
+        state.edit_library_source(tid, |libraries, current| {
+            if is_primary
+                && (current.source != original.source || current.kind != original.kind || current.tree != original.tree)
+            {
+                return Err("资料源设置已变化，请重新打开此对话框".into());
+            }
+            if current.kind == "folder" {
+                let existing = libraries
+                    .iter()
+                    .filter(|l| l.kind == "folder" && l.id != *tid)
+                    .map(|l| l.source.as_str())
+                    .collect::<Vec<_>>();
+                if let Some(error) = folder::conflict(&existing, &path) { return Err(error); }
+            } else if !in_place
+                && libraries
+                    .iter()
+                    .any(|l| l.id != *tid && l.kind == current.kind && l.tree == current.tree && same_path(&l.source, &path))
+            {
+                return Err("新位置的这份资料已经绑定为其他知识库".into());
+            }
+            current.source = path.clone();
+            if current.kind == "folder" && !current.remote.is_empty() {
+                current.cloned_by_app = false;
+            }
+            Ok(true)
+        })?;
+        if in_place {
+            // In-place package replacement: `old.source == current.source`, so also
+            // explicitly drop package caches that `edit_library_source` only clears on path change.
+            state.html.write().unwrap().remove(tid);
+            state.zims.write().unwrap().remove(tid);
+            state.cbeta_nav_ids.write().unwrap().remove(tid);
+            let _ = std::fs::remove_file(state.titles_cache_path(tid));
+            let _ = std::fs::remove_file(state.zim_cache_path(tid));
         }
-        current.source = path.clone();
-        if current.kind == "folder" && !current.remote.is_empty() {
-            current.cloned_by_app = false;
-        }
-        Ok(true)
-    })?;
+    }
+
     if let Some(lock) = new_folder_lock {
-        state.folder_locks.lock().unwrap().insert(id.clone(), lock);
+        state.folder_locks.lock().unwrap().insert(original.id.clone(), lock);
     }
     if let Some(bookcase) = bookcase {
         state.sources.write().unwrap().insert(path, bookcase);
     }
-    state.migrate_library_node_ids(&id);
-    Ok(status_of(&state))
+    for tid in &targets {
+        state.migrate_library_node_ids(tid);
+    }
+    Ok(targets)
 }
 
 /// Verify that the folder exists and the current process can create files in it.
@@ -8440,6 +8521,89 @@ mod library_id_tests {
 
         drop(s2);
         drop(s1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relink_supports_in_place_reload_and_sibling_bookcase_upgrade() {
+        let tmp = std::env::temp_dir().join(format!("sl-relink-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let write_bookcase = |dir: &Path, version: &str| {
+            std::fs::create_dir_all(dir.join("a/LZ")).unwrap();
+            std::fs::write(
+                dir.join("index.xml"),
+                format!("<root><metadata><version>{version}</version><date>2026-01-01</date></metadata></root>"),
+            )
+            .unwrap();
+            std::fs::write(dir.join("bookdata.txt"), "T\t大正藏\n").unwrap();
+            std::fs::write(dir.join("catalog.txt"), "T01,T0001,1,長阿含經,1\n").unwrap();
+            std::fs::write(dir.join("spine.txt"), "T01n0001_001.xml\n").unwrap();
+            let bulei_nav = r#"<nav><span>部類</span><ol><li><a href="XML/T/T01/T01n0001_001.xml">長阿含經</a></li></ol></nav>"#;
+            let lz_nav = r#"<nav><span>LZ</span><ol><li><a href="a/LZ/doc1.html">文章一</a></li></ol></nav>"#;
+            let menu_nav = r#"<nav><span>目錄</span><ol><li><a href="bulei_nav.xhtml">部類目錄</a></li><li><a href="lz_nav.xhtml">LZ 典籍</a></li></ol></nav>"#;
+            std::fs::write(dir.join("bulei_nav.xhtml"), bulei_nav).unwrap();
+            std::fs::write(dir.join("simple_nav.xhtml"), bulei_nav).unwrap();
+            std::fs::write(dir.join("advance_nav.xhtml"), bulei_nav).unwrap();
+            std::fs::write(dir.join("lz_nav.xhtml"), lz_nav).unwrap();
+            std::fs::write(dir.join("menu_nav.xhtml"), menu_nav).unwrap();
+            std::fs::write(dir.join("a/LZ/doc1.html"), "<html><body>内容</body></html>").unwrap();
+        };
+        let bc_v1 = tmp.join("bookcase-v1");
+        let bc_v2 = tmp.join("bookcase-v2");
+        write_bookcase(&bc_v1, "2024.R1");
+        write_bookcase(&bc_v2, "2026.R1");
+        let v1_str = folder::strip_win_prefix(&std::fs::canonicalize(&bc_v1).unwrap().to_string_lossy());
+        let v2_str = folder::strip_win_prefix(&std::fs::canonicalize(&bc_v2).unwrap().to_string_lossy());
+
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        {
+            let mut libs = state.libraries.write().unwrap();
+            libs.push(Library {
+                id: "cbeta".into(),
+                kind: "cbeta".into(),
+                title: "部類目錄".into(),
+                source: v1_str.clone(),
+                tree: "bulei".into(),
+                ..Default::default()
+            });
+            libs.push(Library {
+                id: "lz".into(),
+                kind: "html".into(),
+                title: "LZ 典籍".into(),
+                source: v1_str.clone(),
+                tree: "lz".into(),
+                ..Default::default()
+            });
+        }
+        state.save_registry().unwrap();
+        state.history.touch("cbeta", "T01n0001_001", Some("T0001"), "長阿含經").unwrap();
+
+        // Seed existing index + titles cache
+        for id in ["cbeta", "lz"] {
+            let repo = tmp.join("data/repos").join(id);
+            std::fs::create_dir_all(repo.join("index")).unwrap();
+            std::fs::write(repo.join("index/smart-library-index.json"), b"{}").unwrap();
+            std::fs::write(repo.join("titles.bin"), b"old-titles").unwrap();
+        }
+
+        // 1. In-place upgrade at the same path reloads the bookcase and invalidates caches
+        write_bookcase(&bc_v1, "2025.R1");
+        let updated = relink_library_inner(&state, "cbeta", &v1_str, true).unwrap();
+        assert_eq!(updated, vec!["cbeta".to_string(), "lz".to_string()]);
+        assert!(!tmp.join("data/repos/cbeta/titles.bin").exists());
+        assert!(!tmp.join("data/repos/lz/titles.bin").exists());
+        assert!(tmp.join("data/repos/cbeta/index/rebuild-required").is_file());
+        assert!(tmp.join("data/repos/lz/index/rebuild-required").is_file());
+        assert_eq!(state.source(&v1_str).unwrap().version, "2025.R1");
+
+        // 2. Relink to a new path upgrades both primary CBETA and sibling HTML library together
+        let updated2 = relink_library_inner(&state, "cbeta", &v2_str, true).unwrap();
+        assert_eq!(updated2, vec!["cbeta".to_string(), "lz".to_string()]);
+        assert_eq!(state.library("cbeta").unwrap().source, v2_str);
+        assert_eq!(state.library("lz").unwrap().source, v2_str);
+        assert!(state.history.list("", 10).unwrap().iter().any(|h| h.lib == "cbeta"));
+
+        drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
