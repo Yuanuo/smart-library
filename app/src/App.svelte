@@ -780,6 +780,11 @@
         list.push({ id: `idx:${id}`, title: `${title} · 建立全文索引`, detail: `${p.done || 0} / ${p.total || 1}`, pct });
       }
     }
+    for (const id of queuedIndexes) {
+      if (progress[id]) continue;
+      const title = libraries.find((l) => l.id === id)?.title ?? id;
+      list.push({ id: `idxq:${id}`, title: `${title} · 建立全文索引`, detail: "排队中", pct: null, queued: true });
+    }
     for (const id of Object.keys(titlesProgress)) {
       const p = titlesProgress[id];
       const title = libraries.find((l) => l.id === id)?.title ?? id;
@@ -867,7 +872,17 @@
   });
   onMount(() => {
     checkUpdates();
-    refresh().then(() => st?.libraries.length && api.prepareTitles().catch(() => {}));
+    refresh().then(() => {
+      if (!st?.libraries.length) return;
+      api.prepareTitles().catch(() => {});
+      // Detect folder libraries with outdated snapshots or external edits right on startup
+      // instead of waiting for a window focus cycle; the global backend IndexService serializes them.
+      api.checkFolderChanges()
+        .then((changed) => {
+          for (const c of changed || []) startIndex(c.lib, true);
+        })
+        .catch(() => {});
+    });
     refreshMcpStatus();
     const offKeys = installShortcuts((type) => shortcut(type, readerSelection()));
     api.appInfo().then((i) => (appInfo = i)).catch(() => {});
@@ -911,12 +926,9 @@
     const un0a = api.onTitlesProgress((p) => (titlesProgress[p.lib] = p));
     const un0b = api.onTitlesDone((d) => delete titlesProgress[d.lib]);
     const un1 = api.onIndexProgress((p) => (progress[p.lib] = p));
+    const un1q = api.onIndexQueue((ids) => (queuedIndexes = Array.isArray(ids) ? ids : []));
     const un2 = api.onIndexDone((d) => {
       delete progress[d.lib];
-      if (d.lib === autoRunning) {
-        autoRunning = null;
-        pumpAutoIndex();
-      }
       const l = libraries.find((x) => x.id === d.lib);
       // Success is silent: the left rail and progress popup already show the run.
       // Only failures and skipped files are worth interrupting the reader.
@@ -1014,12 +1026,14 @@
     }
   });
 
-  // Indexes built by an older version or stale against their source are rebuilt
-  // automatically, one at a time. A library that never had an index still waits
-  // for the user (a new library is the exception: it builds on creation).
+  // Global index scheduling lives in the backend IndexService (`build_index`).
+  // The frontend only tracks waiting IDs reported by `index-queue` and submits
+  // outdated/stale libraries once per session.
   const autoIndexed = new Set();
-  const autoQueue = [];
-  let autoRunning = null;
+  let queuedIndexes = $state([]);
+  function removeQueuedIndex(id) {
+    queuedIndexes = queuedIndexes.filter((q) => q !== id);
+  }
   function queueAutoIndex(libs) {
     for (const l of libs ?? []) {
       if (l.error || l.building || progress[l.id] || autoIndexed.has(l.id)) continue;
@@ -1027,22 +1041,8 @@
       const stale = l.index_ready && l.index_data_version && l.data_version && l.index_data_version !== l.data_version;
       if (!outdated && !stale) continue;
       autoIndexed.add(l.id);
-      autoQueue.push(l.id);
+      startIndex(l.id, false);
     }
-    pumpAutoIndex();
-  }
-  function pumpAutoIndex() {
-    if (autoRunning || !autoQueue.length) return;
-    const id = (autoRunning = autoQueue.shift());
-    // `build_index` returns as soon as its background thread starts; a setup
-    // failure instead removes the progress entry. Success is signalled by the
-    // index-done event, which starts the next queued library.
-    startIndex(id).then(() => {
-      if (!progress[id] && autoRunning === id) {
-        autoRunning = null;
-        pumpAutoIndex();
-      }
-    });
   }
 
   /** Update library status and auto-start indexing for any newly created library (e.g. default diary/notes). */
@@ -1249,6 +1249,7 @@
   }
 
   async function confirmUnbindRemote(l, deleteLocal) {
+    removeQueuedIndex(l.id);
     await workspace.closeLibrary(l.id);
     st = await api.unbindLibrary(l.id, deleteLocal);
     delete gitStatus[l.id];
@@ -1276,6 +1277,7 @@
     );
     if (!ok) return;
     try {
+      removeQueuedIndex(l.id);
       await workspace.closeLibrary(l.id);
       st = await api.unbindLibrary(l.id);
       notice = `${own ? "已删除" : "已解除绑定"}：${l.title}`;
@@ -1285,11 +1287,10 @@
   }
 
   async function startIndex(id, incremental = false) {
+    if (!id) return;
     try {
-      progress[id] = { lib: id, done: 0, total: 1 };
       await api.buildIndex(id, incremental);
     } catch (e) {
-      delete progress[id];
       error = String(e);
     }
   }
@@ -1517,7 +1518,7 @@
               </div>
               {#if t.pct != null}
                 <progress value={t.pct} max="100"></progress>
-              {:else}
+              {:else if !t.queued}
                 <progress></progress>
               {/if}
             </div>

@@ -140,6 +140,7 @@ export const indexReport = (lib) => invoke("index_report", { lib });
 export const checkFolderChanges = () => invoke("check_folder_changes");
 export const onIndexProgress = (fn) => listen("index-progress", (e) => fn(e.payload));
 export const onIndexDone = (fn) => listen("index-done", (e) => fn(e.payload));
+export const onIndexQueue = (fn) => listen("index-queue", (e) => fn(e.payload));
 /** Reading and binding a library: { label, done, total } (total 0 = unknown). */
 export const onBindProgress = (fn) => listen("bind-progress", (e) => fn(e.payload));
 export const cancelBind = () => invoke("cancel_bind");

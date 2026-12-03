@@ -157,6 +157,7 @@ pub struct AppState {
     /// the same work again)
     titles_building: Mutex<HashSet<String>>,
     building: Mutex<HashSet<String>>,
+    pub(crate) index_queue: Mutex<index_cmds::IndexQueueState>,
     /// set by `cancel_bind` while the window waits for a long bind (opening a
     /// huge ZIM archive); the operation checks it and gives up
     bind_cancel: AtomicBool,
@@ -288,6 +289,7 @@ impl AppState {
             titles_version: AtomicU64::new(1),
             titles_building: Mutex::new(HashSet::new()),
             building: Mutex::new(HashSet::new()),
+            index_queue: Mutex::new(index_cmds::IndexQueueState::default()),
             bind_cancel: AtomicBool::new(false),
             db_degraded,
             marks_degraded,
@@ -1904,6 +1906,7 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
     if state.building.lock().unwrap().contains(&canonical) {
         return Err("正在建立这个知识库的索引，请稍后再解除绑定".into());
     }
+    state.index_queue.lock().unwrap().remove(&canonical);
     let own_lib = removed.kind == "notes";
     let remote_dir = if delete_local.unwrap_or(false)
         && removed.kind == "folder"

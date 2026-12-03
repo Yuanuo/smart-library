@@ -1,4 +1,5 @@
 // Index maintenance shared by search, source scans, and the desktop commands.
+use std::collections::VecDeque;
 use super::*;
 
 impl AppState {
@@ -598,7 +599,9 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
         let mut changed = Vec::new();
         for l in libs {
             state.retry_pending_migration_if_needed(&l);
-            if state.building.lock().unwrap().contains(&l.id) {
+            if state.building.lock().unwrap().contains(&l.id)
+                || state.index_queue.lock().unwrap().contains(&l.id)
+            {
                 continue;
             }
             if state.index(&l.id).is_none() {
@@ -717,8 +720,47 @@ impl IndexSource {
     }
 }
 
-/// Build (or rebuild) the index of a library on a background thread. Emits
-/// `index-progress` {lib, done, total} and finally `index-done` {lib, ok, message}.
+#[derive(Clone, Debug)]
+pub(crate) struct IndexJob {
+    pub lib: String,
+    pub incremental: bool,
+}
+
+/// Global single-concurrency full-text index scheduler owned by `AppState`.
+/// Every index build request (startup auto-rebuild, focus folder check, multi-bind,
+/// relink, remote pull, or manual trigger) goes through this service so big corpora
+/// never fight for CPU simultaneously.
+#[derive(Default)]
+pub(crate) struct IndexQueueState {
+    pub worker_active: bool,
+    pub running: Option<String>,
+    pub queued: VecDeque<IndexJob>,
+}
+
+impl IndexQueueState {
+    pub fn contains(&self, lib: &str) -> bool {
+        self.running.as_deref() == Some(lib) || self.queued.iter().any(|j| j.lib == lib)
+    }
+
+    pub fn queued_ids(&self) -> Vec<String> {
+        self.queued.iter().map(|j| j.lib.clone()).collect()
+    }
+
+    pub fn remove(&mut self, lib: &str) -> bool {
+        let before = self.queued.len();
+        self.queued.retain(|j| j.lib != lib);
+        self.queued.len() != before
+    }
+}
+
+fn emit_index_queue(app: &AppHandle, state: &AppState) {
+    let ids = state.index_queue.lock().unwrap().queued_ids();
+    let _ = app.emit("index-queue", ids);
+}
+
+/// Enqueue a library into the global full-text index service.
+/// Emits `index-queue` (waiting lib IDs), `index-progress` {lib, done, total},
+/// and finally `index-done` {lib, ok, message}.
 /// When `incremental` is true for a folder library that already has an index and snapshot,
 /// updates only the added/modified/removed documents if the change count is within
 /// `INCREMENTAL_INDEX_MAX_CHANGES`, otherwise falls back to a full rebuild.
@@ -729,8 +771,76 @@ pub async fn build_index(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    // Validate library exists before enqueueing.
+    let canonical = state.library(&lib)?.id;
+    let inc = incremental.unwrap_or(false);
+    let spawn_worker = {
+        let mut q = state.index_queue.lock().unwrap();
+        if q.running.as_deref() == Some(canonical.as_str())
+            || state.building.lock().unwrap().contains(&canonical)
+        {
+            return Ok(());
+        }
+        if let Some(existing) = q.queued.iter_mut().find(|j| j.lib == canonical) {
+            if !inc {
+                existing.incremental = false;
+            }
+            false
+        } else {
+            q.queued.push_back(IndexJob {
+                lib: canonical,
+                incremental: inc,
+            });
+            if !q.worker_active {
+                q.worker_active = true;
+                true
+            } else {
+                false
+            }
+        }
+    };
+    emit_index_queue(&app, &state);
+    if spawn_worker {
+        std::thread::spawn(move || run_index_queue_worker(app));
+    }
+    Ok(())
+}
+
+fn run_index_queue_worker(app: AppHandle) {
+    loop {
+        let next = {
+            let state = app.state::<AppState>();
+            let mut q = state.index_queue.lock().unwrap();
+            match q.queued.pop_front() {
+                Some(job) => {
+                    q.running = Some(job.lib.clone());
+                    Some(job)
+                }
+                None => {
+                    q.running = None;
+                    q.worker_active = false;
+                    None
+                }
+            }
+        };
+        let state = app.state::<AppState>();
+        emit_index_queue(&app, &state);
+        let Some(job) = next else {
+            break;
+        };
+        execute_index_build(&app, &job.lib, job.incremental);
+        {
+            let mut q = state.index_queue.lock().unwrap();
+            q.running = None;
+        }
+    }
+}
+
+fn execute_index_build(app: &AppHandle, lib_id: &str, incremental: bool) {
+    let state = app.state::<AppState>();
+    let lib = lib_id.to_string();
     if !state.building.lock().unwrap().insert(lib.clone()) {
-        return Err("正在建立这个知识库的索引".to_string());
+        return;
     }
     let setup = (|| -> Result<_, String> {
         let l = state.library(&lib)?;
@@ -744,17 +854,34 @@ pub async fn build_index(
         Err(e) => {
             state.building.lock().unwrap().remove(&lib);
             flush_pending_prop_index_sync(&state, &lib);
-            return Err(e);
+            let _ = app.emit(
+                "index-done",
+                IndexDoneDto {
+                    lib,
+                    ok: false,
+                    message: e,
+                    issues: 0,
+                },
+            );
+            return;
         }
     };
     state.titles.write().unwrap().remove(&lib);
     let dir = state.index_dir(&lib);
-    let try_incremental = incremental.unwrap_or(false) && !dir.join("rebuild-required").exists();
+    let try_incremental = incremental && !dir.join("rebuild-required").exists();
     let pending = state.dirty.lock().unwrap().remove(&lib).unwrap_or_default();
     // drop the open index before deleting or updating its files
     state.indexes.write().unwrap().remove(&lib);
-    std::thread::spawn(move || {
-        let result = (|| -> Result<String, String> {
+    let _ = app.emit(
+        "index-progress",
+        ProgressDto {
+            lib: lib.clone(),
+            done: 0,
+            total: 1,
+            stage: None,
+        },
+    );
+    let result = (|| -> Result<String, String> {
             // The same normalisation the focus check does, for a build started
             // directly (a manual rebuild): every node has its ID before this
             // build takes the fingerprint it stores, so an ID write can never
@@ -1017,8 +1144,6 @@ pub async fn build_index(
             },
         };
         let _ = app.emit("index-done", done);
-    });
-    Ok(())
 }
 
 #[derive(Serialize)]
