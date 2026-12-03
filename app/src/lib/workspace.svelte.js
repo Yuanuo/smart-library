@@ -427,13 +427,25 @@ function ancestorsForTab(panel) {
   return [libTitle, ...parents].filter(Boolean);
 }
 
+function effectiveAncestors(title, ancestors) {
+  const t = (title || "").trim();
+  const out = [...(ancestors || [])];
+  // Drop trailing ancestor segments identical to the tab's own title
+  // (e.g. a single-volume folder "佛说兜沙经" containing doc "佛说兜沙经").
+  while (out.length > 0 && (out[out.length - 1] || "").trim() === t) {
+    out.pop();
+  }
+  return out;
+}
+
 function computeDisambiguators(items) {
   const result = new Map();
   const byTitle = new Map();
   for (const item of items) {
     result.set(item.id, "");
-    const key = (item.title || "").trim();
-    if (!key) continue;
+    const title = (item.title || "").trim();
+    if (!title) continue;
+    const key = `${item.kind || "doc"}:${title}`;
     let list = byTitle.get(key);
     if (!list) {
       list = [];
@@ -481,13 +493,27 @@ function recomputeTabSubtitles() {
       if (view) view.subtitle = "";
       continue;
     }
-    items.push({ id: p.id, title: p.title || "", ancestors: ancestorsForTab(p) });
+    const title = p.title || "";
+    const rawAncestors = ancestorsForTab(p);
+    items.push({
+      id: p.id,
+      kind: isFolderTab(p.id) ? "folder" : "doc",
+      title,
+      ancestors: effectiveAncestors(title, rawAncestors),
+      immediateParent: rawAncestors.length > 0 ? rawAncestors[rawAncestors.length - 1] : "",
+    });
   }
   const subs = computeDisambiguators(items);
   for (const item of items) {
     let sub = subs.get(item.id) || "";
-    if (!sub && tabChapterFlags[item.id]) {
-      sub = tabChapterParents[item.id] || (item.ancestors.length > 0 ? item.ancestors[item.ancestors.length - 1] : "");
+    if (!sub && item.kind === "doc" && tabChapterFlags[item.id]) {
+      // `is_chapter` only applies to leaf documents and only uses the immediate parent;
+      // if the immediate parent has the same name as the document, deduplicate (no subtitle).
+      const title = item.title.trim();
+      const parent = (tabChapterParents[item.id] || item.immediateParent || "").trim();
+      if (parent && parent !== title) {
+        sub = parent;
+      }
     }
     const view = tabViews.get(item.id);
     if (view && view.subtitle !== sub) view.subtitle = sub;

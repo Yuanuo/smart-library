@@ -3958,48 +3958,69 @@ impl AppState {
         derived_val.as_deref() == Some("on")
     }
 
-    /// Resolve a node's immediate parent display title when `is_chapter` is
-    /// effectively enabled, or `None` otherwise.
+    /// Resolve a leaf node's immediate parent display title when `is_chapter` is
+    /// effectively enabled, or `None` otherwise. Never walks above the immediate
+    /// parent; deduplicates to `None` when the immediate parent shares the leaf's title.
     pub(crate) fn chapter_parent_title(&self, l: &Library, book_id: Option<&str>, path: &str) -> Option<String> {
         if !self.node_is_chapter(l, book_id, path) {
             return None;
         }
         match l.kind.as_str() {
             "folder" => {
+                if path.is_empty() {
+                    return None;
+                }
                 let f = self.folder(l).ok()?;
+                if f.abs(path).ok().is_some_and(|p| p.is_dir()) {
+                    return None;
+                }
+                let self_title = f.display_title(path);
                 let parent_rel = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
                 let name = if parent_rel.is_empty() {
                     l.title.clone()
                 } else {
                     f.display_title(parent_rel)
                 };
-                Some(name).filter(|s| !s.is_empty())
+                Some(name).filter(|s| !s.is_empty() && s.trim() != self_title.trim())
             }
             "notes" => {
                 let store = self.notes(l).ok()?;
                 let id: i64 = path.parse().ok()?;
+                let self_title = store
+                    .get(id)
+                    .ok()
+                    .flatten()
+                    .map(|n| n.title)
+                    .unwrap_or_default();
                 let folders = store.folders_of(id).ok()?;
                 folders
                     .last()
                     .cloned()
                     .or_else(|| Some(l.title.clone()))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s.trim() != self_title.trim())
             }
             "html" => {
                 let ht = self.html_tree(l).ok()?;
-                ht.leaf(path)
-                    .and_then(|leaf| leaf.folders.last().cloned())
+                let leaf = ht.leaf(path)?;
+                leaf.folders
+                    .last()
+                    .cloned()
                     .or_else(|| Some(l.title.clone()))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s.trim() != leaf.title.trim())
             }
             "cbeta" => {
                 let target = book_id.unwrap_or(path);
+                let self_title = self
+                    .bookcase_of(l)
+                    .ok()
+                    .and_then(|bc| bc.book(target).map(|b| b.title.clone()))
+                    .unwrap_or_default();
                 let parent = navigation_nodes(self, l)
                     .ok()
                     .and_then(|nodes| find_nav_parent_title(&nodes, target, None));
                 parent
                     .or_else(|| Some(l.title.clone()))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && s.trim() != self_title.trim())
             }
             _ => None,
         }
@@ -4030,7 +4051,9 @@ impl AppState {
             _ => None,
         };
         let title = live_title.unwrap_or_else(|| fallback_title.to_string());
-        let parent = self.chapter_parent_title(l, book_id, path);
+        let parent = self
+            .chapter_parent_title(l, book_id, path)
+            .filter(|p| p.trim() != title.trim());
         DisplayTitle { title, parent }
     }
 }
