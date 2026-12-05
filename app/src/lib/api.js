@@ -117,6 +117,8 @@ export const unbindLibrary = (id, deleteLocal = false) => invoke("unbind_library
 export const tree = (lib) => invoke("tree", { lib });
 export const openNode = (lib, bookId, path, query = null, phrase = false, nodeId = null) =>
   invoke("open_node", { lib, bookId, path, nodeId, query, phrase });
+export const renderMarkdownPreview = (lib, markdown, query = null, phrase = false) =>
+  invoke("render_markdown_preview", { lib, markdown, query, phrase });
 export const folderFileStamp = (lib, path) => invoke("folder_file_stamp", { lib, path });
 export const resolveNode = (lib, bookId = null, path = null, nodeId = null) =>
   invoke("resolve_node", { lib, bookId, path, nodeId });

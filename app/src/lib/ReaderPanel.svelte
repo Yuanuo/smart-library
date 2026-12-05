@@ -104,6 +104,10 @@
     } else if (vol.content_type === "whiteboard") {
       await boardRef?.applyAi?.({ mode, text });
     } else if (isNote(vol)) {
+      if (previewing) {
+        previewing = false;
+        editMode = "visual";
+      }
       if (mode === "replace") {
         draft = text.trim() + "\n";
       } else {
@@ -361,6 +365,10 @@
     if (!a) return;
     untrack(() => {
       if (isNote(vol)) {
+        if (previewing) {
+          previewing = false;
+          editMode = "visual";
+        }
         draft = draft.replace(/\s+$/, "") + "\n\n" + a.text.trim() + "\n";
         ver += 1; // the editor reads the text again
         changed(draft);
@@ -369,15 +377,82 @@
     p.append = null;
   });
 
-  // ---- the editor: visual (Milkdown) or the Markdown source
+  // ---- the editor: visual (Milkdown), Markdown source, or pure read-only preview
   // loaded when first needed: the editor library is big
   const loadEditor = () => import("./NoteEditor.svelte");
-  let visual = $state(kv.get("note.editor", "visual") !== "source");
-  function setVisual(v) {
-    visual = v;
-    ver += 1;
-    kv.set("note.editor", v ? "visual" : "source");
+  let editMode = $state(kv.get("note.editor", "visual") === "source" ? "source" : "visual");
+  let previewing = $state(false);
+  let editorRoot = $state();
+  let previewData = $state(null);
+  let previewSeq = 0;
+
+  function setEditMode(m) {
+    previewing = false;
+    if (editMode !== m) {
+      editMode = m;
+      ver += 1;
+      kv.set("note.editor", m);
+    }
   }
+  function enterPreview() {
+    previewing = true;
+  }
+  function togglePreview() {
+    if (previewing) {
+      previewing = false;
+      ver += 1;
+    } else {
+      previewing = true;
+    }
+  }
+
+  // Render live Markdown draft through the backend read-only pipeline while previewing.
+  $effect(() => {
+    if (!previewing || !isNote(vol)) return;
+    const lib = p.lib;
+    const text = draft;
+    const query = p.query || null;
+    const phrase = !!p.phrase;
+    const seq = ++previewSeq;
+    api.renderMarkdownPreview(lib, text, query, phrase).then((res) => {
+      if (seq === previewSeq) previewData = res;
+    }).catch(() => {});
+  });
+
+  // Reset preview mode when switching to a different document.
+  $effect(() => {
+    const _key = `${p.lib}|${p.path}`;
+    untrack(() => {
+      previewing = false;
+      previewData = null;
+    });
+  });
+
+  const previewVol = $derived(
+    vol
+      ? {
+          ...vol,
+          html: previewData?.html ?? vol.html,
+          lines: previewData?.lines ?? vol.lines,
+          hits: previewData?.hits ?? vol.hits,
+        }
+      : null,
+  );
+
+  // Global shortcut for toggling preview even when focus is on the read-only preview pane.
+  $effect(() => {
+    if (!isNote(vol)) return;
+    const onWinKey = (e) => {
+      if (!matchesShortcut(e, "preview")) return;
+      if (!editorRoot || editorRoot.offsetParent === null) return;
+      const focusedEditor = document.querySelector(".editor:focus-within");
+      if (focusedEditor && focusedEditor !== editorRoot) return;
+      e.preventDefault();
+      togglePreview();
+    };
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
+  });
   const keepPicture = async (file) => api.noteAttach(p.lib, await file.arrayBuffer(), file.type, p.path);
 
   /** Pictures pasted or dropped into the source editor are kept and shown as `![](attach:…)`. */
@@ -564,7 +639,7 @@
     {/key}
   {:else if isNote(vol)}
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="editor" onkeydown={noteKey}>
+    <div class="editor" bind:this={editorRoot} onkeydown={noteKey}>
       <div class="view-bar">
         <TitleLink title={p.retitled ?? vol.title} {onlocate} {tabMenuItems} />
         {#if onaction}
@@ -575,8 +650,9 @@
         <span class="muted status">{status}</span>
         <span class="grow"></span>
         <div class="seg" role="group" aria-label="编辑方式">
-          <button class:on={visual} onclick={() => !visual && setVisual(true)} title="所见即所得">排版</button>
-          <button class:on={!visual} onclick={() => visual && setVisual(false)} title="直接编辑 Markdown 源码">源码</button>
+          <button class:on={!previewing && editMode === "visual"} onclick={() => setEditMode("visual")} title="所见即所得">排版</button>
+          <button class:on={!previewing && editMode === "source"} onclick={() => setEditMode("source")} title="直接编辑 Markdown 源码">源码</button>
+          <button class:on={previewing} onclick={() => !previewing && enterPreview()} title={formatShortcut("preview", settings.shortcuts) ? `只读渲染预览（${formatShortcut("preview", settings.shortcuts)}）` : "只读渲染预览"}>预览</button>
         </div>
       </div>
       {#if saveError}
@@ -592,32 +668,51 @@
         </div>
       {/if}
       <div class="body">
-        {#key `${ver}-${isAiReady()}`}
-          {#if visual}
-            {#await loadEditor()}
-              <p class="muted loading">载入编辑器…</p>
-            {:then m}
-              <m.default
-                value={draft}
-                lib={p.lib}
-                onchange={changed}
-                onpicture={keepPicture}
-                query={p.query}
-                phrase={!!p.phrase}
-                target={localTarget}
-                nonce={localNonce}
-                onprogress={(lb) => onprogress(lb, p.mode)}
-                onjump={onopen}
-                onexternal={handleExternal}
-                onmenu={noteMenu} />
-            {:catch e}
-              <p class="error">{String(e)}</p>
-            {/await}
-          {:else}
-            <textarea bind:value={draft} bind:this={editorEl} oninput={() => changed(draft)} onpaste={editorPaste} ondrop={editorDrop} ondragover={(e) => e.preventDefault()} spellcheck="false"
-              placeholder="# 标题&#10;正文……（支持 # 标题、- 列表、**粗体**、*斜体*；可以直接粘贴或拖入图片）"></textarea>
-          {/if}
-        {/key}
+        {#if previewing}
+          <Reader
+            vol={previewVol}
+            embedded={true}
+            target={localTarget}
+            nonce={localNonce}
+            quiet={!!p.quiet}
+            mode="para"
+            onvolume={(path) => onopen({ lib: p.lib, bookId: p.bookId, path })}
+            onchapter={chapter}
+            {onlocate}
+            {tabMenuItems}
+            {onaction}
+            onjump={onopen}
+            onexternal={handleExternal}
+            onai={(req) => sendToAi(req)}
+            onprogress={(lb) => onprogress(lb, p.mode)} />
+        {:else}
+          {#key `${ver}-${isAiReady()}`}
+            {#if editMode === "visual"}
+              {#await loadEditor()}
+                <p class="muted loading">载入编辑器…</p>
+              {:then m}
+                <m.default
+                  value={draft}
+                  lib={p.lib}
+                  onchange={changed}
+                  onpicture={keepPicture}
+                  query={p.query}
+                  phrase={!!p.phrase}
+                  target={localTarget}
+                  nonce={localNonce}
+                  onprogress={(lb) => onprogress(lb, p.mode)}
+                  onjump={onopen}
+                  onexternal={handleExternal}
+                  onmenu={noteMenu} />
+              {:catch e}
+                <p class="error">{String(e)}</p>
+              {/await}
+            {:else}
+              <textarea bind:value={draft} bind:this={editorEl} oninput={() => changed(draft)} onpaste={editorPaste} ondrop={editorDrop} ondragover={(e) => e.preventDefault()} spellcheck="false"
+                placeholder="# 标题&#10;正文……（支持 # 标题、- 列表、**粗体**、*斜体*；可以直接粘贴或拖入图片）"></textarea>
+            {/if}
+          {/key}
+        {/if}
       </div>
     </div>
     {#if menu}

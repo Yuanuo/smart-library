@@ -27,6 +27,7 @@ export const SHORTCUT_DEFS = [
   { id: "script", label: "简体 / 原文切换", defaultKey: "Ctrl+Shift+S" },
   { id: "rename", label: "重命名（目录树）", defaultKey: "F2", local: true },
   { id: "save", label: "保存（笔记 / 脑图 / 白板）", defaultKey: "Ctrl+S", local: true },
+  { id: "preview", label: "预览切换（Markdown 编辑）", defaultKey: "Ctrl+Shift+P", local: true },
 ];
 
 const DEF_MAP = new Map(SHORTCUT_DEFS.map((d) => [d.id, d]));

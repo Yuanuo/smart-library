@@ -12,7 +12,12 @@
   const batch = $derived(entries.length > 1);
   const heading = $derived(batch ? `加入笔记：${entries.length} 条摘录` : `加入笔记：${entries[0].vol.title}`);
 
-  const last = getLast();
+  const selfLib = $derived(!batch ? entries[0]?.vol?.lib ?? null : null);
+  const selfPath = $derived(!batch ? entries[0]?.vol?.path ?? null : null);
+  const isSelf = (t) => t && selfLib && selfPath != null && t.lib === selfLib && String(t.id) === String(selfPath);
+
+  const rawLast = getLast();
+  const last = untrack(() => (isSelf(rawLast) ? null : rawLast));
   let mode = $state(last ? "append" : "new");
   let where = $state("");
   let title = $state(untrack(() => batch ? "全文搜索摘录" : `摘录：${entries[0].vol.title}`));
@@ -38,7 +43,7 @@
     timer = setTimeout(async () => {
       try {
         const all = await api.noteTargets(query);
-        hints = (mode === "append" ? all.filter((h) => h.id && !h.board) : all).slice(0, 8);
+        hints = (mode === "append" ? all.filter((h) => h.id && !h.board && !isSelf(h)) : all).slice(0, 8);
         hi = -1;
       } catch {
         hints = [];

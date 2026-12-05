@@ -67,6 +67,8 @@
     onjump = null,
     onexternal = null,
     onai = null,
+    // embedded preview inside the Markdown editor: renders only the pure read-only content without a second toolbar
+    embedded = false,
   } = $props();
   let scroller = $state();
   let docEl = $state();
@@ -541,7 +543,10 @@
           { label: `追加到今日记：${localDate()}`, action: act("diary") },
         ];
         const last = getLast();
-        if (last) noteChildren.push({ label: `追加到最近的笔记：${clip(last.title, 12)}`, action: act("note-last") });
+        const isSelfTarget = (t) => t && vol && t.lib === vol.lib && String(t.id) === String(vol.path);
+        if (last && !(embedded && isSelfTarget(last))) {
+          noteChildren.push({ label: `追加到最近的笔记：${clip(last.title, 12)}`, action: act("note-last") });
+        }
         items.push({ label: "加入笔记", children: noteChildren });
       }
     }
@@ -690,7 +695,8 @@
 </script>
 
 {#if vol}
-  <div class="reader">
+  <div class="reader" class:embedded>
+    {#if !embedded}
     <header class="view-bar">
       <div class="nav">
         <TitleLink title={vol.label ? `${vol.title} ${vol.label}` : vol.title} text={shownTitle} onlocate={vol.kind === "zim" ? null : onlocate} {tabMenuItems} />
@@ -749,6 +755,7 @@
         {/if}
       </div>
     </header>
+    {/if}
     {#if findFallback}
       <form class="find-bar" onsubmit={(event) => { event.preventDefault(); findNext(); }}>
         <input type="search" aria-label="页内查找" bind:this={findInput} bind:value={findQuery}

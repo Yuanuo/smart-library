@@ -4252,6 +4252,41 @@ fn line_view(vt: &VolumeText, ranges: &[(usize, usize)]) -> Vec<LineDto> {
         .collect()
 }
 
+#[derive(Serialize)]
+pub struct MarkdownPreviewDto {
+    html: String,
+    lines: Vec<LineDto>,
+    hits: usize,
+}
+
+/// Render live Markdown draft text using the exact same read-only article pipeline
+/// as `open_node` (paragraphs, kepan/verse structure, `attach:` images, footnotes).
+#[tauri::command]
+pub async fn render_markdown_preview(
+    lib: String,
+    markdown: String,
+    query: Option<String>,
+    phrase: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<MarkdownPreviewDto, String> {
+    let l = state.library(&lib)?;
+    let asset_prefix = format!("{}{}/", ASSET_PREFIX, l.id);
+    let plain = notes::article(&markdown, None);
+    let (ranges, hits, _) = hits_of(&plain.text, query.as_deref(), phrase);
+    let a = notes::article(
+        &markdown,
+        Some(&RenderOptions {
+            highlights: ranges.clone(),
+            asset_prefix,
+        }),
+    );
+    Ok(MarkdownPreviewDto {
+        html: a.html.unwrap_or_default(),
+        lines: line_view(&a.text, &ranges),
+        hits,
+    })
+}
+
 #[tauri::command]
 pub async fn open_node(
     lib: String,

@@ -374,6 +374,10 @@
 
 ` + (await clipMarkdown({ text: a.text, vol: a.vol, lb: a.lb, comment: "" }));
     const t = r.note;
+    if (a.vol && a.vol.lib === t.lib && String(a.vol.path) === String(t.id)) {
+      notice = "当前已是今日记，不能追加到当前文档自身。";
+      return;
+    }
     if (!workspace.appendIfEditing(t.lib, t.id, md)) {
       await api.noteAppend(t.lib, t.id, md);
       workspace.refreshDocument(t.lib, t.id);
@@ -411,6 +415,10 @@
       notice = `已加入新笔记：${req.title}`;
     } else {
       const t = req.target;
+      if (!a.clips && a.vol && a.vol.lib === t.lib && String(a.vol.path) === String(t.id)) {
+        notice = "不能将选中文字追加到当前文档自身。";
+        return;
+      }
       if (!workspace.appendIfEditing(t.lib, t.id, md)) {
         await api.noteAppend(t.lib, t.id, md);
         workspace.refreshDocument(t.lib, t.id);

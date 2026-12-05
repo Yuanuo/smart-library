@@ -271,6 +271,7 @@ fn main() {
             commands::unbind_library,
             commands::tree,
             commands::open_node,
+            commands::render_markdown_preview,
             commands::folder_file_stamp,
             commands::raw_source,
             commands::resolve_node,
