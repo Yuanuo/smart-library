@@ -1,16 +1,312 @@
 // Index maintenance shared by search, source scans, and the desktop commands.
 use std::collections::VecDeque;
+use std::time::Instant;
 use super::*;
 
+pub const DIRTY_IDLE_SECS: u64 = 3 * 60;
+pub const DIRTY_MAX_WAIT_SECS: u64 = 10 * 60;
+pub const DIRTY_POLL_SECS: u64 = 60;
+const PROPS_DIRTY_FILE: &str = "props-dirty.json";
+
+#[derive(Clone, Debug)]
+pub(crate) struct DirtyEntry {
+    pub first_dirty_at: Instant,
+    pub last_dirty_at: Instant,
+    /// Pending property targets `(book_id, path)` for non-folder / notes libraries.
+    pub prop_targets: Vec<(Option<String>, String)>,
+}
+
+impl DirtyEntry {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            first_dirty_at: now,
+            last_dirty_at: now,
+            prop_targets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_dirty_at).as_secs() >= DIRTY_IDLE_SECS
+            || now.saturating_duration_since(self.first_dirty_at).as_secs() >= DIRTY_MAX_WAIT_SECS
+    }
+
+    fn merge_from(&mut self, older: DirtyEntry) {
+        if older.first_dirty_at < self.first_dirty_at {
+            self.first_dirty_at = older.first_dirty_at;
+        }
+        if older.last_dirty_at > self.last_dirty_at {
+            self.last_dirty_at = older.last_dirty_at;
+        }
+        for t in older.prop_targets {
+            if !self.prop_targets.contains(&t) {
+                self.prop_targets.push(t);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirtySyncMode {
+    /// Background timer: enqueue into the global IndexQueueState (incremental if <= 200, else full rebuild).
+    Background,
+    /// Before full-text search:
+    /// - Small changes (<= 200): sync synchronously so search sees fresh results immediately.
+    /// - Large changes (> 200) or already building: enqueue full rebuild in background and report in `rebuilding_libs`.
+    BeforeSearch,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct ReconcileOutcome {
+    pub notes_synced: bool,
+    pub rebuilding_libs: Vec<String>,
+}
+
+fn load_props_dirty(dir: &Path) -> Vec<(Option<String>, String)> {
+    let Ok(bytes) = std::fs::read(dir.join(PROPS_DIRTY_FILE)) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_props_dirty(dir: &Path, targets: &[(Option<String>, String)]) {
+    if targets.is_empty() {
+        clear_props_dirty(dir);
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(targets) {
+        let _ = std::fs::write(dir.join(PROPS_DIRTY_FILE), bytes);
+    }
+}
+
+fn clear_props_dirty(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(PROPS_DIRTY_FILE));
+}
+
+fn merge_prop_targets(
+    primary: &[(Option<String>, String)],
+    extra: Vec<(Option<String>, String)>,
+) -> Vec<(Option<String>, String)> {
+    let mut out = primary.to_vec();
+    for t in extra {
+        if !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+enum PropSyncDecision {
+    Empty,
+    Synced(usize),
+    NeedsFullRebuild,
+}
+
+fn try_sync_prop_targets_incremental(
+    state: &AppState,
+    l: &Library,
+    dir: &Path,
+    targets: &[(Option<String>, String)],
+    overlay: &props::Overlay,
+) -> Result<PropSyncDecision, String> {
+    if targets.is_empty() {
+        return Ok(PropSyncDecision::Empty);
+    }
+    use smart_library_core::search::update_docs;
+    let has_root = targets.iter().any(|(_, p)| p.is_empty());
+    match IndexSource::open(state, l)? {
+        IndexSource::Cbeta(bc) => {
+            if has_root {
+                return Ok(PropSyncDecision::NeedsFullRebuild);
+            }
+            let mut books = HashSet::new();
+            for (book_id, path) in targets {
+                if path.starts_with("@nav/") {
+                    books.extend(nav_targets(state, l, path)?);
+                } else if let Some(b) = book_id {
+                    books.extend(nav_document_targets(state, l, b)?);
+                }
+            }
+            if books.is_empty() {
+                return Ok(PropSyncDecision::Empty);
+            }
+            if books.len() > INCREMENTAL_INDEX_MAX_CHANGES {
+                return Ok(PropSyncDecision::NeedsFullRebuild);
+            }
+            let n = update_docs(
+                dir,
+                smart_library_core::library::cbeta_docs(&bc, Some(&books)).1,
+                overlay,
+            )?;
+            Ok(PropSyncDecision::Synced(n))
+        }
+        IndexSource::Html(bc, tree) => {
+            if has_root {
+                return Ok(PropSyncDecision::NeedsFullRebuild);
+            }
+            let mut paths = HashSet::new();
+            for (_, path) in targets {
+                if path.starts_with("@nav/") {
+                    paths.extend(nav_targets(state, l, path)?);
+                } else if !path.is_empty() {
+                    paths.extend(nav_document_targets(state, l, path)?);
+                }
+            }
+            if paths.is_empty() {
+                return Ok(PropSyncDecision::Empty);
+            }
+            if paths.len() > INCREMENTAL_INDEX_MAX_CHANGES {
+                return Ok(PropSyncDecision::NeedsFullRebuild);
+            }
+            let n = update_docs(dir, tree.docs(&bc, Some(&paths)).1, overlay)?;
+            Ok(PropSyncDecision::Synced(n))
+        }
+        IndexSource::Notes(store) => {
+            let rows = store.rows()?;
+            let target_rows: Vec<_> = if has_root {
+                rows
+            } else {
+                let mut ids = HashSet::new();
+                for (_, path) in targets {
+                    if let Ok(id) = note_id(path) {
+                        if let Ok(desc) = store.descendants(id) {
+                            ids.extend(desc);
+                        }
+                    }
+                }
+                rows.into_iter().filter(|r| ids.contains(&r.id)).collect()
+            };
+            if target_rows.is_empty() {
+                return Ok(PropSyncDecision::Empty);
+            }
+            if target_rows.len() > INCREMENTAL_INDEX_MAX_CHANGES {
+                return Ok(PropSyncDecision::NeedsFullRebuild);
+            }
+            let n = update_docs(
+                dir,
+                notes::docs(&target_rows, &l.title).into_iter().map(Ok),
+                overlay,
+            )?;
+            Ok(PropSyncDecision::Synced(n))
+        }
+        IndexSource::Zim(z) => {
+            let jobs: Vec<usize> = {
+                let locked = z.lock().unwrap();
+                if has_root {
+                    let all = locked.article_jobs();
+                    if all.len() > INCREMENTAL_INDEX_MAX_CHANGES {
+                        return Ok(PropSyncDecision::NeedsFullRebuild);
+                    }
+                    all
+                } else {
+                    targets
+                        .iter()
+                        .filter_map(|(_, path)| locked.entry_index(path))
+                        .collect()
+                }
+            };
+            if jobs.is_empty() {
+                return Ok(PropSyncDecision::Empty);
+            }
+            if jobs.len() > INCREMENTAL_INDEX_MAX_CHANGES {
+                return Ok(PropSyncDecision::NeedsFullRebuild);
+            }
+            let mut locked = z.lock().unwrap();
+            let n = update_docs(dir, jobs.iter().map(|&i| locked.index_doc(i)), overlay)?;
+            Ok(PropSyncDecision::Synced(n))
+        }
+        IndexSource::Folder(_) => Ok(PropSyncDecision::Empty),
+    }
+}
+
 impl AppState {
+    fn touch_dirty_meta(&self, lib: &str) {
+        let now = Instant::now();
+        let mut meta = self.dirty_meta.lock().unwrap();
+        meta.entry(lib.to_string())
+            .and_modify(|e| e.last_dirty_at = now)
+            .or_insert_with(|| DirtyEntry::new(now));
+    }
+
+    fn restore_dirty_meta(&self, lib: &str, older: DirtyEntry) {
+        let mut meta = self.dirty_meta.lock().unwrap();
+        meta.entry(lib.to_string())
+            .and_modify(|cur| cur.merge_from(older.clone()))
+            .or_insert(older);
+    }
+
     /// Remember that documents of a library were changed (saved, made, renamed, deleted).
     pub(super) fn mark_dirty(&self, lib: &str, paths: impl IntoIterator<Item = String>) {
-        self.dirty
-            .lock()
+        let mut added = false;
+        {
+            let mut dirty = self.dirty.lock().unwrap();
+            let set = dirty.entry(lib.to_string()).or_default();
+            for p in paths {
+                set.insert(p);
+                added = true;
+            }
+        }
+        if added {
+            self.touch_dirty_meta(lib);
+        }
+    }
+
+    /// Mark a library as having unindexed changes (e.g. external edits or metadata/property edits).
+    pub(super) fn mark_lib_dirty(&self, lib: &str) {
+        self.touch_dirty_meta(lib);
+    }
+
+    /// Mark a library's properties as dirty so the unified index scheduler updates it later.
+    pub(super) fn mark_props_dirty(&self, lib: &Library, book_id: Option<String>, path: String) {
+        let now = Instant::now();
+        let persisted_targets = {
+            let mut meta = self.dirty_meta.lock().unwrap();
+            let entry = meta
+                .entry(lib.id.clone())
+                .and_modify(|e| e.last_dirty_at = now)
+                .or_insert_with(|| DirtyEntry::new(now));
+            if lib.kind != "folder" {
+                let target = (book_id, path);
+                if !entry.prop_targets.contains(&target) {
+                    entry.prop_targets.push(target);
+                }
+                Some(entry.prop_targets.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(targets) = persisted_targets {
+            let dir = self.index_dir(&lib.id);
+            if dir.join("smart-library-index.json").exists() {
+                let merged = merge_prop_targets(&load_props_dirty(&dir), targets);
+                save_props_dirty(&dir, &merged);
+            }
+        }
+    }
+
+    /// Return libraries whose dirty state is due for background indexing
+    /// (idle >= `DIRTY_IDLE_SECS` or max wait >= `DIRTY_MAX_WAIT_SECS`).
+    pub(crate) fn due_dirty_libraries(&self, now: Instant) -> Vec<Library> {
+        let due_ids: HashSet<String> = {
+            let meta = self.dirty_meta.lock().unwrap();
+            let building = self.building.lock().unwrap();
+            let queue = self.index_queue.lock().unwrap();
+            meta.iter()
+                .filter(|(id, entry)| {
+                    entry.is_due(now) && !building.contains(*id) && !queue.contains(id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if due_ids.is_empty() {
+            return Vec::new();
+        }
+        self.libraries
+            .read()
             .unwrap()
-            .entry(lib.to_string())
-            .or_default()
-            .extend(paths);
+            .iter()
+            .filter(|l| due_ids.contains(&l.id))
+            .cloned()
+            .collect()
     }
 
     pub(super) fn queue_folder_property_changes(
@@ -45,97 +341,317 @@ impl AppState {
         Ok(())
     }
 
-    /// Bring the indexes of `libs` up to date with the documents edited since:
-    /// those that exist are written again, those that are gone are dropped.
-    /// Done just before a full-text search, so saving a note stays cheap and
-    /// the index only matters when it is used. Failures are left for a rebuild.
+    /// Compatibility wrapper used by unit tests and offline callers.
     pub(super) fn flush_dirty(&self, libs: &[Library]) -> bool {
-        let mut notes_synced = false;
+        self.reconcile_dirty_libraries(None, libs, DirtySyncMode::BeforeSearch)
+            .notes_synced
+    }
+
+    /// Unified dirty-index reconciler shared by the background idle timer and full-text search.
+    /// - Changes <= `INCREMENTAL_INDEX_MAX_CHANGES` (200): incremental sync (synchronous before search,
+    ///   queued in background for the timer).
+    /// - Changes > 200 or full rebuild needed: enqueues a background full rebuild into `IndexQueueState`
+    ///   and records the library in `rebuilding_libs` so the UI shows a non-blocking banner and auto-refreshes.
+    pub(crate) fn reconcile_dirty_libraries(
+        &self,
+        app: Option<&AppHandle>,
+        libs: &[Library],
+        mode: DirtySyncMode,
+    ) -> ReconcileOutcome {
+        let mut outcome = ReconcileOutcome::default();
         for l in libs {
             let dir = self.index_dir(&l.id);
-            if !dir.join("smart-library-index.json").exists()
-                || dir.join("rebuild-required").exists()
-                || self.building.lock().unwrap().contains(&l.id)
+            if !dir.join("smart-library-index.json").exists() {
+                continue;
+            }
+            if dir.join("rebuild-required").exists() {
+                if let Some(app) = app {
+                    let _ = enqueue_index_build(app, self, &l.id, false);
+                }
+                outcome.rebuilding_libs.push(l.id.clone());
+                continue;
+            }
+            if self.building.lock().unwrap().contains(&l.id)
+                || self.index_queue.lock().unwrap().contains(&l.id)
             {
-                continue; // no index to update yet, or a build is running; keep dirty paths for later
+                // Keep dirty state intact while a build is in flight.
+                outcome.rebuilding_libs.push(l.id.clone());
+                continue;
             }
+
             if l.kind == "notes" {
-                match self.sync_notes_index(l, &dir) {
-                    Ok(synced) => notes_synced |= synced,
-                    Err(e) => eprintln!("failed to update note index for {}: {e}", l.id),
+                let has_meta = self.dirty_meta.lock().unwrap().contains_key(&l.id);
+                let has_paths = self
+                    .dirty
+                    .lock()
+                    .unwrap()
+                    .get(&l.id)
+                    .is_some_and(|s| !s.is_empty());
+                let disk_props = load_props_dirty(&dir);
+                if mode == DirtySyncMode::Background && !has_meta && !has_paths && disk_props.is_empty() {
+                    continue;
                 }
-                continue;
-            }
-            if l.kind != "folder" {
-                continue;
-            }
-            let Ok(f) = self.folder(l) else { continue };
-            let first_check = self.checked_folder_indexes.lock().unwrap().insert(l.id.clone());
-            let paths = self.dirty.lock().unwrap().remove(&l.id).unwrap_or_default();
-            if paths.is_empty() && !first_check {
-                continue;
-            }
-            let result = (|| -> Result<(), String> {
-                let indexed = load_folder_snapshot(&dir);
-                if indexed.is_none() && paths.is_empty() {
-                    return Ok(()); // no baseline to compare; the folder check handles this case
-                }
-                let overlay = index_overlay(self, l)?;
-                let all = f.files();
-                let mut changed = paths.clone();
-                let (version, folder_snap) = if let Some(old) = indexed {
-                    let version = f.fingerprint(&all);
-                    let snap = folder_snapshot_map(&f, &all, &overlay);
-                    let delta = FolderDelta::between(&old, &snap);
-                    changed.extend(
-                        delta
-                            .added
-                            .iter()
-                            .chain(&delta.modified)
-                            .chain(&delta.metadata)
-                            .chain(&delta.removed)
-                            .map(|rel| (*rel).to_owned()),
-                    );
-                    if old.files != snap.files || old.metas != snap.metas {
-                        self.titles.write().unwrap().remove(&l.id);
+                if mode == DirtySyncMode::Background {
+                    if let Some(app) = app {
+                        if enqueue_index_build(app, self, &l.id, true).is_ok() {
+                            outcome.rebuilding_libs.push(l.id.clone());
+                        }
                     }
-                    if changed.is_empty() {
+                    continue;
+                }
+                // BeforeSearch: sync note journal + any pending note prop targets.
+                let pending_meta = self.dirty_meta.lock().unwrap().remove(&l.id);
+                let pending_paths = self.dirty.lock().unwrap().remove(&l.id).unwrap_or_default();
+                let mut notes_err = false;
+                match self.sync_notes_index(l, &dir) {
+                    Ok(synced) => outcome.notes_synced |= synced,
+                    Err(e) => {
+                        eprintln!("failed to update note index for {}: {e}", l.id);
+                        notes_err = true;
+                    }
+                }
+                let prop_targets = merge_prop_targets(
+                    pending_meta.as_ref().map_or(&[][..], |m| &m.prop_targets),
+                    disk_props,
+                );
+                if !prop_targets.is_empty() {
+                    if !self.building.lock().unwrap().insert(l.id.clone()) {
+                        if let Some(m) = pending_meta {
+                            self.restore_dirty_meta(&l.id, m);
+                        }
+                        if !pending_paths.is_empty() {
+                            self.mark_dirty(&l.id, pending_paths);
+                        }
+                        outcome.rebuilding_libs.push(l.id.clone());
+                        continue;
+                    }
+                    let sync_res = (|| -> Result<PropSyncDecision, String> {
+                        let overlay = index_overlay(self, l)?;
+                        try_sync_prop_targets_incremental(self, l, &dir, &prop_targets, &overlay)
+                    })();
+                    self.building.lock().unwrap().remove(&l.id);
+                    match sync_res {
+                        Ok(PropSyncDecision::NeedsFullRebuild) => {
+                            if let Some(app) = app {
+                                let _ = enqueue_index_build(app, self, &l.id, false);
+                                outcome.rebuilding_libs.push(l.id.clone());
+                            } else if let Some(m) = pending_meta {
+                                self.restore_dirty_meta(&l.id, m);
+                            }
+                        }
+                        Ok(PropSyncDecision::Synced(_)) | Ok(PropSyncDecision::Empty) => {
+                            clear_props_dirty(&dir);
+                            self.indexes.write().unwrap().remove(&l.id);
+                        }
+                        Err(e) => {
+                            eprintln!("failed to sync note props for {}: {e}", l.id);
+                            if let Some(m) = pending_meta {
+                                self.restore_dirty_meta(&l.id, m);
+                            }
+                        }
+                    }
+                } else if notes_err {
+                    if let Some(m) = pending_meta {
+                        self.restore_dirty_meta(&l.id, m);
+                    }
+                    if !pending_paths.is_empty() {
+                        self.mark_dirty(&l.id, pending_paths);
+                    }
+                }
+                continue;
+            }
+
+            if l.kind == "folder" {
+                let Ok(f) = self.folder(l) else { continue };
+                let has_meta = self.dirty_meta.lock().unwrap().contains_key(&l.id);
+                let has_paths = self
+                    .dirty
+                    .lock()
+                    .unwrap()
+                    .get(&l.id)
+                    .is_some_and(|s| !s.is_empty());
+                let first_check = mode == DirtySyncMode::BeforeSearch
+                    && self
+                        .checked_folder_indexes
+                        .lock()
+                        .unwrap()
+                        .insert(l.id.clone());
+                if !has_meta && !has_paths && !first_check {
+                    continue;
+                }
+                if mode == DirtySyncMode::Background {
+                    if let Some(app) = app {
+                        if enqueue_index_build(app, self, &l.id, true).is_ok() {
+                            outcome.rebuilding_libs.push(l.id.clone());
+                        }
+                    }
+                    continue;
+                }
+                // BeforeSearch: analyze delta size; <= 200 sync inline, > 200 enqueue full rebuild.
+                let paths = self.dirty.lock().unwrap().remove(&l.id).unwrap_or_default();
+                let pending_meta = self.dirty_meta.lock().unwrap().remove(&l.id);
+                let mut needs_bg_rebuild = false;
+                let result = (|| -> Result<(), String> {
+                    let indexed = load_folder_snapshot(&dir);
+                    if indexed.is_none() && paths.is_empty() && pending_meta.is_none() {
+                        return Ok(()); // no baseline to compare; startup/manual check handles this
+                    }
+                    if indexed.is_none() && (pending_meta.is_some() || paths.len() > INCREMENTAL_INDEX_MAX_CHANGES) {
+                        if app.is_some() {
+                            needs_bg_rebuild = true;
+                            return Ok(());
+                        }
+                    }
+                    let overlay = index_overlay(self, l)?;
+                    let all = f.files();
+                    let mut changed = paths.clone();
+                    let (version, folder_snap) = if let Some(old) = indexed {
+                        let version = f.fingerprint(&all);
+                        let snap = folder_snapshot_map(&f, &all, &overlay);
+                        let delta = FolderDelta::between(&old, &snap);
+                        changed.extend(
+                            delta
+                                .added
+                                .iter()
+                                .chain(&delta.modified)
+                                .chain(&delta.metadata)
+                                .chain(&delta.removed)
+                                .map(|rel| (*rel).to_owned()),
+                        );
+                        if old.files != snap.files || old.metas != snap.metas {
+                            self.titles.write().unwrap().remove(&l.id);
+                        }
+                        if changed.is_empty() {
+                            return Ok(());
+                        }
+                        (Some(version), Some(snap))
+                    } else {
+                        (None, None)
+                    };
+                    if changed.len() > INCREMENTAL_INDEX_MAX_CHANGES && app.is_some() {
+                        needs_bg_rebuild = true;
                         return Ok(());
                     }
-                    (Some(version), Some(snap))
-                } else {
-                    // An older index has no baseline for external changes.
-                    // Let the folder check still detect that it needs a rebuild.
-                    (None, None)
-                };
-                let files: Vec<_> = all
-                    .into_iter()
-                    .filter(|file| changed.remove(&file.rel))
-                    .collect();
-                let removed: Vec<_> = changed.into_iter().collect();
-                sync_folder_documents(
-                    &dir,
-                    &f,
-                    &files,
-                    removed,
-                    version.as_deref(),
-                    &overlay,
-                )?;
-                if let Some(snap) = folder_snap {
-                    save_folder_snapshot(&dir, &snap);
+                    if !self.building.lock().unwrap().insert(l.id.clone()) {
+                        return Err("build already running".into());
+                    }
+                    let files: Vec<_> = all
+                        .into_iter()
+                        .filter(|file| changed.remove(&file.rel))
+                        .collect();
+                    let removed: Vec<_> = changed.into_iter().collect();
+                    let sync_res = sync_folder_documents(
+                        &dir,
+                        &f,
+                        &files,
+                        removed,
+                        version.as_deref(),
+                        &overlay,
+                    );
+                    if sync_res.is_ok() {
+                        if let Some(snap) = folder_snap {
+                            save_folder_snapshot(&dir, &snap);
+                        }
+                        self.indexes.write().unwrap().remove(&l.id);
+                    }
+                    self.building.lock().unwrap().remove(&l.id);
+                    sync_res.map(|_| ())
+                })();
+                if needs_bg_rebuild {
+                    if let Some(app) = app {
+                        if enqueue_index_build(app, self, &l.id, false).is_ok() {
+                            outcome.rebuilding_libs.push(l.id.clone());
+                        }
+                    }
+                } else if result.is_err() {
+                    if !paths.is_empty() {
+                        self.mark_dirty(&l.id, paths);
+                    }
+                    if let Some(m) = pending_meta {
+                        self.restore_dirty_meta(&l.id, m);
+                    }
+                    if first_check {
+                        self.checked_folder_indexes.lock().unwrap().remove(&l.id);
+                    }
                 }
-                self.indexes.write().unwrap().remove(&l.id); // opened again with the new documents
-                Ok(())
+                continue;
+            }
+
+            // Non-folder libraries (cbeta / html / zim): check pending property targets.
+            let disk_props = load_props_dirty(&dir);
+            let has_mem_props = self
+                .dirty_meta
+                .lock()
+                .unwrap()
+                .get(&l.id)
+                .is_some_and(|e| !e.prop_targets.is_empty());
+            if !has_mem_props && disk_props.is_empty() {
+                continue;
+            }
+            if mode == DirtySyncMode::Background {
+                if let Some(app) = app {
+                    if enqueue_index_build(app, self, &l.id, true).is_ok() {
+                        outcome.rebuilding_libs.push(l.id.clone());
+                    }
+                }
+                continue;
+            }
+            let pending_meta = self.dirty_meta.lock().unwrap().remove(&l.id);
+            let targets = merge_prop_targets(
+                pending_meta.as_ref().map_or(&[][..], |m| &m.prop_targets),
+                disk_props,
+            );
+            if !self.building.lock().unwrap().insert(l.id.clone()) {
+                if let Some(m) = pending_meta {
+                    self.restore_dirty_meta(&l.id, m);
+                }
+                outcome.rebuilding_libs.push(l.id.clone());
+                continue;
+            }
+            let sync_res = (|| -> Result<PropSyncDecision, String> {
+                let overlay = index_overlay(self, l)?;
+                try_sync_prop_targets_incremental(self, l, &dir, &targets, &overlay)
             })();
-            if result.is_err() {
-                self.mark_dirty(&l.id, paths); // try again at the next search
-                if first_check {
-                    self.checked_folder_indexes.lock().unwrap().remove(&l.id);
+            self.building.lock().unwrap().remove(&l.id);
+            match sync_res {
+                Ok(PropSyncDecision::NeedsFullRebuild) => {
+                    if let Some(app) = app {
+                        if enqueue_index_build(app, self, &l.id, false).is_ok() {
+                            outcome.rebuilding_libs.push(l.id.clone());
+                        }
+                    } else if let Some(m) = pending_meta {
+                        self.restore_dirty_meta(&l.id, m);
+                    }
+                }
+                Ok(PropSyncDecision::Synced(_)) | Ok(PropSyncDecision::Empty) => {
+                    clear_props_dirty(&dir);
+                    self.indexes.write().unwrap().remove(&l.id);
+                }
+                Err(e) => {
+                    eprintln!("failed to sync property index for {}: {e}", l.id);
+                    if let Some(m) = pending_meta {
+                        self.restore_dirty_meta(&l.id, m);
+                    }
                 }
             }
         }
-        notes_synced
+        outcome
     }
+}
+
+/// Called periodically by the background timer thread in `main.rs`.
+pub fn poll_due_dirty_indexes(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let due = state.due_dirty_libraries(Instant::now());
+    if due.is_empty() {
+        return;
+    }
+    state.reconcile_dirty_libraries(Some(app), &due, DirtySyncMode::Background);
+}
+
+impl AppState {
 
     pub(super) fn sync_notes_index(&self, lib: &Library, dir: &Path) -> Result<bool, String> {
         let store = self.notes(lib)?;
@@ -581,23 +1097,49 @@ pub struct FolderChangeDto {
     outdated: bool,
 }
 
-/// Check all indexed local folder libraries for external file changes (add/modify/delete or `.meta.json`).
-/// Returns libraries whose current disk fingerprint differs from their index's `data_version`,
-/// along with counts of added, modified, and removed documents when a previous snapshot is available.
+/// Check all indexed local folder libraries for external file changes (add/modify/delete or `.meta.json`),
+/// and non-folder libraries with persisted `props-dirty.json` from a previous session.
+///
+/// When `mark_dirty_only` is `true` (window focus):
+/// - Performs immediate node ID alignment (`assign_folder_node_ids_in` / `sync_readonly_virtual_tree`)
+/// - Refreshes title cache (quick search) when changes are detected
+/// - Marks the library dirty for deferred indexing without flushing or triggering an immediate rebuild.
+///
+/// When `mark_dirty_only` is `false` or omitted (startup):
+/// - Returns all libraries that need immediate startup indexing (folder changes, outdated snapshots,
+///   or persisted `props-dirty.json`).
 #[tauri::command]
-pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>, String> {
+pub async fn check_folder_changes(
+    mark_dirty_only: Option<bool>,
+    app: AppHandle,
+) -> Result<Vec<FolderChangeDto>, String> {
+    let dirty_only = mark_dirty_only.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let libs: Vec<Library> = state
-            .libraries
-            .read()
-            .unwrap()
-            .iter()
-            .filter(|l| l.kind == "folder")
-            .cloned()
-            .collect();
+        let all_libs: Vec<Library> = state.libraries.read().unwrap().clone();
         let mut changed = Vec::new();
-        for l in libs {
+        for l in all_libs {
+            if l.kind != "folder" {
+                if !dirty_only {
+                    let dir = state.index_dir(&l.id);
+                    if dir.join("smart-library-index.json").exists()
+                        && !load_props_dirty(&dir).is_empty()
+                        && !state.building.lock().unwrap().contains(&l.id)
+                        && !state.index_queue.lock().unwrap().contains(&l.id)
+                    {
+                        changed.push(FolderChangeDto {
+                            lib: l.id,
+                            title: l.title,
+                            added: 0,
+                            modified: 1,
+                            removed: 0,
+                            has_snapshot: true,
+                            outdated: false,
+                        });
+                    }
+                }
+                continue;
+            }
             state.retry_pending_migration_if_needed(&l);
             if state.building.lock().unwrap().contains(&l.id)
                 || state.index_queue.lock().unwrap().contains(&l.id)
@@ -646,8 +1188,6 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
                 // (adopts any `.meta.json` IDs and rekeys personal DBs if needed).
                 let _ = state.sync_readonly_virtual_tree(&l);
             }
-            // Flush any pending in-app edits before comparing with the index
-            state.flush_dirty(std::slice::from_ref(&l));
             let cur_ver = f.fingerprint(&files);
             let indexed_ver = SearchIndex::data_version(&dir);
             let overlay = index_overlay(state.inner(), &l)?;
@@ -674,6 +1214,9 @@ pub async fn check_folder_changes(app: AppHandle) -> Result<Vec<FolderChangeDto>
                     None => (0, 0, 0, false),
                 };
                 state.titles.write().unwrap().remove(&l.id);
+                if dirty_only {
+                    state.mark_lib_dirty(&l.id);
+                }
                 changed.push(FolderChangeDto {
                     lib: l.id,
                     title: l.title,
@@ -758,22 +1301,16 @@ fn emit_index_queue(app: &AppHandle, state: &AppState) {
     let _ = app.emit("index-queue", ids);
 }
 
-/// Enqueue a library into the global full-text index service.
-/// Emits `index-queue` (waiting lib IDs), `index-progress` {lib, done, total},
-/// and finally `index-done` {lib, ok, message}.
-/// When `incremental` is true for a folder library that already has an index and snapshot,
-/// updates only the added/modified/removed documents if the change count is within
-/// `INCREMENTAL_INDEX_MAX_CHANGES`, otherwise falls back to a full rebuild.
-#[tauri::command]
-pub async fn build_index(
-    lib: String,
-    incremental: Option<bool>,
-    app: AppHandle,
-    state: State<'_, AppState>,
+/// Enqueue a library into the global full-text index service (shared by Tauri commands,
+/// background dirty timer, and search-triggered rebuilds).
+pub(crate) fn enqueue_index_build(
+    app: &AppHandle,
+    state: &AppState,
+    lib: &str,
+    incremental: bool,
 ) -> Result<(), String> {
     // Validate library exists before enqueueing.
-    let canonical = state.library(&lib)?.id;
-    let inc = incremental.unwrap_or(false);
+    let canonical = state.library(lib)?.id;
     let spawn_worker = {
         let mut q = state.index_queue.lock().unwrap();
         if q.running.as_deref() == Some(canonical.as_str())
@@ -782,14 +1319,14 @@ pub async fn build_index(
             return Ok(());
         }
         if let Some(existing) = q.queued.iter_mut().find(|j| j.lib == canonical) {
-            if !inc {
+            if !incremental {
                 existing.incremental = false;
             }
             false
         } else {
             q.queued.push_back(IndexJob {
                 lib: canonical,
-                incremental: inc,
+                incremental,
             });
             if !q.worker_active {
                 q.worker_active = true;
@@ -799,11 +1336,28 @@ pub async fn build_index(
             }
         }
     };
-    emit_index_queue(&app, &state);
+    emit_index_queue(app, state);
     if spawn_worker {
-        std::thread::spawn(move || run_index_queue_worker(app));
+        let app_cloned = app.clone();
+        std::thread::spawn(move || run_index_queue_worker(app_cloned));
     }
     Ok(())
+}
+
+/// Enqueue a library into the global full-text index service.
+/// Emits `index-queue` (waiting lib IDs), `index-progress` {lib, done, total},
+/// and finally `index-done` {lib, ok, message}.
+/// When `incremental` is true for a library that already has an index,
+/// updates only the changed documents if the change count is within
+/// `INCREMENTAL_INDEX_MAX_CHANGES`, otherwise falls back to a full rebuild.
+#[tauri::command]
+pub async fn build_index(
+    lib: String,
+    incremental: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    enqueue_index_build(&app, &state, &lib, incremental.unwrap_or(false))
 }
 
 fn run_index_queue_worker(app: AppHandle) {
@@ -847,9 +1401,9 @@ fn execute_index_build(app: &AppHandle, lib_id: &str, incremental: bool) {
         let source = IndexSource::open(&state, &l)?;
         let zim_stamp = if matches!(&source, IndexSource::Zim(_)) { zim_version(&l.source)? } else { String::new() };
         let overlay = index_overlay(&state, &l)?;
-        Ok((source, zim_stamp, overlay, l.title, l.writable))
+        Ok((l, source, zim_stamp, overlay))
     })();
-    let (source, zim_stamp, overlay, lib_title, lib_writable) = match setup {
+    let (lib_meta, source, zim_stamp, overlay) = match setup {
         Ok(setup) => setup,
         Err(e) => {
             state.building.lock().unwrap().remove(&lib);
@@ -866,10 +1420,17 @@ fn execute_index_build(app: &AppHandle, lib_id: &str, incremental: bool) {
             return;
         }
     };
+    let lib_title = lib_meta.title.clone();
+    let lib_writable = lib_meta.writable;
     state.titles.write().unwrap().remove(&lib);
     let dir = state.index_dir(&lib);
     let try_incremental = incremental && !dir.join("rebuild-required").exists();
     let pending = state.dirty.lock().unwrap().remove(&lib).unwrap_or_default();
+    let pending_meta = state.dirty_meta.lock().unwrap().remove(&lib);
+    let pending_prop_targets = merge_prop_targets(
+        pending_meta.as_ref().map_or(&[][..], |m| &m.prop_targets),
+        load_props_dirty(&dir),
+    );
     // drop the open index before deleting or updating its files
     state.indexes.write().unwrap().remove(&lib);
     let _ = app.emit(
@@ -917,86 +1478,125 @@ fn execute_index_build(app: &AppHandle, lib_id: &str, incremental: bool) {
                     },
                 );
             };
-            if try_incremental {
+            if try_incremental && dir.join("smart-library-index.json").exists() {
                 if let IndexSource::Folder(f) = &source {
-                    if dir.join("smart-library-index.json").exists() {
-                        if let Some(old_snap) = load_folder_snapshot(&dir) {
-                            let files = f.files();
-                            let cur_snap = folder_snapshot_map(f, &files, &overlay);
-                            let cur_ver = f.fingerprint(&files);
-                            let mut delta = FolderDelta::between(&old_snap, &cur_snap);
-                            let changed_files: Vec<_> = files
-                                .iter()
-                                .filter(|file| {
-                                    let path = file.rel.as_str();
-                                    if delta.added.contains(path)
-                                        || delta.modified.contains(path)
-                                        || delta.metadata.contains(path)
-                                    {
-                                        true
-                                    } else if pending.contains(path) {
-                                        delta.modified.insert(path);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                })
-                                .cloned()
-                                .collect();
-                            let added_count = delta.added.len();
-                            let modified_count = delta.modified.len();
-                            let meta_affected_count = delta.metadata.len();
-                            let removed: Vec<_> =
-                                delta.removed.into_iter().map(str::to_owned).collect();
-                            let total_changes = changed_files.len() + removed.len();
-                            if total_changes == 0 {
-                                if SearchIndex::data_version(&dir).as_deref()
-                                    == Some(cur_ver.as_str())
+                    if let Some(old_snap) = load_folder_snapshot(&dir) {
+                        let files = f.files();
+                        let cur_snap = folder_snapshot_map(f, &files, &overlay);
+                        let cur_ver = f.fingerprint(&files);
+                        let mut delta = FolderDelta::between(&old_snap, &cur_snap);
+                        let changed_files: Vec<_> = files
+                            .iter()
+                            .filter(|file| {
+                                let path = file.rel.as_str();
+                                if delta.added.contains(path)
+                                    || delta.modified.contains(path)
+                                    || delta.metadata.contains(path)
                                 {
-                                    save_folder_snapshot(&dir, &cur_snap);
-                                    return Ok("索引已是最新".into());
+                                    true
+                                } else if pending.contains(path) {
+                                    delta.modified.insert(path);
+                                    true
+                                } else {
+                                    false
                                 }
-                                // Fingerprint changed with no affected files; fall through to full rebuild.
-                            } else if total_changes <= INCREMENTAL_INDEX_MAX_CHANGES {
-                                emit_stage("增量更新…");
-                                let start = std::time::Instant::now();
-                                let removed_count = removed.len();
-                                if sync_folder_documents(
-                                    &dir,
-                                    f,
-                                    &changed_files,
-                                    removed,
-                                    Some(&cur_ver),
-                                    &overlay,
-                                )
-                                .is_ok()
-                                {
-                                    emit_stage("保存快照…");
-                                    save_folder_snapshot(&dir, &cur_snap);
-                                    progress(total_changes, total_changes);
-                                    let mut parts = Vec::new();
-                                    if added_count > 0 {
-                                        parts.push(format!("新增 {} 篇", added_count));
-                                    }
-                                    if modified_count > 0 {
-                                        parts.push(format!("修改 {} 篇", modified_count));
-                                    }
-                                    if meta_affected_count > 0 {
-                                        parts
-                                            .push(format!("元数据更新 {} 篇", meta_affected_count));
-                                    }
-                                    if removed_count > 0 {
-                                        parts.push(format!("删除 {} 篇", removed_count));
-                                    }
-                                    return Ok(format!(
-                                        "已增量更新索引（{}），用时 {:.1} 秒",
-                                        parts.join("、"),
-                                        start.elapsed().as_secs_f64()
-                                    ));
+                            })
+                            .cloned()
+                            .collect();
+                        let added_count = delta.added.len();
+                        let modified_count = delta.modified.len();
+                        let meta_affected_count = delta.metadata.len();
+                        let removed: Vec<_> =
+                            delta.removed.into_iter().map(str::to_owned).collect();
+                        let total_changes = changed_files.len() + removed.len();
+                        if total_changes == 0 {
+                            if SearchIndex::data_version(&dir).as_deref()
+                                == Some(cur_ver.as_str())
+                            {
+                                save_folder_snapshot(&dir, &cur_snap);
+                                return Ok("索引已是最新".into());
+                            }
+                            // Fingerprint changed with no affected files; fall through to full rebuild.
+                        } else if total_changes <= INCREMENTAL_INDEX_MAX_CHANGES {
+                            emit_stage("增量更新…");
+                            let start = std::time::Instant::now();
+                            let removed_count = removed.len();
+                            if sync_folder_documents(
+                                &dir,
+                                f,
+                                &changed_files,
+                                removed,
+                                Some(&cur_ver),
+                                &overlay,
+                            )
+                            .is_ok()
+                            {
+                                emit_stage("保存快照…");
+                                save_folder_snapshot(&dir, &cur_snap);
+                                progress(total_changes, total_changes);
+                                let mut parts = Vec::new();
+                                if added_count > 0 {
+                                    parts.push(format!("新增 {} 篇", added_count));
                                 }
-                                // Incremental sync failed (e.g. old index version); fall through to full rebuild.
+                                if modified_count > 0 {
+                                    parts.push(format!("修改 {} 篇", modified_count));
+                                }
+                                if meta_affected_count > 0 {
+                                    parts.push(format!("元数据更新 {} 篇", meta_affected_count));
+                                }
+                                if removed_count > 0 {
+                                    parts.push(format!("删除 {} 篇", removed_count));
+                                }
+                                return Ok(format!(
+                                    "已增量更新索引（{}），用时 {:.1} 秒",
+                                    parts.join("、"),
+                                    start.elapsed().as_secs_f64()
+                                ));
+                            }
+                            // Incremental sync failed (e.g. old index version); fall through to full rebuild.
+                        }
+                    }
+                } else {
+                    // Non-folder & notes libraries: incremental journal/property sync if <= 200.
+                    let mut notes_synced = false;
+                    if matches!(&source, IndexSource::Notes(_)) {
+                        emit_stage("增量更新…");
+                        if let Ok(synced) = state.sync_notes_index(&lib_meta, &dir) {
+                            notes_synced = synced;
+                        }
+                    }
+                    if !pending_prop_targets.is_empty() {
+                        emit_stage("增量更新属性…");
+                        let start = std::time::Instant::now();
+                        match try_sync_prop_targets_incremental(
+                            &state,
+                            &lib_meta,
+                            &dir,
+                            &pending_prop_targets,
+                            &overlay,
+                        ) {
+                            Ok(PropSyncDecision::Synced(n)) => {
+                                clear_props_dirty(&dir);
+                                progress(n.max(1), n.max(1));
+                                return Ok(format!(
+                                    "已增量更新索引（属性更新 {} 篇），用时 {:.1} 秒",
+                                    n,
+                                    start.elapsed().as_secs_f64()
+                                ));
+                            }
+                            Ok(PropSyncDecision::Empty) => {
+                                clear_props_dirty(&dir);
+                                return Ok("索引已是最新".into());
+                            }
+                            Ok(PropSyncDecision::NeedsFullRebuild) | Err(_) => {
+                                // Fall through to full rebuild.
                             }
                         }
+                    } else if notes_synced {
+                        let _ = app.emit("note-index-synced", ());
+                        return Ok("已增量更新笔记索引".into());
+                    } else if matches!(&source, IndexSource::Notes(_)) {
+                        return Ok("索引已是最新".into());
                     }
                 }
             }
@@ -1122,8 +1722,15 @@ fn execute_index_build(app: &AppHandle, lib_id: &str, incremental: bool) {
             ))
         })();
         let state = app.state::<AppState>();
-        if result.is_err() && !pending.is_empty() {
-            state.mark_dirty(&lib, pending);
+        if result.is_err() {
+            if !pending.is_empty() {
+                state.mark_dirty(&lib, pending);
+            }
+            if let Some(m) = pending_meta {
+                state.restore_dirty_meta(&lib, m);
+            }
+        } else {
+            clear_props_dirty(&dir);
         }
         state.building.lock().unwrap().remove(&lib);
         if result.is_ok() {
@@ -1183,7 +1790,8 @@ fn touched_meta_dirs_for_path(f: &FolderLibrary, prop_path: &str) -> Vec<String>
     dirs
 }
 
-/// documents they apply to (in the background; `index-done` tells when).
+/// Save the properties (and optional aliases) of a node, invalidate title/quick-search
+/// caches immediately, and mark the library dirty for deferred full-text indexing.
 #[tauri::command]
 pub async fn props_set(
     lib: String,
@@ -1195,23 +1803,6 @@ pub async fn props_set(
     state: State<'_, AppState>,
 ) -> Result<PropsSaved, String> {
     let l = state.library(&lib)?;
-    // Capture `.meta.json` stamps BEFORE writing so we only advance a directory's
-    // snapshot stamp when no earlier unindexed external edit existed on that file.
-    let pre_meta_stamps: HashMap<String, Option<(u64, u64)>> = if l.kind == "folder" && l.writable {
-        if let Ok(f) = state.folder(&l) {
-            touched_meta_dirs_for_path(&f, &path)
-                .into_iter()
-                .map(|d| {
-                    let st = meta_file_stamp(&f.root, &d);
-                    (d, st)
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        }
-    } else {
-        HashMap::new()
-    };
     let prop_nid = state
         .resolve_to_node_id(&l.id, book_id.as_deref(), &path)
         .unwrap_or_default();
@@ -1236,6 +1827,7 @@ pub async fn props_set(
     } else {
         state.props.set(&l.id, book_id.as_deref(), &path, &dims)?;
     }
+    let aliases_changed = aliases.is_some();
     if let Some(names) = aliases {
         if l.kind == "folder" {
             let f = state.folder(&l)?;
@@ -1268,183 +1860,19 @@ pub async fn props_set(
                 .props
                 .set_aliases(&l.id, book_id.as_deref(), &path, &names)?;
         }
-        state.titles.write().unwrap().remove(&lib); // the quick search reads them again
-        // open documents resolve 《…》 against the title list; make them look again
+    }
+    // Keep quick search (`TitleIndex`) immediately up to date after property/alias edits.
+    state.titles.write().unwrap().remove(&lib);
+    if aliases_changed {
+        // Open documents resolve 《…》 against the title list; make them look again.
         let _ = app.emit("titles-invalidated", &lib);
     }
     state.sidecar_sync(&lib);
     let dir = state.index_dir(&lib);
-    if !dir.join("smart-library-index.json").exists() {
-        return Ok(PropsSaved { updating: 0 });
+    if dir.join("smart-library-index.json").exists() {
+        state.mark_props_dirty(&l, book_id, path);
     }
-    if state.building.lock().unwrap().contains(&lib) {
-        // a rebuild is running: it may have read the old properties
-        return Err("正在建立索引：属性已保存，索引完成后请再保存一次或重建索引".into());
-    }
-    // the documents the properties apply to
-    enum Job {
-        Cbeta(Arc<Bookcase>, Option<HashSet<String>>),
-        Html(Arc<Bookcase>, Arc<HtmlTree>, Option<HashSet<String>>),
-        Folder(Arc<FolderLibrary>, Vec<folder::FolderFile>, String, HashMap<String, Option<(u64, u64)>>),
-        Notes(Arc<NotesStore>, Option<HashSet<i64>>),
-        Zim(Arc<Mutex<smart_library_core::zim::Zim>>, Vec<usize>),
-    }
-    let job = match IndexSource::open(&state, &l)? {
-        IndexSource::Cbeta(bc) => Job::Cbeta(
-            bc,
-            if path.starts_with("@nav/") {
-                Some(nav_targets(&state, &l, &path)?)
-            } else if let Some(b) = &book_id {
-                Some(nav_document_targets(&state, &l, b)?)
-            } else {
-                None
-            },
-        ),
-        IndexSource::Html(bc, tree) => Job::Html(
-            bc,
-            tree,
-            if path.is_empty() {
-                None
-            } else if path.starts_with("@nav/") {
-                Some(nav_targets(&state, &l, &path)?)
-            } else {
-                Some(nav_document_targets(&state, &l, &path)?)
-            },
-        ),
-        IndexSource::Folder(f) => {
-            let files: Vec<_> = f
-                .files()
-                .into_iter()
-                .filter(|file| file_at_path(&file.rel, &path))
-                .collect();
-            Job::Folder(f, files, path.clone(), pre_meta_stamps)
-        }
-        IndexSource::Notes(store) => {
-            let ids = if path.is_empty() {
-                None
-            } else {
-                Some(store.descendants(note_id(&path)?)?.into_iter().collect())
-            };
-            Job::Notes(store, ids)
-        }
-        IndexSource::Zim(z) => {
-            let jobs = {
-                let locked = z.lock().unwrap();
-                if path.is_empty() {
-                    locked.article_jobs()
-                } else {
-                    vec![locked.entry_index(&path).ok_or("ZIM 文章不存在")?]
-                }
-            };
-            Job::Zim(z, jobs)
-        }
-    };
-    let overlay = index_overlay(&state, &l)?;
-    let lib_title = l.title.clone();
-    state.building.lock().unwrap().insert(lib.clone());
-    state.indexes.write().unwrap().remove(&lib);
-    std::thread::spawn(move || {
-        let result = (|| -> Result<usize, String> {
-            use smart_library_core::search::update_docs;
-            match &job {
-                Job::Cbeta(bc, books) => update_docs(
-                    &dir,
-                    smart_library_core::library::cbeta_docs(bc, books.as_ref()).1,
-                    &overlay,
-                ),
-                Job::Html(bc, t, paths) => {
-                    update_docs(&dir, t.docs(bc, paths.as_ref()).1, &overlay)
-                }
-                Job::Folder(f, files, prop_path, pre_meta_stamps) => {
-                    let docs = f.docs_with_properties(files, Some(&overlay), |_| {});
-                    let all_files = f.files();
-                    let cur_snap = folder_snapshot_map(f, &all_files, &overlay);
-                    let mut new_ver: Option<String> = None;
-                    let mut next_snap: Option<FolderSnapshot> = None;
-                    if let Some(mut snap) = load_folder_snapshot(&dir) {
-                        let cur_props = overlay.folder_properties();
-                        if prop_path.is_empty() {
-                            snap.properties = Some(cur_props);
-                        } else if let Some(props) = snap.properties.as_mut() {
-                            if let Some(d) = cur_props.get(prop_path) {
-                                props.insert(prop_path.clone(), d.clone());
-                            } else {
-                                props.remove(prop_path);
-                            }
-                        }
-                        for meta_dir in touched_meta_dirs_for_path(f, prop_path) {
-                            let prev_disk = pre_meta_stamps.get(&meta_dir).copied().flatten();
-                            let prev_snap = snap.metas.get(&meta_dir).copied();
-                            // Only advance this directory's `.meta.json` stamp when it matched
-                            // the snapshot before our write (i.e. no prior unindexed external edit).
-                            if prev_disk == prev_snap {
-                                if let Some(&stamp) = cur_snap.metas.get(&meta_dir) {
-                                    snap.metas.insert(meta_dir, stamp);
-                                } else {
-                                    snap.metas.remove(&meta_dir);
-                                }
-                            }
-                        }
-                        if FolderDelta::between(&snap, &cur_snap).is_empty()
-                            && changed_meta_dirs(&snap, &cur_snap).is_empty()
-                        {
-                            new_ver = Some(f.fingerprint(&all_files));
-                        }
-                        next_snap = Some(snap);
-                    }
-                    let n = smart_library_core::search::sync_docs(
-                        &dir,
-                        docs,
-                        &[],
-                        new_ver.as_deref(),
-                        &props::Overlay::default(),
-                    )?;
-                    if let Some(snap) = next_snap {
-                        save_folder_snapshot(&dir, &snap);
-                    }
-                    Ok(n)
-                }
-                Job::Notes(store, ids) => {
-                    let rows: Vec<_> = store
-                        .rows()?
-                        .into_iter()
-                        .filter(|r| ids.as_ref().is_none_or(|ids| ids.contains(&r.id)))
-                        .collect();
-                    update_docs(
-                        &dir,
-                        notes::docs(&rows, &lib_title).into_iter().map(Ok),
-                        &overlay,
-                    )
-                }
-                Job::Zim(z, jobs) => {
-                    let mut z = z.lock().unwrap();
-                    update_docs(&dir, jobs.iter().map(|&i| z.index_doc(i)), &overlay)
-                }
-            }
-        })();
-        let state = app.state::<AppState>();
-        state.building.lock().unwrap().remove(&lib);
-        if result.is_ok() {
-            flush_pending_prop_index_sync(&state, &lib);
-        }
-        state.indexes.write().unwrap().remove(&lib); // opened again with the new documents
-        let done = match result {
-            Ok(n) => IndexDoneDto {
-                lib: lib.clone(),
-                ok: true,
-                message: format!("属性已更新到索引（{} 篇）", n),
-                issues: index_issue_count(&state.index_dir(&lib)),
-            },
-            Err(e) => IndexDoneDto {
-                lib: lib.clone(),
-                ok: false,
-                message: format!("更新索引失败：{}，可以重建索引", e),
-                issues: 0,
-            },
-        };
-        let _ = app.emit("index-done", done);
-    });
-    Ok(PropsSaved { updating: 1 })
+    Ok(PropsSaved { updating: 0 })
 }
 
 pub(super) fn capture_meta_stamps_for_path(
@@ -1786,6 +2214,141 @@ mod lost_id_tests {
         assert!(f.stored_node_id("专题").is_some(), "the folder's own ID comes back too");
         // the next pass has nothing left to write
         assert!(!super::super::assign_folder_node_ids(&state, &lib));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod deferred_dirty_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn dirty_entry_idle_and_max_wait_thresholds() {
+        let t0 = Instant::now();
+        let mut entry = DirtyEntry::new(t0);
+        // Right after marking dirty: not due
+        assert!(!entry.is_due(t0));
+        assert!(!entry.is_due(t0 + Duration::from_secs(DIRTY_IDLE_SECS - 1)));
+
+        // Continuous edit at t0 + 2 min pushes back last_dirty_at
+        entry.last_dirty_at = t0 + Duration::from_secs(120);
+        assert!(!entry.is_due(t0 + Duration::from_secs(DIRTY_IDLE_SECS)));
+
+        // Once idle >= DIRTY_IDLE_SECS after last edit: due
+        assert!(entry.is_due(entry.last_dirty_at + Duration::from_secs(DIRTY_IDLE_SECS)));
+
+        // Even with continuous edits right up to max wait, hitting DIRTY_MAX_WAIT_SECS triggers due
+        entry.last_dirty_at = t0 + Duration::from_secs(DIRTY_MAX_WAIT_SECS - 5);
+        assert!(!entry.is_due(t0 + Duration::from_secs(DIRTY_MAX_WAIT_SECS - 1)));
+        assert!(entry.is_due(t0 + Duration::from_secs(DIRTY_MAX_WAIT_SECS)));
+    }
+
+    #[test]
+    fn folder_props_dirty_defers_while_building_and_syncs_before_search() {
+        let tmp = std::env::temp_dir().join(format!("sl_deferred_props_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "妙法莲华经正文").unwrap();
+
+        let lib = Library {
+            id: "folder-deferred-props".into(),
+            kind: "folder".into(),
+            title: "延迟属性索引".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: true,
+            ..Default::default()
+        };
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        state.libraries.write().unwrap().push(lib.clone());
+        let f = state.folder(&lib).unwrap();
+        let files = f.files();
+        let dir = state.index_dir(&lib.id);
+        let overlay = index_overlay(&state, &lib).unwrap();
+        smart_library_core::search::build_index(
+            &dir,
+            serde_json::json!({"data_version": f.fingerprint(&files)}),
+            files.len(),
+            f.docs_with_properties(&files, Some(&overlay), |_| {}),
+            &props::Overlay::default(),
+            |_, _| {},
+        )
+        .unwrap();
+        save_folder_snapshot(&dir, &folder_snapshot_map(&f, &files, &overlay));
+
+        // Simulate an active index build while user saves new properties
+        state.building.lock().unwrap().insert(lib.id.clone());
+        let mut dims = Dims::new();
+        dims.insert("tags".into(), vec!["延迟同步标签".into()]);
+        f.set_dir_meta_dims("a.md", &dims).unwrap();
+        state.mark_props_dirty(&lib, None, "a.md".into());
+
+        // Reconcile while building: must keep dirty_meta intact and report lib as rebuilding
+        let out_busy = state.reconcile_dirty_libraries(
+            None,
+            std::slice::from_ref(&lib),
+            DirtySyncMode::BeforeSearch,
+        );
+        assert_eq!(out_busy.rebuilding_libs, vec![lib.id.clone()]);
+        assert!(state.dirty_meta.lock().unwrap().contains_key(&lib.id));
+
+        // Finish build -> next search reconcile incrementally syncs the tag into the index
+        state.building.lock().unwrap().remove(&lib.id);
+        let out_ready = state.reconcile_dirty_libraries(
+            None,
+            std::slice::from_ref(&lib),
+            DirtySyncMode::BeforeSearch,
+        );
+        assert!(out_ready.rebuilding_libs.is_empty());
+        assert!(!state.dirty_meta.lock().unwrap().contains_key(&lib.id));
+
+        let idx = SearchIndex::open(&dir).unwrap();
+        let res = idx
+            .search(&SearchRequest {
+                query: "莲华".into(),
+                mode: MatchMode::Loose,
+                offset: 0,
+                limit: 10,
+                filters: vec![Filter {
+                    root: "/tags".into(),
+                    values: vec!["延迟同步标签".into()],
+                }],
+                within: None,
+            })
+            .unwrap();
+        assert_eq!(res.total_volumes, 1);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn props_dirty_file_persists_for_non_folder_libraries() {
+        let tmp = std::env::temp_dir().join(format!("sl_props_dirty_disk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        let lib = Library {
+            id: "cbeta-test".into(),
+            kind: "cbeta".into(),
+            title: "CBETA".into(),
+            ..Default::default()
+        };
+        let dir = state.index_dir(&lib.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("smart-library-index.json"), "{}").unwrap();
+
+        state.mark_props_dirty(&lib, Some("T0001".into()), "T0001".into());
+        state.mark_props_dirty(&lib, Some("T0001".into()), "T0001".into()); // deduped
+        let disk = load_props_dirty(&dir);
+        assert_eq!(disk, vec![(Some("T0001".into()), "T0001".into())]);
+
+        clear_props_dirty(&dir);
+        assert!(load_props_dirty(&dir).is_empty());
+
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -676,6 +676,14 @@ pub async fn exec_tool_with_policy(
                         if let Some(arr) = obj.get_mut("libraries").and_then(|x| x.as_array_mut()) {
                             arr.retain(|item| item.get("count").and_then(|c| c.as_u64()).unwrap_or(0) > 0);
                         }
+                        if let Some(arr) = obj.get_mut("updating_libraries").and_then(|x| x.as_array_mut()) {
+                            if !policy.denied_libs.is_empty() {
+                                filter_json_array_by_lib(arr, "id", &policy.denied_libs);
+                            }
+                            if arr.is_empty() {
+                                obj.remove("updating_libraries");
+                            }
+                        }
                     }
                     ok_json(v)
                 }

@@ -378,7 +378,8 @@
     }
     const off = api.onIndexDone((event) => {
       if (catalog === null) refreshWindowCatalog();
-      if (event.ok && (unavailable || error === NO_INDEX || result?.index_unavailable && result.lib === event.lib)) run(1);
+      const wasUpdating = result?.updating_libraries?.some((u) => u.id === event.lib);
+      if (event.ok && (unavailable || error === NO_INDEX || (result?.index_unavailable && result.lib === event.lib) || wasUpdating)) run(1);
     });
     return () => {
       window.removeEventListener("focus", refreshWindowCatalog);
@@ -505,6 +506,12 @@
             <button type="button" onclick={() => onsetup({ type: "index", id: result.lib })}>建立索引</button>
           {/if}
         {:else}
+          {@const updatingLibs = (result.updating_libraries || []).filter((u) => !s.libraryPinned || u.id === result.lib)}
+          {#if updatingLibs.length}
+            <p class="updating-banner" role="status">
+              正在重建索引（{updatingLibs.map((u) => u.title).join("、")}），当前为已有索引结果，完成后将自动刷新…
+            </p>
+          {/if}
           {#if result.lib == null && result.unavailable_libraries.length}
             <p class="muted unsearched">未参与全文搜索：{result.unavailable_libraries.join("、")}</p>
           {/if}
@@ -665,6 +672,11 @@
   .availability { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
   .err { color: var(--hl); white-space: pre-wrap; }
   .unsearched { font-size: 13px; margin: 8px 0; overflow-wrap: anywhere; }
+  .updating-banner {
+    font-size: 13px; margin: 8px 0; padding: 6px 10px; border-radius: 6px;
+    background: var(--accent-soft); border: 1px solid var(--line); color: var(--ink);
+    overflow-wrap: anywhere;
+  }
   .selection-bar {
     position: absolute; z-index: 1; inset-inline: var(--result-gutter); inset-block-end: 10px;
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 10px;

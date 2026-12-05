@@ -896,24 +896,9 @@
     }
     await api.sidecarRefresh().catch(() => {}); // import sidecar properties before comparing with the index
     ongitstatus?.(false); // re-check local uncommitted changes in remote git folders on focus
-    try {
-      const changed = await api.checkFolderChanges();
-      for (const c of changed || []) {
-        const parts = [];
-        if (c.has_snapshot) {
-          if (c.added > 0) parts.push(`新增 ${c.added} 篇`);
-          if (c.modified > 0) parts.push(`修改 ${c.modified} 篇`);
-          if (c.removed > 0) parts.push(`删除 ${c.removed} 篇`);
-        }
-        const detail = parts.length ? `（${parts.join("、")}）` : "";
-        onnotice?.(
-          c.outdated
-            ? `「${c.title}」的索引数据格式已更新，正在重建索引…`
-            : `检测到「${c.title}」外部更新${detail}，正在更新索引…`,
-        );
-        onindex?.(c.lib, true);
-      }
-    } catch {}
+    // On window focus, align node IDs, refresh quick-search title caches, and mark any
+    // externally changed libraries dirty without interrupting the user with an immediate rebuild.
+    await api.checkFolderChanges(true).catch(() => {});
   }
 
   $effect(() => {

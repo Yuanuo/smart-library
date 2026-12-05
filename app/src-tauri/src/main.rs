@@ -153,6 +153,12 @@ fn main() {
             });
             let mcp = mcp_server::init_and_start(app.handle(), &config_dir);
             app.manage(mcp);
+            // Periodically reconcile dirty libraries once idle (>= 3 min) or at max wait (10 min).
+            let dirty_handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(commands::DIRTY_POLL_SECS));
+                commands::poll_due_dirty_indexes(&dirty_handle);
+            });
             // pictures no note has referred to for 24 hours: look every few hours
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {

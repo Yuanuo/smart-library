@@ -136,6 +136,8 @@ pub struct AppState {
     stamps: Mutex<HashMap<String, String>>,
     /// Edited folder paths, per library. SQLite notes keep their own index journal.
     dirty: Mutex<HashMap<String, HashSet<String>>>,
+    /// Per-library dirty timestamps & pending property targets for unified deferred indexing.
+    pub(crate) dirty_meta: Mutex<HashMap<String, index_cmds::DirtyEntry>>,
     /// Folder indexes compared with the source since this process started.
     checked_folder_indexes: Mutex<HashSet<String>>,
     /// the stamp of each read-write folder's `meta.json` as we last wrote or read it
@@ -280,6 +282,7 @@ impl AppState {
             notes: RwLock::new(HashMap::new()),
             stamps: Mutex::new(HashMap::new()),
             dirty: Mutex::new(HashMap::new()),
+            dirty_meta: Mutex::new(HashMap::new()),
             checked_folder_indexes: Mutex::new(HashSet::new()),
             sidecar_seen: Mutex::new(HashMap::new()),
             restored_marks_wins: Mutex::new(restored_marks_wins),
@@ -1436,6 +1439,7 @@ impl AppState {
             self.titles.write().unwrap().remove(&old_id);
             self.indexes.write().unwrap().remove(&old_id);
             self.dirty.lock().unwrap().remove(&old_id);
+            self.dirty_meta.lock().unwrap().remove(&old_id);
             self.checked_folder_indexes.lock().unwrap().remove(&old_id);
             self.sidecar_seen.lock().unwrap().remove(&old_id);
             self.stamps
@@ -5305,11 +5309,20 @@ pub struct LibCountDto {
     count: usize,
 }
 
+#[derive(Serialize, Clone)]
+pub struct UpdatingLibDto {
+    id: String,
+    title: String,
+}
+
 #[derive(Serialize)]
 pub struct SearchDto {
     /// Hit counts of indexed libraries, plus the selected library if its index is unavailable.
     libraries: Vec<LibCountDto>,
     unavailable_libraries: Vec<String>,
+    /// Libraries currently rebuilding/updating their index in the background;
+    /// the frontend shows a non-blocking banner and auto-refreshes when done.
+    updating_libraries: Vec<UpdatingLibDto>,
     /// The library whose results follow, or None for a merged page.
     lib: Option<String>,
     index_unavailable: bool,
@@ -5503,10 +5516,25 @@ pub async fn search(
         .collect();
 
     let libs = state.libraries.read().unwrap().clone();
-    // notes edited since the last search join the index now
-    if state.flush_dirty(&libs) {
+    // Reconcile any dirty libraries before searching: small changes (<= 200) sync
+    // synchronously; large changes (> 200) enqueue a background full rebuild and
+    // report in `updating_libraries` so the UI auto-refreshes when done.
+    let reconcile = state.reconcile_dirty_libraries(Some(&app), &libs, index_cmds::DirtySyncMode::BeforeSearch);
+    if reconcile.notes_synced {
         let _ = app.emit("note-index-synced", ());
     }
+    let updating_libraries: Vec<UpdatingLibDto> = reconcile
+        .rebuilding_libs
+        .iter()
+        .filter_map(|id| {
+            libs.iter()
+                .find(|l| &l.id == id)
+                .map(|l| UpdatingLibDto {
+                    id: l.id.clone(),
+                    title: l.title.clone(),
+                })
+        })
+        .collect();
     let mut indexed = Vec::new();
     let mut unavailable_libraries = Vec::new();
     for l in &libs {
@@ -5542,6 +5570,7 @@ pub async fn search(
             return Ok(SearchDto {
                 libraries: counts,
                 unavailable_libraries,
+                updating_libraries,
                 lib: Some(library.id.clone()),
                 index_unavailable: true,
                 kind: library.kind.clone(),
@@ -5587,6 +5616,7 @@ pub async fn search(
         return Ok(SearchDto {
             libraries: counts,
             unavailable_libraries,
+            updating_libraries,
             lib: None,
             index_unavailable: false,
             kind: String::new(),
@@ -5632,6 +5662,7 @@ pub async fn search(
     Ok(SearchDto {
         libraries: counts,
         unavailable_libraries,
+        updating_libraries,
         lib: Some(selected),
         index_unavailable: false,
         kind: l.kind.clone(),

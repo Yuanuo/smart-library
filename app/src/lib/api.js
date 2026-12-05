@@ -138,7 +138,7 @@ export const pinyinText = () => invoke("pinyin_text");
 export const setPinyinText = (text) => invoke("set_pinyin_text", { text });
 export const buildIndex = (lib, incremental = false) => invoke("build_index", { lib, incremental });
 export const indexReport = (lib) => invoke("index_report", { lib });
-export const checkFolderChanges = () => invoke("check_folder_changes");
+export const checkFolderChanges = (markDirtyOnly = false) => invoke("check_folder_changes", { markDirtyOnly });
 export const onIndexProgress = (fn) => listen("index-progress", (e) => fn(e.payload));
 export const onIndexDone = (fn) => listen("index-done", (e) => fn(e.payload));
 export const onIndexQueue = (fn) => listen("index-queue", (e) => fn(e.payload));
