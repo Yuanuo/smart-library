@@ -1431,13 +1431,23 @@ impl AppState {
             // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
             // so Windows does not reject the directory rename due to open Tantivy handles.
             self.folders.write().unwrap().remove(&old_id);
+            self.folder_node_indexes.write().unwrap().remove(&old_id);
+            self.virtual_trees.write().unwrap().remove(&old_id);
             self.titles.write().unwrap().remove(&old_id);
             self.indexes.write().unwrap().remove(&old_id);
             self.dirty.lock().unwrap().remove(&old_id);
+            self.checked_folder_indexes.lock().unwrap().remove(&old_id);
+            self.sidecar_seen.lock().unwrap().remove(&old_id);
             self.stamps
                 .lock()
                 .unwrap()
                 .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
+            {
+                let mut locks = self.folder_locks.lock().unwrap();
+                if let Some(lock) = locks.remove(&old_id) {
+                    locks.insert(target_id.clone(), lock);
+                }
+            }
 
             let old_repo = self.data_dir.join("repos").join(&old_id);
             let new_repo = self.data_dir.join("repos").join(&target_id);
@@ -2232,6 +2242,12 @@ fn relink_library_inner(
     }
     if let Some(bookcase) = bookcase {
         state.sources.write().unwrap().insert(path, bookcase);
+    }
+    if original.kind == "folder" {
+        let sync = state.sync_folder_library_identity(&original.id)?;
+        if let Some(first) = targets.first_mut() {
+            *first = sync.new_id;
+        }
     }
     for tid in &targets {
         state.migrate_library_node_ids(tid);
@@ -8602,6 +8618,87 @@ mod library_id_tests {
         assert_eq!(state.library("cbeta").unwrap().source, v2_str);
         assert_eq!(state.library("lz").unwrap().source, v2_str);
         assert!(state.history.list("", 10).unwrap().iter().any(|h| h.lib == "cbeta"));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn relink_folder_syncs_root_meta_id_and_migrates_references_immediately() {
+        let tmp = std::env::temp_dir().join(format!("sl_relink_folder_meta_id_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let old_dir = tmp.join("old-folder");
+        let new_dir = tmp.join("new-folder");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(old_dir.join("note.md"), "# 旧内容\n").unwrap();
+        std::fs::write(new_dir.join("note.md"), "# 新内容\n").unwrap();
+        std::fs::write(
+            new_dir.join(".meta.json"),
+            r#"{".":{"id":"longzlib","title":"乾隆大藏经h5"}}"#,
+        )
+        .unwrap();
+
+        let old_src = folder::canonical(&old_dir.to_string_lossy()).unwrap();
+        let new_src = folder::canonical(&new_dir.to_string_lossy()).unwrap();
+
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        {
+            let mut libs = state.libraries.write().unwrap();
+            libs.push(Library {
+                id: "remote".into(),
+                kind: "folder".into(),
+                title: "old-folder".into(),
+                source: old_src.clone(),
+                writable: true,
+                ..Default::default()
+            });
+        }
+        state.save_registry().unwrap();
+        // Seed personal records and repo dir under old ID `remote`.
+        state.history.touch("remote", "note.md", None, "旧内容").unwrap();
+        state
+            .marks
+            .set_node_tags("remote", None, "note.md", "旧内容", "old-folder", &["重要".into()])
+            .unwrap();
+        state
+            .snapshots
+            .create("remote", "note.md", "manual", "v1", "md", "# 旧内容\n")
+            .unwrap();
+        let old_repo = tmp.join("data/repos/remote/index");
+        std::fs::create_dir_all(&old_repo).unwrap();
+        std::fs::write(old_repo.join("smart-library-index.json"), b"{}").unwrap();
+
+        // Relink to new directory containing `.meta.json` with `"id": "longzlib"`.
+        let updated = relink_library_inner(&state, "remote", &new_src, false).unwrap();
+        assert_eq!(updated, vec!["longzlib".to_string()]);
+
+        // Immediately (without restart) the registry, fallback, personal DBs, repo dir,
+        // and writable folder instance lock are all migrated to `longzlib`.
+        let lib = state.library("longzlib").unwrap();
+        assert_eq!(lib.id, "longzlib");
+        assert_eq!(lib.source, new_src);
+        assert_eq!(lib.id_fallbacks, vec!["remote".to_string()]);
+        assert_eq!(state.library("remote").unwrap().id, "longzlib");
+        assert!(state.history.list("", 10).unwrap().iter().all(|h| h.lib == "longzlib"));
+        assert!(state
+            .marks
+            .list(&smart_library_core::marks::MarkFilter::default(), 10)
+            .unwrap()
+            .iter()
+            .all(|m| m.lib == "longzlib"));
+        let note_nid = state.resolve_to_node_id("longzlib", None, "note.md").unwrap();
+        assert!(
+            !state.snapshots.list("longzlib", &note_nid).unwrap().is_empty()
+                || !state.snapshots.list("longzlib", "note.md").unwrap().is_empty()
+        );
+        assert!(!tmp.join("data/repos/remote").exists());
+        assert!(tmp.join("data/repos/longzlib/index/rebuild-required").is_file());
+        {
+            let locks = state.folder_locks.lock().unwrap();
+            assert!(!locks.contains_key("remote"));
+            assert!(locks.contains_key("longzlib"));
+        }
 
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);

@@ -193,13 +193,21 @@
     const siblingIds = relinkSiblings ? new Set(bookcaseSiblings(library).map((s) => s.id)) : new Set();
     st = await api.relinkLibrary(library.id, path, relinkSiblings);
     const norm = (s) => (s || "").replace(/[\\/]+/g, "/").toLowerCase();
-    const updatedPrimary = (st?.libraries || []).find((l) => l.id === library.id);
+    const updatedPrimary = (st?.libraries || []).find(
+      (l) => l.id === library.id || (l.id_fallbacks || []).includes(library.id),
+    );
     const targetSrc = norm(updatedPrimary?.source || path);
     const affected = (st?.libraries || []).filter(
-      (l) => l.id === library.id || (siblingIds.has(l.id) && norm(l.source) === targetSrc),
+      (l) =>
+        (updatedPrimary && l.id === updatedPrimary.id) ||
+        l.id === library.id ||
+        (siblingIds.has(l.id) && norm(l.source) === targetSrc),
     );
     for (const target of affected) {
       workspace.refreshLibraryReaders(target.id);
+      if (target.id !== library.id && (target.id_fallbacks || []).includes(library.id)) {
+        workspace.refreshLibraryReaders(library.id);
+      }
       startIndex(target.id);
       await libPanel?.refreshLibrarySource(target).catch((e) => { error = String(e); });
     }
