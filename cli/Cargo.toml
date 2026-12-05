@@ -1,6 +1,6 @@
 [package]
 name = "smart-library-cli"
-version = "26.12.5"
+version = "26.12.6"
 edition = "2021"
 
 [[bin]]
