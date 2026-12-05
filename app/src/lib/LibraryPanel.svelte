@@ -475,6 +475,7 @@
             }
             if (k) await refresh(lib, k);
           }
+          workspace.refreshLibraryTooltips(lib);
         }),
       };
     } catch (e) {
@@ -681,6 +682,7 @@
       }
       if (k) await refresh(l.id, k); // the target may have been a leaf: read what it holds now
     }
+    workspace.refreshLibraryTooltips(l.id);
     if (fails.length) onerror?.(fails.join("\n"));
   }
 
@@ -751,6 +753,7 @@
       }
       await reconcile(l.id, null);
     }
+    workspace.refreshLibraryTooltips(l.id);
     if (fails.length) onerror?.(fails.join("\n"));
   }
 

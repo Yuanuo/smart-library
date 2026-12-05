@@ -361,15 +361,19 @@ function applyTooltip(id) {
 
 function refreshReaderTooltip(id) {
   const state = states[id];
+  if (!state) return;
   const base = baseTooltips[id];
-  if (!state || base === undefined) return;
   Promise.resolve(hooks.ontreepath?.({ lib: state.lib, bookId: state.bookId, path: state.path }))
     .then((tp) => {
       if (tp) {
-        tabTreePaths[id] = tp.split(" › ").filter(Boolean);
+        const segs = tp.split(" › ").filter(Boolean);
+        tabTreePaths[id] = segs;
+        if (tabChapterFlags[id]) {
+          tabChapterParents[id] = segs.length > 1 ? segs[segs.length - 2] : "";
+        }
         recomputeTabSubtitles();
       }
-      if (baseTooltips[id] !== base || tooltips[id] === undefined) return;
+      if (base === undefined || baseTooltips[id] !== base || tooltips[id] === undefined) return;
       tooltips[id] = tp ? `${base}\n${tp}` : base;
       applyTooltip(id);
     })
@@ -453,12 +457,12 @@ function computeDisambiguators(items) {
     }
     list.push(item);
   }
-  for (const group of byTitle.values()) {
-    if (group.length < 2) continue;
-    const depth = new Map(group.map((it) => [it.id, Math.min(1, it.ancestors.length)]));
+  const solve = (group, getAncestors, initDepth) => {
+    const depth = new Map(group.map((it) => [it.id, initDepth(it, getAncestors(it))]));
     const labelOf = (it) => {
+      const anc = getAncestors(it);
       const d = depth.get(it.id) || 0;
-      return d > 0 ? it.ancestors.slice(-d).join("/") : "";
+      return d > 0 ? anc.slice(-d).join("/") : "";
     };
     let progress = true;
     while (progress) {
@@ -471,14 +475,50 @@ function computeDisambiguators(items) {
       for (const it of group) {
         const lbl = labelOf(it);
         const d = depth.get(it.id) || 0;
-        if ((counts.get(lbl) || 0) > 1 && d < it.ancestors.length) {
+        const anc = getAncestors(it);
+        if ((counts.get(lbl) || 0) > 1 && d < anc.length) {
           depth.set(it.id, d + 1);
           progress = true;
         }
       }
     }
+    return new Map(group.map((it) => [it.id, labelOf(it)]));
+  };
+  for (const group of byTitle.values()) {
+    if (group.length < 2) continue;
+    const labels = solve(
+      group,
+      (it) => it.ancestors,
+      (_it, anc) => Math.min(1, anc.length),
+    );
+    // If stripping same-name trailing ancestors caused two tabs to collide
+    // (e.g. "我的知识库 › 笔记 1" vs "我的知识库 › 笔记 1 › 笔记 1"),
+    // fall back to full `rawAncestors` for the colliding items.
+    const byLabel = new Map();
     for (const it of group) {
-      result.set(it.id, labelOf(it));
+      const lbl = labels.get(it.id) || "";
+      let list = byLabel.get(lbl);
+      if (!list) {
+        list = [];
+        byLabel.set(lbl, list);
+      }
+      list.push(it);
+    }
+    for (const colliding of byLabel.values()) {
+      if (colliding.length < 2) continue;
+      const rawLabels = solve(
+        colliding,
+        (it) => it.rawAncestors || it.ancestors,
+        (it, anc) => {
+          if (!anc.length) return 0;
+          const lastSame = (anc[anc.length - 1] || "").trim() === (it.title || "").trim();
+          return Math.min(lastSame ? 2 : 1, anc.length);
+        },
+      );
+      for (const [id, lbl] of rawLabels) labels.set(id, lbl);
+    }
+    for (const it of group) {
+      result.set(it.id, labels.get(it.id) || "");
     }
   }
   return result;
@@ -500,6 +540,7 @@ function recomputeTabSubtitles() {
       kind: isFolderTab(p.id) ? "folder" : "doc",
       title,
       ancestors: effectiveAncestors(title, rawAncestors),
+      rawAncestors,
       immediateParent: rawAncestors.length > 0 ? rawAncestors[rawAncestors.length - 1] : "",
     });
   }
