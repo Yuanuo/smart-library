@@ -1,3 +1,33 @@
+<script module>
+  // Remember property values the user recently entered and applied per library/dimension,
+  // so newly introduced filter values (e.g. "大学") appear immediately in autocomplete
+  // before the deferred full-text index rebuild runs.
+  const recentAppliedProps = new Map(); // lib id -> Map<dim, string[]>
+
+  function recordAppliedProps(lib, dims) {
+    if (!lib || !dims) return;
+    let byDim = recentAppliedProps.get(lib);
+    if (!byDim) {
+      byDim = new Map();
+      recentAppliedProps.set(lib, byDim);
+    }
+    for (const [dim, values] of Object.entries(dims)) {
+      if (!Array.isArray(values) || !values.length) continue;
+      const prev = byDim.get(dim) ?? [];
+      const next = [];
+      const seen = new Set();
+      for (const raw of [...values, ...prev]) {
+        const v = String(raw || "").trim();
+        if (v && !seen.has(v)) {
+          seen.add(v);
+          next.push(v);
+        }
+      }
+      byDim.set(dim, next);
+    }
+  }
+</script>
+
 <script>
   // Properties of a node or library: basic metadata (ID, Tags, aliases),
   // search/indexing settings (body indexing, search filter dimensions,
@@ -122,7 +152,7 @@
     suggestionsLoading = true;
     try {
       const [found, own] = await Promise.allSettled([
-        api.search({ query: "", phrase: false, lib, limit: 1 }),
+        api.search({ query: "", phrase: false, lib, limit: 1, skipDirtySync: true }),
         api.propsValues(lib),
       ]);
       const merged = {};
@@ -131,6 +161,10 @@
         const set = merged[dim] ?? (merged[dim] = new Set());
         for (const v of list) if (v) set.add(v);
       };
+      const recent = recentAppliedProps.get(lib);
+      if (recent) {
+        for (const [dim, list] of recent.entries()) add(dim, list);
+      }
       if (found.status === "fulfilled") {
         for (const f of found.value.facets) add(f.root.slice(1), f.values.map((v) => v.name));
       }
@@ -166,6 +200,7 @@
       if (indexContent !== "inherit") dims.index_content = [indexContent];
       if (isChapter !== "inherit") dims.is_chapter = [isChapter];
       const res = await api.propsSet(lib, bookId, path, dims, aliases.join("\u0001") !== aliases0 ? aliases : null);
+      recordAppliedProps(lib, dims);
       suggestionCache.delete(lib);
       onsaved?.(res);
       onclose();

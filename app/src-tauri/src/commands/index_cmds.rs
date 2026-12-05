@@ -250,9 +250,17 @@ impl AppState {
         }
     }
 
-    /// Mark a library as having unindexed changes (e.g. external edits or metadata/property edits).
-    pub(super) fn mark_lib_dirty(&self, lib: &str) {
-        self.touch_dirty_meta(lib);
+    /// Mark a library as dirty only if it is not already tracked in `dirty_meta`
+    /// (avoids resetting the idle debounce timer on repeated window focus checks).
+    /// Returns `true` if newly marked dirty.
+    pub(super) fn mark_lib_dirty_if_clean(&self, lib: &str) -> bool {
+        let now = Instant::now();
+        let mut meta = self.dirty_meta.lock().unwrap();
+        if meta.contains_key(lib) {
+            return false;
+        }
+        meta.insert(lib.to_string(), DirtyEntry::new(now));
+        true
     }
 
     /// Mark a library's properties as dirty so the unified index scheduler updates it later.
@@ -1213,9 +1221,12 @@ pub async fn check_folder_changes(
                     }
                     None => (0, 0, 0, false),
                 };
-                state.titles.write().unwrap().remove(&l.id);
                 if dirty_only {
-                    state.mark_lib_dirty(&l.id);
+                    if state.mark_lib_dirty_if_clean(&l.id) {
+                        state.titles.write().unwrap().remove(&l.id);
+                    }
+                } else {
+                    state.titles.write().unwrap().remove(&l.id);
                 }
                 changed.push(FolderChangeDto {
                     lib: l.id,

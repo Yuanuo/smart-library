@@ -5538,6 +5538,7 @@ pub async fn search(
     page: Option<usize>,
     limit: Option<usize>,
     merge: Option<bool>,
+    skip_dirty_sync: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SearchDto, String> {
@@ -5553,10 +5554,13 @@ pub async fn search(
         .collect();
 
     let libs = state.libraries.read().unwrap().clone();
-    // Reconcile any dirty libraries before searching: small changes (<= 200) sync
-    // synchronously; large changes (> 200) enqueue a background full rebuild and
-    // report in `updating_libraries` so the UI auto-refreshes when done.
-    let reconcile = state.reconcile_dirty_libraries(Some(&app), &libs, index_cmds::DirtySyncMode::BeforeSearch);
+    // Reconcile any dirty libraries before searching (unless caller explicitly opts out,
+    // e.g. PropsDialog fetching autocomplete facet suggestions during continuous editing).
+    let reconcile = if skip_dirty_sync.unwrap_or(false) {
+        index_cmds::ReconcileOutcome::default()
+    } else {
+        state.reconcile_dirty_libraries(Some(&app), &libs, index_cmds::DirtySyncMode::BeforeSearch)
+    };
     if reconcile.notes_synced {
         let _ = app.emit("note-index-synced", ());
     }
