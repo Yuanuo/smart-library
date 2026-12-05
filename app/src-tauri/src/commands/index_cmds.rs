@@ -360,7 +360,8 @@ impl AppState {
         Ok(())
     }
 
-    /// Compatibility wrapper used by unit tests and offline callers.
+    /// Test helper: reconcile the way a full-text search would.
+    #[cfg(test)]
     pub(super) fn flush_dirty(&self, libs: &[Library]) -> bool {
         self.reconcile_dirty_libraries(None, libs, DirtySyncMode::BeforeSearch)
             .notes_synced

@@ -140,7 +140,7 @@
   // 人物…); props.db and `.meta.json` add values the user has just set.
   const suggestionCache = new Map(); // lib id -> { dim: values }
   let suggestionsLoaded = false;
-  let suggestionsLoading = false;
+  let suggestionsLoading = $state(false);
   async function loadSuggestions() {
     if (suggestionsLoaded || suggestionsLoading) return;
     const cached = suggestionCache.get(lib);

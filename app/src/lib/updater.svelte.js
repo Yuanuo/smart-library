@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { check } from "@tauri-apps/plugin-updater";
+import * as workspace from "./workspace.svelte.js";
 
 export const updateState = $state({ phase: "idle", visible: false, version: "", notes: "", error: "", downloaded: 0, total: 0 });
 let update = null;
@@ -51,7 +52,6 @@ export async function installUpdate() {
   if (!update || updateState.phase !== "ready") return;
   updateState.phase = "installing";
   try {
-    const workspace = await import("./workspace.svelte.js");
     await workspace.flushDrafts();
     await workspace.flush();
   } catch (e) {

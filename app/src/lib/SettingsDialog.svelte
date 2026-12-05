@@ -8,6 +8,7 @@
   import { SHORTCUT_DEFS, getShortcut, comboParts, eventToCombo, setShortcutRecording } from "./shortcuts.js";
   import { MOD_KEY } from "./platform.js";
   import DialogHeader from "./DialogHeader.svelte";
+  import * as workspace from "./workspace.svelte.js";
 
   let { onclose, dataDir = "", configDir = "", initialTab = "appearance", onmcpchange = null } = $props();
 
@@ -611,7 +612,6 @@
     backupBusy = "restore";
     backupErr = "";
     try {
-      const workspace = await import("./workspace.svelte.js");
       await workspace.flushDrafts();
       await workspace.flush();
       await api.backupStageRestore(restorePreview.path);
