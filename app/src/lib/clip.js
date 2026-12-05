@@ -56,7 +56,7 @@ async function describe(vol, lb) {
 /** The excerpt and source of one highlighted row in the search results. */
 export function searchClip(hit, snippet) {
   const vol = {
-    lib: hit.lib, path: hit.path, book_id: hit.book_id, title: hit.title,
+    lib: hit.lib, node_id: hit.node_id || null, path: hit.path, book_id: hit.book_id, title: hit.title,
     parent_title: hit.parent_title || "",
     label: hit.book_id ? hit.subtitle : "", libraryTitle: hit.library_title,
   };
@@ -106,7 +106,8 @@ export async function clipMarkdown({ text, vol, lb, comment = "", anchor = text,
     const m = c.match(/^\((.*)\)$/);
     if (m) where = m[1];
   } catch {}
-  const title = vol.label ? `${vol.title} ${vol.label}` : vol.title;
+  const baseTitle = vol.parent_title ? `${vol.parent_title} - ${vol.title}` : vol.title;
+  const title = vol.label ? `${baseTitle} ${vol.label}` : baseTitle;
   const source = [vol.libraryTitle, where, position == null ? "" : `第${position}字`].filter(Boolean).join(" · ");
   const label = `《${title}》${vol.author ? " " + vol.author : ""}${source ? " · " + source : ""}`.replace(/[\[\]]/g, (c) => (c === "[" ? "（" : "）"));
   const url = sourceUrl({ lib: vol.lib, nodeId: vol.node_id || null, book: vol.book_id, path: vol.path, lb, quote: anchor });

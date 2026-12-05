@@ -246,6 +246,7 @@
   function open(h, lb) {
     onopen({
       lib: h.lib,
+      nodeId: h.node_id || null,
       bookId: h.book_id,
       path: h.path,
       lb,

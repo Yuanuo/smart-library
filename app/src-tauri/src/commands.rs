@@ -5311,6 +5311,8 @@ pub struct SnippetDto {
 pub struct HitDto {
     lib: String,
     library_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
     book_id: Option<String>,
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5800,9 +5802,11 @@ fn search_hit_dtos(state: &AppState, l: &Library, req: &SearchRequest, ranked: &
         };
         let book_id = if is_article(l) { None } else { Some(h.book.clone()) };
         let dt = state.resolve_display_title(l, book_id.as_deref(), &h.path, &h.title);
+        let node_id = state.resolve_to_node_id(&l.id, book_id.as_deref(), &h.path);
         hits.push(HitDto {
             lib: l.id.clone(),
             library_title: l.title.clone(),
+            node_id,
             book_id,
             title: dt.title,
             parent_title: dt.parent,

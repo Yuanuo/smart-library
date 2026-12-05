@@ -129,7 +129,23 @@
     }, 60);
   });
 
+  /** Synchronously flush any buffered Milkdown edits (bypassing its 200ms debounce) before unmount/mode-switch/save. */
+  export function flush() {
+    if (!crepe || gone || !ready) return null;
+    try {
+      const md = crepe.getMarkdown();
+      if (md !== baseline) {
+        baseline = md;
+        onchange(md);
+      }
+      return md;
+    } catch {
+      return null;
+    }
+  }
+
   onDestroy(() => {
+    flush();
     gone = true;
     CSS.highlights?.delete("sl-hit");
     crepe?.destroy();

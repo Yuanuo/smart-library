@@ -254,6 +254,7 @@ function readerRenderer() {
         target: element,
         props: {
           p,
+          isActive: () => !!panelApi.isActive,
           getNodePath: hooks.onnodepath,
           tabMenuItems: getTabMenuItems,
           onopen: (req) => {

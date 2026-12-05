@@ -24,7 +24,7 @@
   const loadMindMap = () => import("./MindMapView.svelte");
   const loadWhiteboard = () => import("./WhiteboardView.svelte");
 
-  let { p, onopen, onprogress, ontitle, onrelocate = null, onlocate = null, onaction = null, onai = null, ondocstate = null, getNodePath = null, tabMenuItems = null } = $props();
+  let { p, onopen, onprogress, ontitle, onrelocate = null, onlocate = null, onaction = null, onai = null, ondocstate = null, getNodePath = null, tabMenuItems = null, isActive = () => true } = $props();
 
   let vol = $state(null);
   let error = $state("");
@@ -32,6 +32,7 @@
   let localNonce = $state(0);
 
   let readerRef = $state();
+  let noteEditorRef = $state();
   let mindRef = $state();
   let boardRef = $state();
   let externalPrompt = $state(null);
@@ -80,7 +81,10 @@
     if (!vol) return "";
     if (vol.content_type === "mindmap") return mindRef?.getText?.() || vol.raw || "";
     if (vol.content_type === "whiteboard") return boardRef?.getText?.() || "";
-    if (isNote(vol)) return draft || "";
+    if (isNote(vol)) {
+      noteEditorRef?.flush?.();
+      return draft || "";
+    }
     return readerRef?.getText?.() || "";
   }
 
@@ -88,6 +92,7 @@
     if (!vol || !vol.writable || vol.raw == null) return null;
     if (vol.content_type === "mindmap") return mindRef?.getRaw?.() ?? vol.raw;
     if (vol.content_type === "whiteboard") return boardRef?.getRaw?.() ?? vol.raw;
+    noteEditorRef?.flush?.();
     return draft;
   }
 
@@ -277,6 +282,7 @@
   const hasNoteDraft = () => isNote(vol) && editSeq !== savedSeq;
 
   function saveNow() {
+    noteEditorRef?.flush?.();
     clearTimeout(saveTimer);
     if (saving) return saving;
     saving = (async () => {
@@ -312,6 +318,7 @@
       await boardRef?.flush?.();
       return;
     }
+    noteEditorRef?.flush?.();
     if ((hasNoteDraft() || saving) && !(await saveNow()) && savedCopy !== editSeq) {
       throw new Error(`「${p.retitled ?? vol.title}」的草稿仍在编辑器中。${saveError}`);
     }
@@ -387,6 +394,7 @@
   let previewSeq = 0;
 
   function setEditMode(m) {
+    if (!previewing && editMode !== m) noteEditorRef?.flush?.();
     previewing = false;
     if (editMode !== m) {
       editMode = m;
@@ -395,6 +403,7 @@
     }
   }
   function enterPreview() {
+    noteEditorRef?.flush?.();
     previewing = true;
   }
   function togglePreview() {
@@ -402,6 +411,7 @@
       previewing = false;
       ver += 1;
     } else {
+      noteEditorRef?.flush?.();
       previewing = true;
     }
   }
@@ -446,7 +456,11 @@
       if (!matchesShortcut(e, "preview")) return;
       if (!editorRoot || editorRoot.offsetParent === null) return;
       const focusedEditor = document.querySelector(".editor:focus-within");
-      if (focusedEditor && focusedEditor !== editorRoot) return;
+      if (focusedEditor) {
+        if (focusedEditor !== editorRoot) return;
+      } else if (!isActive()) {
+        return;
+      }
       e.preventDefault();
       togglePreview();
     };
@@ -692,6 +706,7 @@
                 <p class="muted loading">载入编辑器…</p>
               {:then m}
                 <m.default
+                  bind:this={noteEditorRef}
                   value={draft}
                   lib={p.lib}
                   onchange={changed}
