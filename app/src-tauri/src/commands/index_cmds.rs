@@ -14,6 +14,9 @@ pub(crate) struct DirtyEntry {
     pub last_dirty_at: Instant,
     /// Pending property targets `(book_id, path)` for non-folder / notes libraries.
     pub prop_targets: Vec<(Option<String>, String)>,
+    /// Last folder fingerprint seen by focus checks, so consecutive external file additions
+    /// invalidate the quick-search title cache without resetting `last_dirty_at`.
+    pub last_seen_ver: Option<String>,
 }
 
 impl DirtyEntry {
@@ -22,6 +25,7 @@ impl DirtyEntry {
             first_dirty_at: now,
             last_dirty_at: now,
             prop_targets: Vec::new(),
+            last_seen_ver: None,
         }
     }
 
@@ -250,16 +254,23 @@ impl AppState {
         }
     }
 
-    /// Mark a library as dirty only if it is not already tracked in `dirty_meta`
-    /// (avoids resetting the idle debounce timer on repeated window focus checks).
-    /// Returns `true` if newly marked dirty.
-    pub(super) fn mark_lib_dirty_if_clean(&self, lib: &str) -> bool {
+    /// Record a folder change observed on window focus without resetting `last_dirty_at`
+    /// when the library is already dirty.
+    /// Returns `true` when the title cache should be invalidated (either newly marked dirty
+    /// or the disk fingerprint advanced since the previous focus check, e.g. a second batch of files).
+    pub(super) fn note_focus_folder_change(&self, lib: &str, cur_ver: &str) -> bool {
         let now = Instant::now();
         let mut meta = self.dirty_meta.lock().unwrap();
-        if meta.contains_key(lib) {
+        if let Some(entry) = meta.get_mut(lib) {
+            if entry.last_seen_ver.as_deref() != Some(cur_ver) {
+                entry.last_seen_ver = Some(cur_ver.to_string());
+                return true;
+            }
             return false;
         }
-        meta.insert(lib.to_string(), DirtyEntry::new(now));
+        let mut entry = DirtyEntry::new(now);
+        entry.last_seen_ver = Some(cur_ver.to_string());
+        meta.insert(lib.to_string(), entry);
         true
     }
 
@@ -1222,7 +1233,7 @@ pub async fn check_folder_changes(
                     None => (0, 0, 0, false),
                 };
                 if dirty_only {
-                    if state.mark_lib_dirty_if_clean(&l.id) {
+                    if state.note_focus_folder_change(&l.id, &cur_ver) {
                         state.titles.write().unwrap().remove(&l.id);
                     }
                 } else {
@@ -2359,6 +2370,49 @@ mod deferred_dirty_tests {
 
         clear_props_dirty(&dir);
         assert!(load_props_dirty(&dir).is_empty());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn consecutive_external_folder_additions_invalidate_titles_without_resetting_idle_timer() {
+        let tmp = std::env::temp_dir().join(format!("sl_focus_titles_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("folder");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("orig.md"), "原文").unwrap();
+
+        let state = AppState::new(tmp.join("cfg"), tmp.join("data"));
+        let lib = Library {
+            id: "folder-focus-titles".into(),
+            kind: "folder".into(),
+            title: "连续新增".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            max_mb: 0,
+            writable: false,
+            ..Default::default()
+        };
+        state.libraries.write().unwrap().push(lib.clone());
+        let f = state.folder(&lib).unwrap();
+
+        // Batch 1: add first.md -> focus check marks dirty & requests title invalidation
+        std::fs::write(root.join("first.md"), "第一批").unwrap();
+        let ver1 = f.fingerprint(&f.files());
+        assert!(state.note_focus_folder_change(&lib.id, &ver1));
+        let first_ts = state.dirty_meta.lock().unwrap().get(&lib.id).unwrap().last_dirty_at;
+
+        // Alt-Tab back with no new changes -> must NOT invalidate titles again
+        assert!(!state.note_focus_folder_change(&lib.id, &ver1));
+
+        // Batch 2: add second.md -> focus check MUST invalidate titles again, while preserving last_dirty_at
+        std::fs::write(root.join("second.md"), "第二批").unwrap();
+        let ver2 = f.fingerprint(&f.files());
+        assert_ne!(ver1, ver2);
+        assert!(state.note_focus_folder_change(&lib.id, &ver2));
+        let second_ts = state.dirty_meta.lock().unwrap().get(&lib.id).unwrap().last_dirty_at;
+        assert_eq!(first_ts, second_ts, "consecutive focus check must not reset idle timer");
 
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
