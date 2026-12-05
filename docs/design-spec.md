@@ -179,6 +179,14 @@ ZIM 正文中，HTML 的二至六级标题若完整文本为「语录」「参�
 - **分步**：第一步（已实现）= 开关与确认（添加向导的勾选、右键菜单「改为读写模式…」，开关存 `libraries.json` 的 `writable`）、三种类型的编辑与自动保存、新建 / 重命名 / 删除（回收到 `.smart-library/trash`，可在「回收站…」里恢复）、保存前的修改时间比对（`FolderLibrary::stamp`）、文件名约束（`folder::check_name`，前后端共用同一函数）。第二步（已实现，待点验）= 侧车元数据、粘贴图片的附件、文件夹和文件的重命名 / 移动（右键「移动到…」选目标文件夹，`FolderLibrary::move_to` / `rename`；关闭里面已打开的标签、改名、再打开）、改名 / 移动时属性与标记的键同步。第三步（已实现，待点验）：删除文件夹（进回收）、新建文件夹时可输入 `甲/乙/丙` 一次建多级、拖放移动（把一个或多个选中的节点拖到目录树里的文件夹行、文件行或知识库行上）、设置里的「清理缓存」（清空读写本地文件夹的 `.smart-library/trash`，删除没有笔记引用的图片，内部知识库的图片也一样）。**目录树与磁盘同步**：窗口重新获得焦点时（延迟 0.3 秒）、以及每次展开已读过的文件夹时，把显示的内容和磁盘比对，消失的节点移除、新增的加入，已展开的文件夹保持展开（按相对路径重新对应展开状态）；侧车文件被外部改过（git pull）时也在获得焦点时重新读入。不另外锁定侧车文件（锁住会让 git 操作失败）。**切换锁定 / 解锁**只是库的一个状态，目录树不重建；已打开的阅读标签关闭后重新打开。**导入知识库包**到内部库后，新笔记记入「待索引」，库已有索引时在下一次全文搜索前自动补进，没有索引就等用户建立。**未做**：外部改名 / 移动 / 删除的笔记，属性和标记仍对不上（用户在软件外的操作）。第四步（已实现，待点验）：节点 ID 与 `.gitignore`，见上一条。
 - 实现位置：`core/src/folder.rs`（`EditKind`、`check_name`、`write_edit` / `create` / `rename` / `delete`）；`app/src-tauri/src/commands.rs`（`save_note`、`rename_note`、`delete_note` 对文件夹库分支，新增 `create_folder_file`、`set_folder_writable`、`check_file_name`）；前端 `writable.js`（确认文字）、`LibraryPanel.svelte`（菜单）、`NameDialog.svelte`（实时校验与提示）。前端用阅读结果里的 `raw` 是否存在判断能否编辑。
 
+### 6.6 远程 Git 知识库（只读订阅；2026-12）
+
+- **克隆**：远程库用 `git clone --depth 1 --config core.autocrlf=false`，只保留最新快照，并统一检出 LF（同一仓库会被 macOS 使用，也可能再打包成 ZIP）；后续 `fetch` / `pull --ff-only` 不带 `--depth`（再次截断浅边界会让本地 HEAD 与上游看似无关），失败时对浅仓库先 `fetch --unshallow` 再重试。也支持直接绑定已有的本地克隆。按 URL 添加时名称与 ID 留空，克隆完成后读仓库根 `.meta.json` 的 `"."`（或 `"*"`）条目里的 `title` / `id`（没有则用仓库名、自动生成 ID）；字段只作为用户覆盖。
+- **系统代理**（2026-12）：Git 的 curl 后端不读取 Windows 的 WinINET「系统代理」，所以所有 Git 子进程统一在 `git_cmds::new_cmd` 里加 `HTTPS_PROXY` / `HTTP_PROXY`（SOCKS 另加 `ALL_PROXY`）。Windows 读注册表 `ProxyEnable` / `ProxyServer`，macOS 用 `scutil --proxy`，Linux 沿用环境变量；代理地址先做一次 TCP 探测，代理软件没开就直连。用户显式设置了代理环境变量时以环境变量为准。克隆、检查更新、拉取、推送等每一次 Git 操作都走这个入口，不改用户的全局 `.gitconfig`。
+- **取消**（2026-12）：`AppState::bind_cancel` 是 `Arc<AtomicBool>`，添加向导的进度行对 Git 和 ZIM 都提供「取消」。克隆在辅助线程读 stderr、主循环每 120ms 检查取消标志，取消时杀掉整个进程树（Windows 用 `taskkill /T`）并清理半截目录；ZIP 解压也轮询同一个标志。
+- **Git 仓库压缩包**（2026-12，`core/src/git_package.rs`）：添加向导的「ZIP 包…」接受从克隆打包的 ZIP（必须包含隐藏的 `.git`）。打开时只读中央目录，识别仓库根（支持最外层文件夹前缀）、`.git/config` 的 remote、`.git/HEAD` 的分支和根 `.meta.json` 的 `id` / `title`，显示文件数与预计大小。解压流式写盘、逐项校验路径（拒绝绝对路径、`..`、反斜杠、盘符）、单个 4 GB / 总计 16 GB 上限，并去掉外层文件夹。解压后用 Git 验证：仓库根正确、有可移植的远程地址、工作区干净、`git ls-files --eol` 没有 `w/crlf`（否则 Mac 上会全部显示为已修改）；随后把该仓库的 `core.autocrlf` 设为 `false`。注册时沿用 `.meta.json` 的 ID（被占用则自动换）和标题，`cloned_by_app=false`，之后和直接克隆一样检查更新。没有 `.git` 的普通 ZIP 会明确提示不能订阅更新。
+- **未安装 Git**：添加向导按平台显示说明（Windows 安装 Git for Windows、macOS 用 `git --version` 触发命令行开发者工具、Linux 用包管理器），并提供打开官方下载页的按钮和「重新检测」。
+
 ## 7. 索引设计
 
 **每个仓库一个独立的 Tantivy 索引目录**，不做一个全局大索引。理由：

@@ -95,6 +95,9 @@ export const gitDefaultDir = (url) => invoke("git_default_dir", { url });
 export const gitInspectDir = (path) => invoke("git_inspect_dir", { path });
 export const addGitLibrary = (url, dest, title, branch, exts, maxMb, libraryId = "") =>
   invoke("add_git_library", { url, dest, title, branch, exts, maxMb, libraryId });
+export const inspectGitZip = (path) => invoke("inspect_git_zip", { path });
+export const addGitZip = (path, dest, title, exts, maxMb, libraryId = "") =>
+  invoke("add_git_zip", { path, dest, title, exts, maxMb, libraryId });
 export const gitStatusAll = (fetch = false) => invoke("git_status_all", { fetch });
 export const gitPullLibrary = (id) => invoke("git_pull_library", { id });
 export const gitLocalStatus = (id, fetch = false) => invoke("git_local_status", { id, fetch });

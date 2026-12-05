@@ -22,6 +22,7 @@ pub mod doctext;
 pub mod dynasty;
 pub mod exchange;
 pub mod folder;
+pub mod git_package;
 pub mod history;
 mod html_out;
 pub mod instance_lock;

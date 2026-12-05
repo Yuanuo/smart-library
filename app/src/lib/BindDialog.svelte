@@ -7,7 +7,7 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import * as api from "./api.js";
   import { confirmWritable } from "./writable.js";
-  import { examplePath, IS_WIN } from "./platform.js";
+  import { examplePath, IS_MAC, IS_WIN } from "./platform.js";
   import { autofocus } from "./autofocus.js";
 
   let { initialPath = "", initialKind = "", existingTitles = [], onclose, onbound } = $props();
@@ -70,6 +70,12 @@
   let gitDestTimer = null;
   let gitDirInfo = $state(null); // { path, exists, is_empty, is_git_repo, remote_url, branch, title, conflict }
   let gitDirError = $state("");
+  // a ZIP made from a clone (including `.git`), extracted on add
+  let gitZip = $state(null); // { path, title, id, remote, branch, files, bytes, dest }
+  let gitZipChecking = $state(false);
+  let gitZipError = $state("");
+  let gitZipIdWarning = $state("");
+  let cancelling = $state(false);
   const gitReusingLocal = $derived(!!(gitDirInfo?.is_git_repo && gitDirInfo?.remote_url));
   const gitSourceIsLocal = $derived(isLocalPathInput(gitSource));
 
@@ -101,6 +107,18 @@
   let src = $state(null);
   let error = $state("");
   let busy = $state(false);
+  const gitCanBind = $derived(
+    !!gitInfo?.available &&
+      !gitEditingPath &&
+      !busy &&
+      !gitZipChecking &&
+      !!exts.trim() &&
+      (gitZip
+        ? !!gitDest.trim() && !gitZipError
+        : (gitSourceIsLocal ? !!gitReusingLocal : !!gitSource.trim() && !!gitDest.trim()) &&
+          !gitDirInfo?.conflict &&
+          !gitDirError),
+  );
   let cbetaTree = $state(null); // tree id, or "" for none
   let html = $state({}); // tree id -> checked
   let zimInfo = $state(null); // header of the chosen ZIM, once it checks out
@@ -338,6 +356,8 @@
     clearTimeout(gitDestTimer);
     error = "";
     gitDirError = "";
+    gitZipError = "";
+    if (gitZip) clearGitZip();
     const v = gitSource.trim();
     if (!v) {
       if (gitReusingLocal) {
@@ -363,7 +383,10 @@
       try {
         const r = await api.gitDefaultDir(v);
         if (gitSource.trim() !== v) return;
-        if (!gitTitleEdited) gitTitle = uniqueTitle(r.title, "远程知识库");
+        // The real name and ID live in the repository-root `.meta.json`, which
+        // is read after cloning; do not show the URL-derived name as if it
+        // were the library name.
+        if (!gitTitleEdited) gitTitle = "";
         if (!gitDestEdited) gitDest = r.dest;
       } catch {}
     }, 300);
@@ -380,7 +403,6 @@
       gitDirInfo = info;
       if (info.is_git_repo && info.remote_url) {
         if (!gitTitleEdited && info.title) gitTitle = uniqueTitle(info.title, "远程知识库");
-        if (info.id && !libraryId.trim()) libraryId = info.id;
       } else if (fromSource) {
         gitDirError = info.is_git_repo
           ? "该 Git 仓库未配置远程地址（remote），请改用「本地文件夹」添加。"
@@ -408,6 +430,8 @@
   async function pickLocalGitRepo() {
     if (busy) return;
     error = "";
+    gitZipError = "";
+    if (gitZip) clearGitZip();
     const f = await open({
       directory: true,
       multiple: false,
@@ -439,6 +463,98 @@
     }
   }
 
+  function openGitDownload() {
+    const url = IS_WIN
+      ? "https://git-scm.com/download/win"
+      : IS_MAC
+        ? "https://git-scm.com/download/mac"
+        : "https://git-scm.com/download/linux";
+    api.openExternalUrl(url).catch(() => {});
+  }
+
+  function clearGitZip() {
+    gitZip = null;
+    gitZipError = "";
+    gitZipIdWarning = "";
+    libraryId = "";
+    gitTitle = "";
+    gitTitleEdited = false;
+    gitDest = "";
+    gitDestEdited = false;
+  }
+
+  async function pickGitZip() {
+    if (busy || gitZipChecking) return;
+    error = "";
+    gitZipError = "";
+    gitZipIdWarning = "";
+    const f = await open({
+      multiple: false,
+      directory: false,
+      title: "选择 Git 仓库压缩包（要包含隐藏的 .git 目录）",
+      filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }],
+    });
+    if (!f) return;
+    gitZipChecking = true;
+    try {
+      const info = await api.inspectGitZip(f);
+      clearTimeout(gitUrlTimer);
+      clearTimeout(gitDestTimer);
+      gitZip = info;
+      gitSource = "";
+      gitDirInfo = null;
+      gitDirError = "";
+      gitDest = info.dest || "";
+      gitDestEdited = true;
+      const stem = f.split(/[\\/]/).pop().replace(/\.zip$/i, "");
+      gitTitle = info.title || stem || "远程知识库";
+      gitTitleEdited = false;
+      if (info.id && info.id_available) {
+        libraryId = info.id;
+        gitZipIdWarning = "";
+      } else {
+        libraryId = "";
+        gitZipIdWarning = info.id
+          ? `检测到的 ID「${info.id}」${info.id_taken ? "已被占用" : "不可用"}；留空将使用自动 ID${info.auto_id ? `「${info.auto_id}」` : ""}。`
+          : "";
+      }
+    } catch (e) {
+      gitZip = null;
+      gitZipError = String(e);
+      gitZipIdWarning = "";
+    } finally {
+      gitZipChecking = false;
+    }
+  }
+
+  async function pickGitZipDest() {
+    if (busy) return;
+    gitZipError = "";
+    const f = await open({
+      directory: true,
+      multiple: false,
+      title: "选择用于解压 Git 仓库包的空文件夹",
+    });
+    if (!f) return;
+    try {
+      const info = await api.gitInspectDir(f);
+      if (info.exists && !info.is_empty) {
+        gitZipError = "目标文件夹不为空，请选择空目录";
+        return;
+      }
+    } catch {}
+    gitDest = f;
+    gitDestEdited = true;
+  }
+
+  async function cancelCurrentBind() {
+    if (cancelling) return;
+    cancelling = true;
+    try {
+      await api.cancelBind();
+    } catch {}
+  }
+
   async function bind() {
     busy = true;
     error = "";
@@ -447,9 +563,11 @@
         kind === "zim"
           ? "正在读取 ZIM…"
           : kind === "git"
-            ? gitReusingLocal
-              ? "正在绑定本地 Git 仓库…"
-              : "正在浅克隆远程仓库…"
+            ? gitZip
+              ? "正在解压 Git 仓库包…"
+              : gitReusingLocal
+                ? "正在绑定本地 Git 仓库…"
+                : "正在浅克隆远程仓库…"
             : kind === "import"
               ? pkgInfo?.kind === "smartdir" && importMode === "folder"
                 ? "正在解压并绑定本地文件夹…"
@@ -464,6 +582,18 @@
         return;
       }
       if (kind === "git") {
+        if (gitZip) {
+          const st = await api.addGitZip(
+            gitZip.path,
+            gitDest.trim(),
+            gitTitle,
+            exts,
+            Math.max(0, Math.floor(Number(maxMb) || 0)),
+            libraryId,
+          );
+          onbound(st);
+          return;
+        }
         const url = gitSourceIsLocal ? (gitDirInfo?.remote_url || "") : gitSource.trim();
         const dest = gitSourceIsLocal ? gitSource.trim() : gitDest.trim();
         const st = await api.addGitLibrary(
@@ -503,10 +633,11 @@
       const st = await api.bindLibraries(src.path, cbetaTree || null, newHtml, libraryIds);
       onbound(st);
     } catch (e) {
-      // giving up on a huge ZIM is a choice, not a failure
+      // giving up on a huge ZIM or a slow clone is a choice, not a failure
       error = String(e) === "已取消" ? "" : String(e);
     } finally {
       busy = false;
+      cancelling = false;
       progress = null;
     }
   }
@@ -668,7 +799,7 @@
     {:else if kind === "git"}
       <div class="gh-form">
         <p class="gh-intro muted">
-          克隆远程 Git 仓库或绑定本地已有仓库为只读知识库，支持定期检查更新。
+          克隆远程 Git 仓库、绑定本地已有仓库，或导入包含 .git 的仓库压缩包，作为只读知识库，支持定期检查更新。
         </p>
 
         <section class="gh-step" class:gh-step-last={!gitInfo?.available || gitEditingPath}>
@@ -695,6 +826,23 @@
                       指定本机 <code>git</code> 可执行文件位置：
                     {/if}
                   </p>
+                  {#if !gitInfo?.available}
+                    <p class="gh-row-desc muted">
+                      {#if IS_WIN}
+                        Windows 请安装 Git for Windows，安装时保持默认选项即可。装好后点「重新检测」。
+                      {:else if IS_MAC}
+                        macOS 可以在「终端」运行 <code>git --version</code>，按提示安装命令行开发者工具；也可以下载安装包。
+                      {:else}
+                        Linux 请用发行版的包管理器安装 Git（例如 <code>sudo apt install git</code>）。
+                      {/if}
+                    </p>
+                    <div class="input-with-btn">
+                      <button type="button" class="primary" onclick={openGitDownload}>
+                        {IS_WIN ? "下载 Git for Windows" : IS_MAC ? "下载 Git for macOS" : "下载 Git"}
+                      </button>
+                      <button type="button" onclick={checkGit} disabled={gitChecking}>重新检测</button>
+                    </div>
+                  {/if}
                   <div class="input-with-btn">
                     <input type="text" use:autofocus bind:value={customGitPath} placeholder={IS_WIN ? "C:\\Program Files\\Git\\cmd\\git.exe" : "/opt/homebrew/bin/git"} aria-label="git 可执行文件路径" disabled={gitChecking} />
                     <button type="button" onclick={pickGitExe} disabled={gitChecking}>浏览…</button>
@@ -730,41 +878,68 @@
             <div class="gh-step-body">
               <h3 class="gh-step-title">基本信息</h3>
 
-              <div class="gh-field">
-                <label for="git-source">仓库地址 <span class="req" aria-hidden="true">*</span></label>
-                <div class="input-with-btn">
-                  <input
-                    id="git-source"
-                    type="text"
-                    use:autofocus
-                    bind:value={gitSource}
-                    oninput={onGitSourceInput}
-                    placeholder="https://github.com/user/repo.git 或本地仓库路径"
-                    disabled={busy}
-                  />
-                  <button type="button" onclick={pickLocalGitRepo} disabled={busy}>本地仓库…</button>
+              {#if gitZip}
+                <div class="gh-card">
+                  <div class="gh-card-pad">
+                    <p class="gh-row-desc muted">已选择 Git 仓库压缩包：</p>
+                    <p class="field-msg zip-path"><code>{gitZip.path}</code></p>
+                    <p class="gh-row-desc muted">
+                      远程：{gitZip.remote}{gitZip.branch ? `（${gitZip.branch}）` : ""} · {gitZip.files} 个文件
+                    </p>
+                    <p class="gh-row-desc muted">
+                      库名：{gitZip.title || "自动读取"}{#if gitZip.id} · ID：{gitZip.id}{/if}
+                    </p>
+                    <button type="button" class="link small" onclick={clearGitZip} disabled={busy}>改用仓库地址</button>
+                  </div>
                 </div>
-                {#if gitDirInfo?.conflict}
-                  <p class="field-msg error">{gitDirInfo.conflict}</p>
-                {:else if gitDirError}
-                  <p class="field-msg error">{gitDirError}</p>
-                {:else if gitReusingLocal}
-                  <p class="field-msg ok">
-                    已识别本地仓库：{gitDirInfo.remote_url}{gitDirInfo.branch ? `（${gitDirInfo.branch}）` : ""}，将直接绑定
-                  </p>
-                {/if}
-              </div>
+                {#if gitZipError}<p class="field-msg error">{gitZipError}</p>{/if}
+              {:else}
+                <div class="gh-field">
+                  <label for="git-source">仓库地址或 ZIP 包 <span class="req" aria-hidden="true">*</span></label>
+                  <div class="input-with-btn">
+                    <input
+                      id="git-source"
+                      type="text"
+                      use:autofocus
+                      bind:value={gitSource}
+                      oninput={onGitSourceInput}
+                      placeholder="https://github.com/user/repo.git、本地仓库路径或 ZIP 包"
+                      disabled={busy}
+                    />
+                    <button type="button" onclick={pickLocalGitRepo} disabled={busy}>本地仓库…</button>
+                    <button type="button" onclick={pickGitZip} disabled={busy || gitZipChecking}>
+                      {gitZipChecking ? "检查中…" : "ZIP 包…"}
+                    </button>
+                  </div>
+                  {#if gitZipError}
+                    <p class="field-msg error">{gitZipError}</p>
+                  {:else if gitDirInfo?.conflict}
+                    <p class="field-msg error">{gitDirInfo.conflict}</p>
+                  {:else if gitDirError}
+                    <p class="field-msg error">{gitDirError}</p>
+                  {:else if gitReusingLocal}
+                    <p class="field-msg ok">
+                      已识别本地仓库：{gitDirInfo.remote_url}{gitDirInfo.branch ? `（${gitDirInfo.branch}）` : ""}{gitDirInfo.id ? ` · 库内 ID：${gitDirInfo.id}` : ""}，将直接绑定
+                    </p>
+                  {/if}
+                </div>
+              {/if}
 
               <div class="gh-grid-2">
                 <div class="gh-field">
                   <label for="git-title">名称</label>
-                  <input id="git-title" type="text" bind:value={gitTitle} oninput={() => (gitTitleEdited = true)} placeholder="留空自动使用仓库名" disabled={busy} />
+                  <input id="git-title" type="text" bind:value={gitTitle} oninput={() => (gitTitleEdited = true)} placeholder="留空自动读取库名" disabled={busy} />
                 </div>
                 <div class="gh-field">
                   <label for="git-lib-id">知识库 ID</label>
-                  <input id="git-lib-id" type="text" bind:value={libraryId} placeholder="留空自动生成" title={ID_TITLE} disabled={busy} />
+                  <input id="git-lib-id" type="text" bind:value={libraryId} placeholder="留空自动使用库内 ID" title={ID_TITLE} disabled={busy} />
                 </div>
               </div>
+              {#if gitZipIdWarning}
+                <p class="field-msg error">{gitZipIdWarning}</p>
+              {:else if gitZip?.id}
+                <p class="field-msg muted">库内 ID：<code>{gitZip.id}</code>，已自动填入。</p>
+              {/if}
             </div>
           </section>
 
@@ -776,21 +951,28 @@
             <div class="gh-step-body">
               <h3 class="gh-step-title">存储与索引配置</h3>
 
-              {#if !gitSourceIsLocal}
+              {#if gitZip || !gitSourceIsLocal}
                 <div class="gh-card">
                   <div class="gh-row">
                     <div class="gh-row-info">
-                      <label class="gh-row-title" for="git-dest">本地存放位置</label>
-                      <p class="gh-row-desc muted">输入仓库地址后自动分配空目录</p>
+                      <label class="gh-row-title" for="git-dest">{gitZip ? "解压位置" : "本地存放位置"}</label>
+                      <p class="gh-row-desc muted">
+                        {gitZip ? "压缩包会解压到这个空目录，之后从远程增量更新" : "输入仓库地址后自动分配空目录"}
+                      </p>
                     </div>
                     <div class="gh-row-ctrl gh-ctrl-wide">
                       <div class="input-with-btn">
-                        <input id="git-dest" type="text" bind:value={gitDest} oninput={laterInspectGitDest} placeholder="自动分配" disabled={busy} />
-                        <button type="button" onclick={pickGitDest} disabled={busy}>更改…</button>
+                        {#if gitZip}
+                          <input id="git-dest" type="text" readonly value={gitDest} placeholder="自动分配" />
+                          <button type="button" onclick={pickGitZipDest} disabled={busy}>更改…</button>
+                        {:else}
+                          <input id="git-dest" type="text" bind:value={gitDest} oninput={laterInspectGitDest} placeholder="自动分配" disabled={busy} />
+                          <button type="button" onclick={pickGitDest} disabled={busy}>更改…</button>
+                        {/if}
                       </div>
                     </div>
                   </div>
-                  {#if !gitReusingLocal}
+                  {#if !gitReusingLocal && !gitZip}
                     <div class="gh-row">
                       <div class="gh-row-info">
                         <label class="gh-row-title" for="git-branch">拉取分支</label>
@@ -1116,7 +1298,11 @@
           <progress></progress>
           <span class="muted">{progress?.label ?? "请稍候…"}</span>
         {/if}
-        {#if kind === "zim"}<button type="button" class="link" onclick={() => api.cancelBind()}>取消</button>{/if}
+        {#if kind === "zim" || kind === "git"}
+          <button type="button" class="link" onclick={cancelCurrentBind} disabled={cancelling}>
+            {cancelling ? "正在取消…" : "取消"}
+          </button>
+        {/if}
       </div>
     {/if}
     <div class="actions">
@@ -1126,12 +1312,20 @@
       {#if kind === "notes"}
         <button class="primary" disabled={!notesTitle.trim() || busy} onclick={bind}>{busy ? "创建中…" : "创建"}</button>
       {:else if kind === "git"}
-        <button
-          class="primary"
-          disabled={!gitInfo?.available || gitEditingPath || (gitSourceIsLocal ? !gitReusingLocal : !gitSource.trim() || !gitDest.trim()) || !!gitDirInfo?.conflict || !!gitDirError || !exts.trim() || busy}
-          onclick={bind}
-        >
-          {busy ? (gitSourceIsLocal || gitReusingLocal ? "绑定中…" : "克隆中…") : gitSourceIsLocal || gitReusingLocal ? "直接绑定" : "克隆并添加"}
+        <button class="primary" disabled={!gitCanBind} onclick={bind}>
+          {busy
+            ? (cancelling
+              ? "正在取消…"
+              : gitZip
+                ? "解压中…"
+                : gitSourceIsLocal || gitReusingLocal
+                  ? "绑定中…"
+                  : "克隆中…")
+            : gitZip
+              ? "解压并添加"
+              : gitSourceIsLocal || gitReusingLocal
+                ? "直接绑定"
+                : "克隆并添加"}
         </button>
       {:else if kind === "import"}
         <button class="primary" disabled={!pkgInfo || (pkgInfo.kind === "smartdir" && importMode === "folder" && !importDest.trim()) || busy} onclick={bind}>{busy ? "导入中…" : "导入"}</button>
@@ -1227,6 +1421,7 @@
 
   .field-msg { margin: 2px 0 0; font-size: 12px; line-height: 1.45; }
   .field-msg.ok { color: var(--note); }
+  .zip-path code { white-space: normal; overflow-wrap: anywhere; }
 
   .gh-card {
     border: 1px solid var(--line);

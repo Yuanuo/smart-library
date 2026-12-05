@@ -161,8 +161,9 @@ pub struct AppState {
     building: Mutex<HashSet<String>>,
     pub(crate) index_queue: Mutex<index_cmds::IndexQueueState>,
     /// set by `cancel_bind` while the window waits for a long bind (opening a
-    /// huge ZIM archive); the operation checks it and gives up
-    bind_cancel: AtomicBool,
+    /// huge ZIM archive, cloning a Git repository or extracting a Git package);
+    /// the operation checks it and gives up
+    pub(crate) bind_cancel: Arc<AtomicBool>,
     /// true if `marks.db` or `props.db` failed to open on disk and fell back to in-memory
     db_degraded: bool,
     /// true if `marks.db` failed to open on disk and fell back to in-memory
@@ -293,7 +294,7 @@ impl AppState {
             titles_building: Mutex::new(HashSet::new()),
             building: Mutex::new(HashSet::new()),
             index_queue: Mutex::new(index_cmds::IndexQueueState::default()),
-            bind_cancel: AtomicBool::new(false),
+            bind_cancel: Arc::new(AtomicBool::new(false)),
             db_degraded,
             marks_degraded,
             props_degraded,

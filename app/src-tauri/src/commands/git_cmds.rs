@@ -1,6 +1,10 @@
 use super::*;
 use std::io::Read;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 #[derive(Serialize, Deserialize, Default)]
 struct GitConfig {
@@ -25,9 +29,161 @@ fn save_git_config(config_dir: &Path, cfg: &GitConfig) -> Result<(), String> {
     std::fs::write(git_config_path(config_dir), text).map_err(|e| e.to_string())
 }
 
+/// Turn the Windows `ProxyServer` value into a proxy URL. It is either
+/// `host:port` or `proto=host:port;...` (curl cannot read the WinINET setting
+/// itself, which is why Git otherwise goes direct).
+#[cfg(any(windows, test))]
+fn proxy_from_server(server: &str) -> Option<String> {
+    let server = server.trim();
+    if server.is_empty() {
+        return None;
+    }
+    let with_scheme = |addr: &str, scheme: &str| -> String {
+        let addr = addr.trim();
+        if addr.contains("://") { addr.to_string() } else { format!("{scheme}://{addr}") }
+    };
+    if server.contains('=') {
+        let (mut http, mut https, mut socks) = (None, None, None);
+        for part in server.split(';') {
+            let Some((proto, addr)) = part.split_once('=') else { continue };
+            let addr = addr.trim();
+            if addr.is_empty() {
+                continue;
+            }
+            match proto.trim().to_ascii_lowercase().as_str() {
+                "https" => https = Some(addr.to_string()),
+                "http" => http = Some(addr.to_string()),
+                "socks" | "socks5" | "socks5h" => socks = Some(addr.to_string()),
+                _ => {}
+            }
+        }
+        if let Some(a) = https {
+            return Some(with_scheme(&a, "http"));
+        }
+        if let Some(a) = http {
+            return Some(with_scheme(&a, "http"));
+        }
+        if let Some(a) = socks {
+            return Some(with_scheme(&a, "socks5h"));
+        }
+        None
+    } else {
+        Some(with_scheme(server, "http"))
+    }
+}
+
+/// Parse `scutil --proxy` on macOS. HTTPS wins over HTTP, then SOCKS.
+#[cfg(any(target_os = "macos", test))]
+fn parse_scutil_proxy(out: &str) -> Option<String> {
+    let mut vals: HashMap<String, String> = HashMap::new();
+    for line in out.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        vals.insert(k.trim().to_string(), v.trim().to_string());
+    }
+    let get = |prefix: &str| -> Option<(String, u16)> {
+        if vals.get(&format!("{prefix}Enable")).map(String::as_str) != Some("1") {
+            return None;
+        }
+        let host = vals.get(&format!("{prefix}Proxy"))?.trim();
+        let port: u16 = vals.get(&format!("{prefix}Port"))?.parse().ok()?;
+        (!host.is_empty()).then(|| (host.to_string(), port))
+    };
+    let host = |h: &str| if h.contains(':') { format!("[{h}]") } else { h.to_string() };
+    if let Some((h, p)) = get("HTTPS") {
+        return Some(format!("http://{}:{p}", host(&h)));
+    }
+    if let Some((h, p)) = get("HTTP") {
+        return Some(format!("http://{}:{p}", host(&h)));
+    }
+    if let Some((h, p)) = get("SOCKS") {
+        return Some(format!("socks5h://{}:{p}", host(&h)));
+    }
+    None
+}
+
+#[cfg(windows)]
+fn platform_proxy() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled: u32 = key.get_value("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    proxy_from_server(&server)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_proxy() -> Option<String> {
+    // Raw command, not `new_cmd`: this runs while a git command is being built.
+    let out = Command::new("scutil").arg("--proxy").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn platform_proxy() -> Option<String> {
+    // Linux desktop tools export these; the app also inherits them.
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+}
+
+fn proxy_host_port(proxy: &str) -> Option<(String, u16)> {
+    let rest = proxy.split_once("://").map(|(_, r)| r).unwrap_or(proxy);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, port) = stripped.split_once("]:")?;
+        return Some((host.to_string(), port.parse().ok()?));
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    let host = host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    Some((host.to_string(), port))
+}
+
+fn proxy_reachable(proxy: &str) -> bool {
+    let Some((host, port)) = proxy_host_port(proxy) else { return false };
+    let Ok(addrs) = (host.as_str(), port).to_socket_addrs() else { return false };
+    addrs.into_iter().any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok())
+}
+
+/// The system proxy, if one is enabled and actually listening. An explicit
+/// `HTTPS_PROXY`/`HTTP_PROXY` in the environment wins over detection.
+fn system_proxy() -> Option<String> {
+    let explicit = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some());
+    if explicit {
+        return None;
+    }
+    let proxy = platform_proxy()?;
+    proxy_reachable(&proxy).then_some(proxy)
+}
+
 fn new_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    if let Some(proxy) = system_proxy() {
+        // Git's curl backend reads these; the WinINET setting is invisible to it.
+        cmd.env("HTTPS_PROXY", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("https_proxy", &proxy)
+            .env("http_proxy", &proxy);
+        if proxy.starts_with("socks") {
+            cmd.env("ALL_PROXY", &proxy);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -84,6 +240,15 @@ fn resolve_git(config_dir: &Path) -> Option<(String, String)> {
         candidates.push("git");
         candidates.push(r"C:\Program Files\Git\cmd\git.exe");
         candidates.push(r"C:\Program Files (x86)\Git\cmd\git.exe");
+        // Per-user installs (no administrator); also helps after installing Git
+        // while the app is running, before its PATH is refreshed.
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = Path::new(&local).join("Programs").join("Git").join("cmd").join("git.exe");
+            let p = p.to_string_lossy().into_owned();
+            if let Some(ver) = probe_git_version(&p) {
+                return Some((p, ver));
+            }
+        }
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -454,6 +619,64 @@ fn parse_git_progress(line: &str) -> Option<(String, usize, usize)> {
     Some((label, done, total))
 }
 
+/// Feed one chunk of `git clone --progress` stderr through the line splitter.
+/// Git uses `\r` between progress updates, so lines cannot be read with
+/// `BufRead::lines`.
+fn consume_git_output(app: &AppHandle, chunk: &[u8], line_buf: &mut Vec<u8>, err_lines: &mut Vec<String>) {
+    for &b in chunk {
+        if b == b'\r' || b == b'\n' {
+            if !line_buf.is_empty() {
+                let line = String::from_utf8_lossy(line_buf).trim().to_string();
+                line_buf.clear();
+                if let Some((label, done, total)) = parse_git_progress(&line) {
+                    super::bind_progress(app, &label, done, total);
+                } else if !line.is_empty() && !line.starts_with("Cloning into") {
+                    err_lines.push(line);
+                }
+            }
+        } else {
+            line_buf.push(b);
+        }
+    }
+}
+
+/// Kill the clone and its helper processes (git-remote-https on Windows).
+fn kill_git_child(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .creation_flags(0x08000000)
+            .output();
+    }
+    // Also kill the direct child in case taskkill is unavailable.
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn remove_dir_contents(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                let _ = std::fs::remove_dir_all(&p);
+            } else {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+fn cleanup_failed_clone(canon: &Path, created: bool) {
+    if created {
+        let _ = std::fs::remove_dir_all(canon);
+    } else {
+        remove_dir_contents(canon);
+    }
+}
+
 /// Clone a remote Git repository (shallow `--depth 1`) — or bind an already-cloned local
 /// Git repository directly — as a read-only folder library.
 #[tauri::command]
@@ -469,6 +692,7 @@ pub async fn add_git_library(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<StatusDto, String> {
+    state.bind_cancel.store(false, Ordering::SeqCst);
     let url = url.trim().to_string();
     let exts = FolderFilter::parse_exts(&exts);
     if exts.is_empty() {
@@ -553,6 +777,7 @@ pub async fn add_git_library(
             return Err("请填写 Git 仓库地址".into());
         }
         let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        let cancel = state.bind_cancel.clone();
         let clone_res = tauri::async_runtime::spawn_blocking({
             let url = url.clone();
             let canon = canon.clone();
@@ -560,9 +785,15 @@ pub async fn add_git_library(
             let app = app.clone();
             move || {
                 let clone_dest = git_path(&canon);
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("已取消".into());
+                }
                 super::bind_progress(&app, "正在连接远程仓库…", 0, 0);
                 let mut cmd = new_cmd(&git_bin);
-                cmd.args(["clone", "--depth", "1", "--progress"]);
+                // LF everywhere: the same repository is shared with macOS and
+                // may be repackaged as a ZIP; Git for Windows would otherwise
+                // check text out as CRLF.
+                cmd.args(["clone", "--depth", "1", "--progress", "--config", "core.autocrlf=false"]);
                 if let Some(b) = &branch {
                     cmd.args(["-b", b]);
                 }
@@ -571,39 +802,38 @@ pub async fn add_git_library(
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped());
                 let mut child = cmd.spawn().map_err(|e| format!("执行 git clone 失败：{}", e))?;
-                let mut err_lines: Vec<String> = Vec::new();
+                // Read stderr on a helper thread so a cancelled or stalled
+                // clone can still notice the flag and be killed.
+                let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
                 if let Some(mut stderr) = child.stderr.take() {
-                    let mut buf = [0u8; 4096];
-                    let mut line_buf: Vec<u8> = Vec::new();
-                    while let Ok(n) = stderr.read(&mut buf) {
-                        if n == 0 {
-                            break;
-                        }
-                        for &b in &buf[..n] {
-                            if b == b'\r' || b == b'\n' {
-                                if !line_buf.is_empty() {
-                                    let line = String::from_utf8_lossy(&line_buf).trim().to_string();
-                                    line_buf.clear();
-                                    if let Some((label, done, total)) = parse_git_progress(&line) {
-                                        super::bind_progress(&app, &label, done, total);
-                                    } else if !line.is_empty() && !line.starts_with("Cloning into") {
-                                        err_lines.push(line);
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match stderr.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if tx.send(buf[..n].to_vec()).is_err() {
+                                        break;
                                     }
                                 }
-                            } else {
-                                line_buf.push(b);
                             }
                         }
+                    });
+                }
+                let mut err_lines: Vec<String> = Vec::new();
+                let mut line_buf: Vec<u8> = Vec::new();
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        kill_git_child(&mut child);
+                        return Err("已取消".into());
                     }
-                    if !line_buf.is_empty() {
-                        let line = String::from_utf8_lossy(&line_buf).trim().to_string();
-                        if let Some((label, done, total)) = parse_git_progress(&line) {
-                            super::bind_progress(&app, &label, done, total);
-                        } else if !line.is_empty() && !line.starts_with("Cloning into") {
-                            err_lines.push(line);
-                        }
+                    match rx.recv_timeout(Duration::from_millis(120)) {
+                        Ok(chunk) => consume_git_output(&app, &chunk, &mut line_buf, &mut err_lines),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                consume_git_output(&app, b"\n", &mut line_buf, &mut err_lines);
                 let status = child.wait().map_err(|e| format!("等待 git clone 失败：{}", e))?;
                 if !status.success() {
                     let detail = err_lines.join("\n");
@@ -613,6 +843,9 @@ pub async fn add_git_library(
                         format!("git clone 失败：{}", detail)
                     });
                 }
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("已取消".into());
+                }
                 Ok::<_, String>(())
             }
         })
@@ -620,17 +853,46 @@ pub async fn add_git_library(
         .map_err(|e| e.to_string())?;
 
         if let Err(e) = clone_res {
-            if created {
-                let _ = std::fs::remove_dir_all(&canon);
-            }
+            cleanup_failed_clone(Path::new(&canon), created);
             return Err(e);
         }
         url
     };
 
+    match register_remote_library(
+        &state,
+        canon.clone(),
+        title.as_deref(),
+        exts,
+        max_mb,
+        library_id.as_deref(),
+        effective_url,
+        !is_non_empty,
+    ) {
+        Ok(st) => Ok(st),
+        Err(e) => {
+            if !is_non_empty {
+                cleanup_failed_clone(Path::new(&canon), created);
+            }
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn register_remote_library(
+    state: &AppState,
+    canon: String,
+    title: Option<&str>,
+    exts: Vec<String>,
+    max_mb: u64,
+    library_id: Option<&str>,
+    remote: String,
+    cloned_by_app: bool,
+) -> Result<StatusDto, String> {
     let meta = folder::read_library_meta(Path::new(&canon));
-    let fallback_title = repo_name_from_url(&effective_url);
-    let requested_title = title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let fallback_title = repo_name_from_url(&remote);
+    let requested_title = title.map(str::trim).filter(|t| !t.is_empty());
     let lib_title = if let Some(t) = requested_title {
         if t == fallback_title {
             meta.title.clone().unwrap_or_else(|| t.to_string())
@@ -641,37 +903,316 @@ pub async fn add_git_library(
         meta.title.clone().unwrap_or_else(|| fallback_title.clone())
     };
     let custom_title = requested_title.is_some_and(|t| t != fallback_title && meta.title.as_deref() != Some(t));
+    let mut libs = state.libraries.write().unwrap();
+    let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
+    if let Some(c) = folder::conflict(&existing, &canon) {
+        return Err(c);
+    }
+    let preferred_id = library_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| meta.id.as_deref().filter(|id| super::is_valid_library_id(id) && !super::id_taken(&libs, id, None)));
+    // If the package's own ID is valid but taken, keep its stem and number it
+    // (`suodjkb-2`) instead of falling back to a generic `remote-2`.
+    let id_base = meta
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| super::is_valid_library_id(s))
+        .unwrap_or("remote");
+    let id = super::library_id(preferred_id, id_base, &libs)?;
+    libs.push(Library {
+        id,
+        kind: "folder".into(),
+        title: lib_title,
+        source: canon,
+        tree: String::new(),
+        exts,
+        max_mb,
+        writable: false,
+        remote,
+        cloned_by_app,
+        custom_title,
+        ..Default::default()
+    });
+    drop(libs);
+    state.save_registry()?;
+    Ok(status_of(state))
+}
+
+#[derive(Serialize)]
+pub struct GitZipInfoDto {
+    path: String,
+    title: Option<String>,
+    id: Option<String>,
+    remote: String,
+    branch: String,
+    files: usize,
+    bytes: u64,
+    /// The package's own ID is valid and not used by another library.
+    id_available: bool,
+    /// The package's own ID is already used by another library.
+    id_taken: bool,
+    /// ID the add will generate when the package ID cannot be used.
+    auto_id: Option<String>,
+    /// Suggested empty directory under `<data>/remotes`.
+    dest: String,
+}
+
+/// Read a portable Git repository ZIP without extracting it, so the dialog can
+/// show its name, ID and remote and choose a destination.
+#[tauri::command]
+pub async fn inspect_git_zip(path: String, state: State<'_, AppState>) -> Result<GitZipInfoDto, String> {
+    let path = std::fs::canonicalize(path.trim().trim_matches('"')).map_err(|e| e.to_string())?;
+    if !path.is_file() {
+        return Err("请选择一个 ZIP 文件".into());
+    }
+    let info = tauri::async_runtime::spawn_blocking({
+        let path = path.clone();
+        move || smart_library_core::git_package::inspect(&path)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "remote-repo".into());
+    let name = info
+        .title
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stem);
+    let dest = default_remote_dir(&state.data_dir, &repo_name_from_url(&name));
+    let (id_available, id_taken, auto_id) = {
+        let libs = state.libraries.read().unwrap();
+        let id = info.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let taken = id.is_some_and(|x| super::id_taken(&libs, x, None));
+        let valid = id.is_some_and(super::is_valid_library_id);
+        let available = valid && !taken;
+        let auto = if id.is_some() && !available {
+            // Keep the package's own identity as the base: `suodjkb-2`, not
+            // a generic `remote-2`.
+            let base = id.filter(|x| super::is_valid_library_id(x)).unwrap_or("remote");
+            Some(super::new_id(base, &libs))
+        } else {
+            None
+        };
+        (available, taken, auto)
+    };
+    Ok(GitZipInfoDto {
+        path: folder::strip_win_prefix(&path.to_string_lossy()),
+        title: info.title,
+        id: info.id,
+        remote: info.remote,
+        branch: info.branch,
+        files: info.files,
+        bytes: info.bytes,
+        id_available,
+        id_taken,
+        auto_id,
+        dest,
+    })
+}
+
+/// Extract a portable Git repository ZIP (with its `.git` directory) and bind
+/// it as a read-only Git subscription. The repository is validated, including
+/// a clean work tree and LF line endings, because updates use `pull --ff-only`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn add_git_zip(
+    path: String,
+    dest: String,
+    title: Option<String>,
+    exts: String,
+    max_mb: u64,
+    library_id: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<StatusDto, String> {
+    state.bind_cancel.store(false, Ordering::SeqCst);
+    let zip = std::fs::canonicalize(path.trim().trim_matches('"')).map_err(|e| e.to_string())?;
+    if !zip.is_file() {
+        return Err("请选择一个 ZIP 文件".into());
+    }
+    let exts = FolderFilter::parse_exts(&exts);
+    if exts.is_empty() {
+        return Err("请至少填写一种文件后缀".into());
+    }
+    let dest_trimmed = dest.trim().trim_matches('"').to_string();
+    if dest_trimmed.is_empty() {
+        return Err("请指定解压位置".into());
+    }
+    let dest_path = PathBuf::from(&dest_trimmed);
+    let (created, is_non_empty) = if dest_path.exists() {
+        if !dest_path.is_dir() {
+            return Err(format!("目标路径不是文件夹：{}", dest_trimmed));
+        }
+        let mut iter = std::fs::read_dir(&dest_path).map_err(|e| format!("{}: {}", dest_trimmed, e))?;
+        (false, iter.next().is_some())
+    } else {
+        std::fs::create_dir_all(&dest_path).map_err(|e| format!("无法创建目标文件夹 {}：{}", dest_trimmed, e))?;
+        (true, false)
+    };
+    if is_non_empty {
+        if created {
+            let _ = std::fs::remove_dir_all(&dest_path);
+        }
+        return Err("目标文件夹不为空，请选择空目录".into());
+    }
+    let canon = match folder::canonical(&dest_trimmed) {
+        Ok(c) => c,
+        Err(e) => {
+            if created {
+                let _ = std::fs::remove_dir_all(&dest_path);
+            }
+            return Err(e);
+        }
+    };
     {
-        let mut libs = state.libraries.write().unwrap();
+        let libs = state.libraries.read().unwrap();
         let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
         if let Some(c) = folder::conflict(&existing, &canon) {
             if created {
-                let _ = std::fs::remove_dir_all(&canon);
+                let _ = std::fs::remove_dir_all(&dest_path);
             }
             return Err(c);
         }
-        let preferred_id = library_id
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| meta.id.as_deref().filter(|id| super::is_valid_library_id(id) && !super::id_taken(&libs, id, None)));
-        let id = super::library_id(preferred_id, "remote", &libs)?;
-        libs.push(Library {
-            id,
-            kind: "folder".into(),
-            title: lib_title,
-            source: canon,
-            tree: String::new(),
-            exts,
-            max_mb,
-            writable: false,
-            remote: effective_url,
-            cloned_by_app: !is_non_empty,
-            custom_title,
-            ..Default::default()
-        });
     }
-    state.save_registry()?;
-    Ok(status_of(&state))
+
+    let info = match tauri::async_runtime::spawn_blocking({
+        let zip = zip.clone();
+        move || smart_library_core::git_package::inspect(&zip)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    {
+        Ok(i) => i,
+        Err(e) => {
+            cleanup_failed_clone(Path::new(&canon), created);
+            return Err(e);
+        }
+    };
+
+    // The dialog fills the ID from the package's `.meta.json`. If that same ID
+    // is already used on this machine, fall back to a generated one instead of
+    // failing; a manually typed different ID still has to be free.
+    let package_id = info.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut effective_id = library_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(id) = effective_id {
+        let libs = state.libraries.read().unwrap();
+        if !super::is_valid_library_id(id) {
+            cleanup_failed_clone(Path::new(&canon), created);
+            return Err("知识库 ID 须以小写字母或数字开头，只能包含小写字母、数字、连字符和下划线，最多 64 位".into());
+        }
+        if super::id_taken(&libs, id, None) {
+            if package_id == Some(id) {
+                effective_id = None;
+            } else {
+                cleanup_failed_clone(Path::new(&canon), created);
+                return Err("知识库 ID 已被使用".into());
+            }
+        }
+    }
+
+    if state.bind_cancel.load(Ordering::SeqCst) {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err("已取消".into());
+    }
+    super::bind_progress(&app, "正在解压 Git 仓库包…", 0, 0);
+    let cancel = state.bind_cancel.clone();
+    let extracted = tauri::async_runtime::spawn_blocking({
+        let zip = zip.clone();
+        let canon = canon.clone();
+        let app = app.clone();
+        move || {
+            let mut last = std::time::Instant::now();
+            smart_library_core::git_package::extract(
+                &zip,
+                Path::new(&canon),
+                |done, total| {
+                    if done == total || last.elapsed() >= Duration::from_millis(120) {
+                        super::bind_progress(&app, "正在解压 Git 仓库包…", done, total);
+                        last = std::time::Instant::now();
+                    }
+                },
+                || cancel.load(Ordering::SeqCst),
+            )
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if let Err(e) = extracted {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err(e);
+    }
+    if state.bind_cancel.load(Ordering::SeqCst) {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err("已取消".into());
+    }
+
+    let Some((git, _)) = resolve_git(&state.config_dir) else {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err("未检测到 Git，无法验证压缩包里的仓库".into());
+    };
+    if git_stdout(&git, &canon, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err("压缩包里的 .git 不是可用的仓库根目录".into());
+    }
+    let Some((remote, _branch)) = detect_local_git_repo(&git, &canon) else {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err("压缩包里的 .git 不是可用的仓库根目录".into());
+    };
+    if remote.trim().is_empty() {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err("压缩包里的仓库没有配置远程地址（remote），无法订阅更新".into());
+    }
+    if !smart_library_core::git_package::remote_is_portable(&remote) {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err(format!(
+            "压缩包里的远程地址是本地路径（{remote}），换一台电脑后无法更新。请在打包前把 origin 设为远程仓库地址。"
+        ));
+    }
+    match is_dirty(&git, &canon) {
+        Ok(false) => {}
+        Ok(true) => {
+            cleanup_failed_clone(Path::new(&canon), created);
+            return Err("压缩包里的仓库有未提交的修改，无法作为可更新的订阅库。请在打包前提交并推送所有改动。".into());
+        }
+        Err(e) => {
+            cleanup_failed_clone(Path::new(&canon), created);
+            return Err(e);
+        }
+    }
+    if let Some(eol) = git_stdout(&git, &canon, &["ls-files", "--eol"]) {
+        if eol.lines().any(|l| l.contains("w/crlf")) {
+            cleanup_failed_clone(Path::new(&canon), created);
+            return Err("压缩包里的文本是 Windows 换行（CRLF），换到 Mac 上会被当成已修改。请用 `git clone --config core.autocrlf=false` 重新打包。".into());
+        }
+    }
+    // Keep future checkouts on LF too; the package is meant to travel.
+    let _ = new_cmd(&git)
+        .args(["-C", &git_path(&canon), "config", "core.autocrlf", "false"])
+        .output();
+    if state.bind_cancel.load(Ordering::SeqCst) {
+        cleanup_failed_clone(Path::new(&canon), created);
+        return Err("已取消".into());
+    }
+
+    match register_remote_library(
+        &state,
+        canon.clone(),
+        title.as_deref(),
+        exts,
+        max_mb,
+        effective_id,
+        remote,
+        false,
+    ) {
+        Ok(st) => Ok(st),
+        Err(e) => {
+            cleanup_failed_clone(Path::new(&canon), created);
+            Err(e)
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1462,5 +2003,54 @@ mod tests {
     fn normalize_git_url_handles_non_ascii_without_git_suffix() {
         assert_eq!(normalize_git_url("https://example.org/文库"), "https://example.org/文库");
         assert_eq!(normalize_git_url("https://example.org/文库.GIT/"), "https://example.org/文库");
+    }
+
+    #[test]
+    fn windows_proxy_server_forms() {
+        assert_eq!(proxy_from_server("127.0.0.1:7890").as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            proxy_from_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            proxy_from_server("socks=127.0.0.1:7890").as_deref(),
+            Some("socks5h://127.0.0.1:7890")
+        );
+        assert_eq!(proxy_from_server("  "), None);
+    }
+
+    #[test]
+    fn scutil_proxy_prefers_https_then_http_then_socks() {
+        let https = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n}\n";
+        assert_eq!(parse_scutil_proxy(https).as_deref(), Some("http://127.0.0.1:7890"));
+        let socks = "<dictionary> {\n  SOCKSEnable : 1\n  SOCKSProxy : ::1\n  SOCKSPort : 7891\n}\n";
+        assert_eq!(parse_scutil_proxy(socks).as_deref(), Some("socks5h://[::1]:7891"));
+        let off = "<dictionary> {\n  HTTPSEnable : 0\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n}\n";
+        assert_eq!(parse_scutil_proxy(off), None);
+    }
+
+    #[test]
+    fn proxy_host_port_parses_schemes_and_ipv6() {
+        assert_eq!(proxy_host_port("http://127.0.0.1:7890"), Some(("127.0.0.1".into(), 7890)));
+        assert_eq!(proxy_host_port("socks5h://[::1]:7891"), Some(("::1".into(), 7891)));
+        assert_eq!(proxy_host_port("127.0.0.1:7890"), Some(("127.0.0.1".into(), 7890)));
+        assert_eq!(proxy_host_port("bad"), None);
+    }
+
+    #[test]
+    fn auto_id_keeps_the_package_stem() {
+        let libs = vec![Library { id: "suodjkb".into(), ..Default::default() }];
+        assert_eq!(super::new_id("suodjkb", &libs), "suodjkb-2");
+    }
+
+    #[test]
+    fn new_cmd_carries_a_detected_system_proxy() {
+        let Some(proxy) = system_proxy() else { return };
+        let cmd = new_cmd("git");
+        let want = std::ffi::OsStr::new(&proxy);
+        assert!(
+            cmd.get_envs().any(|(k, v)| k == std::ffi::OsStr::new("HTTPS_PROXY") && v == Some(want)),
+            "new_cmd did not pass the detected proxy"
+        );
     }
 }
