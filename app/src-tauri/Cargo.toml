@@ -1,6 +1,6 @@
 [package]
 name = "smart-library-app"
-version = "26.11.30"
+version = "26.12.5"
 description = "Smart Library desktop app (Tauri 2)"
 edition = "2021"
 
