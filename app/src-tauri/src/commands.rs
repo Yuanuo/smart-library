@@ -1598,10 +1598,10 @@ fn status_of(state: &AppState) -> StatusDto {
                 // every entry and would keep the tree blank for seconds
                 (zim_probe_error(&l.source), zim_version(&l.source).ok())
             } else if l.kind == "notes" {
-                match state.notes(&l) {
-                    Ok(n) => (None, Some(n.fingerprint())),
-                    Err(e) => (Some(e), None),
-                }
+                // SQLite notes libraries sync incrementally from their change journal
+                // before search (`flush_dirty` -> `sync_notes_index`); reporting a live
+                // revision as `data_version` would falsely show "索引过期" after edits.
+                (state.notes(&l).err(), None)
             } else if l.kind == "folder" {
                 (state.folder(&l).err(), None)
             } else {
