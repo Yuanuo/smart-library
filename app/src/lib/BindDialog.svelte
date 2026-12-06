@@ -103,6 +103,7 @@
   let writable = $state(false); // read-write mode: the user must accept the rules (confirmWritable)
   let path = $state("");
   let libraryId = $state("");
+  let cbetaLibId = $state("");
   let libraryIds = $state({});
   let src = $state(null);
   let error = $state("");
@@ -237,6 +238,8 @@
     try {
       src = await api.inspectSource(path);
       cbetaTree = src.default_cbeta_tree ?? "";
+      cbetaLibId = "";
+      libraryIds = {};
       html = Object.fromEntries(src.trees.filter((t) => t.group === "html").map((t) => [t.id, !!t.bound_as]));
     } catch (e) {
       src = null;
@@ -630,7 +633,9 @@
         return;
       }
       const newHtml = htmlTrees.filter((t) => html[t.id] && !t.bound_as).map((t) => t.id);
-      const st = await api.bindLibraries(src.path, cbetaTree || null, newHtml, libraryIds);
+      const ids = { ...libraryIds };
+      if (cbetaTree && cbetaLibId.trim()) ids[cbetaTree] = cbetaLibId.trim();
+      const st = await api.bindLibraries(src.path, cbetaTree || null, newHtml, ids);
       onbound(st);
     } catch (e) {
       // giving up on a huge ZIM or a slow clone is a choice, not a failure
@@ -1238,10 +1243,10 @@
                     <div class="gh-row">
                       <div class="gh-row-info">
                         <label class="gh-row-title" for="cbeta-lib-id">CBETA 知识库 ID</label>
-                        <p class="gh-row-desc muted">留空自动生成，创建后不可改</p>
+                        <p class="gh-row-desc muted">留空默认使用 cbeta，创建后不可改</p>
                       </div>
                       <div class="gh-row-ctrl">
-                        <input id="cbeta-lib-id" type="text" class="gh-ctrl-sm" bind:value={libraryIds[cbetaTree]} placeholder="留空自动生成" title={ID_TITLE} disabled={busy} />
+                        <input id="cbeta-lib-id" type="text" class="gh-ctrl-sm" bind:value={cbetaLibId} placeholder="cbeta" title={ID_TITLE} disabled={busy} />
                       </div>
                     </div>
                   {/if}
@@ -1268,7 +1273,7 @@
                           type="text"
                           class="gh-ctrl-sm"
                           bind:value={libraryIds[t.id]}
-                          placeholder="ID（留空自动）"
+                          placeholder={`默认 ${t.code.toLowerCase()}`}
                           title={ID_TITLE}
                           aria-label="{t.title} 的知识库 ID"
                           disabled={busy}
@@ -1442,7 +1447,8 @@
   .gh-row-ctrl { flex: none; }
   .gh-ctrl-wide { width: 290px; }
   .gh-ctrl-med { width: 240px; }
-  .gh-ctrl-sm { width: 160px; }
+  .gh-ctrl-sm,
+  .gh-form input[type="text"].gh-ctrl-sm { width: 160px; flex: none; }
   .gh-ctrl-inline { display: flex; align-items: center; gap: 6px; font-size: 13px; }
 
   .gh-env-status {
