@@ -148,6 +148,8 @@ pub struct AppState {
     indexes: RwLock<HashMap<String, Arc<SearchIndex>>>,
     /// title quick search, per library (built on first use)
     titles: RwLock<HashMap<String, Arc<TitleIndex>>>,
+    /// disk-backed SQLite title stores for large ZIM archives (>= LARGE_ZIM_ENTRIES)
+    zim_title_stores: RwLock<HashMap<String, (String, Arc<smart_library_core::zim_titles::ZimTitleStore>)>>,
     /// nav folder -> ancestors, per library, with the stamp it was built for.
     /// Building it walks the whole navigation tree, so it is kept between
     /// property dialogs.
@@ -289,6 +291,7 @@ impl AppState {
             restored_marks_wins: Mutex::new(restored_marks_wins),
             indexes: RwLock::new(HashMap::new()),
             titles: RwLock::new(HashMap::new()),
+            zim_title_stores: RwLock::new(HashMap::new()),
             nav_ancestors: Mutex::new(HashMap::new()),
             titles_version: AtomicU64::new(1),
             titles_building: Mutex::new(HashSet::new()),
@@ -500,19 +503,25 @@ impl AppState {
             if *old == stamp { return Ok(z.clone()); }
         }
         let path = Path::new(&lib.source);
-        let cache = std::fs::read(self.zim_cache_path(&lib.id)).ok();
-        let z = match cache.as_deref().and_then(|b| smart_library_core::zim::Zim::restore_cached(path, b, &stamp)) {
-            Some(z) => z,
-            None => {
-                let z = match progress {
-                    Some(cb) => smart_library_core::zim::Zim::open_with(path, |done, total| {
-                        cb(done, total);
-                        true
-                    })?,
-                    None => smart_library_core::zim::Zim::open(path)?,
-                };
-                self.write_zim_cache(&lib.id, &z, &stamp);
-                z
+        let is_large = smart_library_core::zim::Zim::probe(path)
+            .is_ok_and(|info| info.entries >= smart_library_core::zim::LARGE_ZIM_ENTRIES);
+        let z = if is_large {
+            smart_library_core::zim::Zim::open_lazy(path)?
+        } else {
+            let cache = std::fs::read(self.zim_cache_path(&lib.id)).ok();
+            match cache.as_deref().and_then(|b| smart_library_core::zim::Zim::restore_cached(path, b, &stamp)) {
+                Some(z) => z,
+                None => {
+                    let z = match progress {
+                        Some(cb) => smart_library_core::zim::Zim::open_with(path, |done, total| {
+                            cb(done, total);
+                            true
+                        })?,
+                        None => smart_library_core::zim::Zim::open(path)?,
+                    };
+                    self.write_zim_cache(&lib.id, &z, &stamp);
+                    z
+                }
             }
         };
         let z = Arc::new(Mutex::new(z));
@@ -525,6 +534,85 @@ impl AppState {
     /// Where the parsed entry table of a ZIM is kept (see `Zim::store_entries`).
     fn zim_cache_path(&self, id: &str) -> PathBuf {
         self.data_dir.join("repos").join(id).join("zim.bin")
+    }
+
+    /// Disk-backed SQLite title index for large ZIM archives.
+    fn zim_titles_db_path(&self, id: &str) -> PathBuf {
+        self.data_dir.join("repos").join(id).join("titles.db")
+    }
+
+    fn is_large_zim_lib(&self, lib: &Library) -> bool {
+        lib.kind == "zim"
+            && smart_library_core::zim::Zim::probe(Path::new(&lib.source))
+                .is_ok_and(|info| info.entries >= smart_library_core::zim::LARGE_ZIM_ENTRIES)
+    }
+
+    fn zim_title_stamp(&self, lib: &Library) -> Option<String> {
+        zim_version(&lib.source)
+            .ok()
+            .map(|v| format!("zim:{v}:v{}", smart_library_core::search::INDEX_VERSION))
+    }
+
+    /// Return an already-built SQLite title store for a large ZIM without blocking to build it.
+    pub(crate) fn zim_title_store_if_ready(
+        &self,
+        lib: &Library,
+    ) -> Option<Arc<smart_library_core::zim_titles::ZimTitleStore>> {
+        if lib.kind != "zim" {
+            return None;
+        }
+        let stamp = self.zim_title_stamp(lib)?;
+        if let Some((old, s)) = self.zim_title_stores.read().unwrap().get(&lib.id) {
+            if *old == stamp {
+                return Some(s.clone());
+            }
+        }
+        let db_path = self.zim_titles_db_path(&lib.id);
+        let store = smart_library_core::zim_titles::ZimTitleStore::open_if_valid(&db_path, &stamp)?;
+        let store = Arc::new(store);
+        self.zim_title_stores
+            .write()
+            .unwrap()
+            .insert(lib.id.clone(), (stamp, store.clone()));
+        Some(store)
+    }
+
+    /// Open (or stream-build once on disk) the SQLite title store for a large ZIM.
+    fn zim_title_store_with(
+        &self,
+        lib: &Library,
+        progress: Option<&dyn Fn(usize, usize)>,
+    ) -> Result<Arc<smart_library_core::zim_titles::ZimTitleStore>, String> {
+        let stamp = self
+            .zim_title_stamp(lib)
+            .ok_or_else(|| format!("无法读取 ZIM 版本：{}", lib.source))?;
+        if let Some((old, s)) = self.zim_title_stores.read().unwrap().get(&lib.id) {
+            if *old == stamp {
+                return Ok(s.clone());
+            }
+        }
+        let db_path = self.zim_titles_db_path(&lib.id);
+        let store = match smart_library_core::zim_titles::ZimTitleStore::open_if_valid(&db_path, &stamp) {
+            Some(s) => s,
+            None => smart_library_core::zim_titles::ZimTitleStore::build_from_zim(
+                Path::new(&lib.source),
+                &db_path,
+                &stamp,
+                |done, total| {
+                    if let Some(cb) = progress {
+                        cb(done, total);
+                    }
+                    true
+                },
+            )?,
+        };
+        let store = Arc::new(store);
+        self.zim_title_stores
+            .write()
+            .unwrap()
+            .insert(lib.id.clone(), (stamp, store.clone()));
+        self.titles_version.fetch_add(1, Ordering::Relaxed);
+        Ok(store)
     }
 
     fn write_zim_cache(&self, id: &str, z: &smart_library_core::zim::Zim, source: &str) {
@@ -1123,6 +1211,7 @@ impl AppState {
         if old.source != libs[pos].source {
             self.html.write().unwrap().remove(id);
             self.zims.write().unwrap().remove(id);
+            self.zim_title_stores.write().unwrap().remove(id);
             self.cbeta_nav_ids.write().unwrap().remove(id);
             self.sidecar_seen.lock().unwrap().remove(id);
             if !libs.iter().any(|l| l.source == old.source) {
@@ -1130,6 +1219,7 @@ impl AppState {
             }
             let _ = std::fs::remove_file(self.titles_cache_path(id));
             let _ = std::fs::remove_file(self.zim_cache_path(id));
+            let _ = std::fs::remove_file(self.zim_titles_db_path(id));
         }
         Ok(())
     }
@@ -1516,7 +1606,8 @@ pub fn asset(state: &AppState, url_path: &str) -> Option<(Vec<u8>, &'static str)
         let z = state.zim(&lib).ok()?;
         let mut z = z.lock().ok()?;
         let i = z.entry_index(path)?;
-        let mime = match z.entries[i].mime.as_deref()? {
+        let mime_owned = z.entry_mime(i)?;
+        let mime = match mime_owned.as_str() {
             "image/png" => "image/png", "image/jpeg" => "image/jpeg", "image/gif" => "image/gif", "image/webp" => "image/webp", _ => return None,
         };
         return Some((z.read(i).ok()?, mime));
@@ -1613,21 +1704,33 @@ fn status_of(state: &AppState) -> StatusDto {
                 // every entry and would keep the tree blank for seconds
                 (zim_probe_error(&l.source), zim_version(&l.source).ok())
             } else if l.kind == "notes" {
-                // SQLite notes libraries sync incrementally from their change journal
-                // before search (`flush_dirty` -> `sync_notes_index`); reporting a live
-                // revision as `data_version` would falsely show "索引过期" after edits.
-                (state.notes(&l).err(), None)
+                // Lazily open notes.db when the library tree or a note is accessed,
+                // rather than running diary/floor scans synchronously during status.
+                (None, None)
             } else if l.kind == "folder" {
-                (state.folder(&l).err(), None)
+                // `source_is_missing` already verified the folder exists; defer
+                // `sidecar_load` and property-change checks until the folder is accessed.
+                (None, None)
             } else {
-                let bc = state.bookcase_of(&l);
-                (bc.as_ref().err().cloned(), bc.as_ref().ok().map(|b| b.data_version()))
+                // Lazily open CBETA/HTML bookcases when their tree or documents are
+                // accessed; if already cached in memory, report its data_version.
+                let cached = state.sources.read().unwrap().get(&l.source).cloned();
+                (None, cached.map(|b| b.data_version()))
             };
             let dir = state.index_dir(&l.id);
             let writable = l.writable || l.kind == "notes";
-            let index_data_version = SearchIndex::data_version(&dir);
-            let index_ready = state.index(&l.id).is_some() && (l.kind != "zim" || data_version.is_some() && data_version == index_data_version);
-            let index_outdated = !index_ready && error.is_none() && dir.join("smart-library-index.json").exists();
+            let rebuild_required = dir.join("rebuild-required").exists();
+            let probed = SearchIndex::probe(&dir);
+            let index_data_version = probed.as_ref().and_then(|(_, v)| v.clone());
+            let index_has_meta = probed.is_some();
+            let index_probe_ok = probed.is_some_and(|(ok, _)| ok);
+            // Do NOT call `state.index(&l.id)` here: opening Tantivy readers for every
+            // bound library synchronously blocks startup before the root tree can render.
+            let index_ready = error.is_none()
+                && !rebuild_required
+                && (state.indexes.read().unwrap().contains_key(&l.id) || index_probe_ok)
+                && (l.kind != "zim" || (data_version.is_some() && data_version == index_data_version));
+            let index_outdated = !index_ready && error.is_none() && index_has_meta;
             let index_issues = index_cmds::index_issue_count(&dir);
             let is_git_repo = l.kind == "folder" && l.remote.is_empty() && Path::new(&l.source).join(".git").exists();
             LibraryDto {
@@ -1718,24 +1821,58 @@ pub async fn add_zim(
 ) -> Result<StatusDto, String> {
     let path = std::fs::canonicalize(path.trim().trim_matches('"')).map_err(|e| e.to_string())?;
     state.bind_cancel.store(false, Ordering::SeqCst);
-    bind_progress(&app, "正在读取 ZIM…", 0, 0);
-    let z = smart_library_core::zim::Zim::open_with(&path, |done, total| {
-        bind_progress(&app, "正在读取 ZIM…", done, total);
-        !state.bind_cancel.load(Ordering::SeqCst)
-    })?;
+    let info = smart_library_core::zim::Zim::probe(&path)?;
+    let is_large = info.entries >= smart_library_core::zim::LARGE_ZIM_ENTRIES;
     let stamp = zim_version(&path.to_string_lossy())?;
-    let path = folder::strip_win_prefix(&path.to_string_lossy());
+    let title_stamp = format!("zim:{stamp}:v{}", smart_library_core::search::INDEX_VERSION);
+    let clean_path = folder::strip_win_prefix(&path.to_string_lossy());
+    let (z, prebuilt_id, prebuilt_store) = if is_large {
+        // Check duplicate before spending time building the SQLite title store.
+        let id = {
+            let libs = state.libraries.read().unwrap();
+            if libs.iter().any(|l| l.kind == "zim" && same_path(&l.source, &clean_path)) {
+                return Err("这个 ZIM 数据包已经绑定".into());
+            }
+            self::library_id(library_id.as_deref(), "zim", &libs)?
+        };
+        bind_progress(&app, "正在建立 ZIM 标题索引…", 0, info.entries);
+        let z = smart_library_core::zim::Zim::open_lazy(&path)?;
+        let db_path = state.zim_titles_db_path(&id);
+        let store = smart_library_core::zim_titles::ZimTitleStore::build_from_zim(
+            &path,
+            &db_path,
+            &title_stamp,
+            |done, total| {
+                bind_progress(&app, "正在建立 ZIM 标题索引…", done, total);
+                !state.bind_cancel.load(Ordering::SeqCst)
+            },
+        )?;
+        (z, Some(id), Some(Arc::new(store)))
+    } else {
+        bind_progress(&app, "正在读取 ZIM…", 0, 0);
+        let z = smart_library_core::zim::Zim::open_with(&path, |done, total| {
+            bind_progress(&app, "正在读取 ZIM…", done, total);
+            !state.bind_cancel.load(Ordering::SeqCst)
+        })?;
+        (z, None, None)
+    };
     let id = {
         let mut libs = state.libraries.write().unwrap();
-        if libs.iter().any(|l| l.kind == "zim" && same_path(&l.source, &path)) { return Err("这个 ZIM 数据包已经绑定".into()); }
-        let title = Path::new(&path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "ZIM".into());
-        let id = self::library_id(library_id.as_deref(), "zim", &libs)?;
-        libs.push(Library { id: id.clone(), kind: "zim".into(), title, source: path, tree: String::new(), exts: vec![], max_mb: 0, writable: false, remote: String::new(), ..Default::default() });
+        if libs.iter().any(|l| l.kind == "zim" && same_path(&l.source, &clean_path)) { return Err("这个 ZIM 数据包已经绑定".into()); }
+        let title = Path::new(&clean_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "ZIM".into());
+        let id = match prebuilt_id {
+            Some(id) => id,
+            None => self::library_id(library_id.as_deref(), "zim", &libs)?,
+        };
+        libs.push(Library { id: id.clone(), kind: "zim".into(), title, source: clean_path, tree: String::new(), exts: vec![], max_mb: 0, writable: false, remote: String::new(), ..Default::default() });
         id
     };
-    // Keep what was just read: a big archive takes minutes to open, and
-    // indexing would open it again from the start otherwise.
-    state.write_zim_cache(&id, &z, &stamp);
+    if let Some(store) = prebuilt_store {
+        state.zim_title_stores.write().unwrap().insert(id.clone(), (title_stamp, store));
+    } else {
+        // Keep what was just read for small/medium ZIMs.
+        state.write_zim_cache(&id, &z, &stamp);
+    }
     state.zims.write().unwrap().insert(id, (stamp, Arc::new(Mutex::new(z))));
     state.save_registry()?;
     bind_progress(&app, "完成", 1, 1);
@@ -2236,9 +2373,11 @@ fn relink_library_inner(
             // explicitly drop package caches that `edit_library_source` only clears on path change.
             state.html.write().unwrap().remove(tid);
             state.zims.write().unwrap().remove(tid);
+            state.zim_title_stores.write().unwrap().remove(tid);
             state.cbeta_nav_ids.write().unwrap().remove(tid);
             let _ = std::fs::remove_file(state.titles_cache_path(tid));
             let _ = std::fs::remove_file(state.zim_cache_path(tid));
+            let _ = std::fs::remove_file(state.zim_titles_db_path(tid));
         }
     }
 
@@ -4356,7 +4495,7 @@ fn open_node_inner(
         let (title, a, ranges, hits, first_hit_lb) = {
             let mut z = z.lock().unwrap();
             let i = z.entry_index(&path).ok_or("ZIM 文章不存在")?;
-            let title = z.entries[i].title.clone();
+            let title = z.entry_title(i).ok_or("ZIM 文章不存在")?;
             let plain = z.article(i, None)?;
             let (ranges, hits, first_hit_lb) = hits_of(&plain.search_view(), query.as_deref(), phrase);
             let a = z.article(i, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
@@ -5213,9 +5352,9 @@ pub async fn resolve_node(
     if l.kind == "zim" {
         let path = path.ok_or("没有指定文章")?;
         let z = state.zim(&l)?;
-        let z = z.lock().unwrap();
+        let mut z = z.lock().unwrap();
         let i = z.entry_index(&path).ok_or("ZIM 文章不存在")?;
-        let title = z.entries[i].title.clone();
+        let title = z.entry_title(i).ok_or("ZIM 文章不存在")?;
         drop(z);
         return Ok(make_dto(None, path, title));
     }
@@ -5880,28 +6019,63 @@ pub async fn quick_search(
         None => None,
     };
     let mut counts = Vec::new();
-    let mut all = Vec::new(); // (rank, library order, entry)
-    for (n, (l, t)) in indexes.iter().enumerate() {
-        let mut m = if command { Vec::new() } else { t.search_with_pinyin(&words, use_pinyin) };
-        if let Some((wl, w)) = &within {
-            if &l.id != wl {
-                m.clear();
-            } else {
-                let books: HashSet<&str> = w.books.iter().map(|s| s.as_str()).collect();
-                let paths: HashSet<&str> = w.paths.iter().map(|s| s.as_str()).collect();
-                m.retain(|(_, i)| {
-                    let e = &t.entries[*i];
-                    t.book_id(e).is_some_and(|b| books.contains(b)) || e.path.as_deref().is_some_and(|p| paths.contains(p))
+    enum QuickHit {
+        Mem(usize),
+        DiskZim { path: String, title: String },
+    }
+    let mut all: Vec<(smart_library_core::titles::Rank, usize, usize, QuickHit)> = Vec::new();
+    for (n, (l, src)) in indexes.iter().enumerate() {
+        match src {
+            TitleSource::Mem(t) => {
+                let mut m = if command { Vec::new() } else { t.search_with_pinyin(&words, use_pinyin) };
+                if let Some((wl, w)) = &within {
+                    if &l.id != wl {
+                        m.clear();
+                    } else {
+                        let books: HashSet<&str> = w.books.iter().map(|s| s.as_str()).collect();
+                        let paths: HashSet<&str> = w.paths.iter().map(|s| s.as_str()).collect();
+                        m.retain(|(_, i)| {
+                            let e = &t.entries[*i];
+                            t.book_id(e).is_some_and(|b| books.contains(b)) || e.path.as_deref().is_some_and(|p| paths.contains(p))
+                        });
+                    }
+                }
+                counts.push(LibCountDto {
+                    id: l.id.clone(),
+                    title: l.title.clone(),
+                    count: m.len(),
                 });
+                if lib.as_deref().is_none_or(|id| id == l.id) {
+                    all.extend(m.into_iter().map(|(r, i)| (r, n, i, QuickHit::Mem(i))));
+                }
             }
-        }
-        counts.push(LibCountDto {
-            id: l.id.clone(),
-            title: l.title.clone(),
-            count: m.len(),
-        });
-        if lib.as_deref().is_none_or(|id| id == l.id) {
-            all.extend(m.into_iter().map(|(r, i)| (r, n, i)));
+            TitleSource::DiskZim(store) => {
+                let excluded = within.as_ref().is_some_and(|(wl, _)| &l.id != wl);
+                let (cnt, mut m) = if command || excluded {
+                    (0, Vec::new())
+                } else {
+                    let aliases = state.library_aliases(l);
+                    store.search(&words, &aliases, limit)
+                };
+                if let Some((wl, w)) = &within {
+                    if &l.id == wl {
+                        let paths: HashSet<&str> = w.paths.iter().map(|s| s.as_str()).collect();
+                        m.retain(|(_, p, _)| paths.contains(p.as_str()));
+                    }
+                }
+                counts.push(LibCountDto {
+                    id: l.id.clone(),
+                    title: l.title.clone(),
+                    count: if within.is_some() { m.len() } else { cnt },
+                });
+                if lib.as_deref().is_none_or(|id| id == l.id) {
+                    all.extend(
+                        m.into_iter()
+                            .enumerate()
+                            .map(|(ord, (r, path, title))| (r, n, ord, QuickHit::DiskZim { path, title })),
+                    );
+                }
+            }
         }
     }
     // a `#` command, or a pasted CBETA citation `(CBETA 2025.Q1, T15, no.
@@ -5950,36 +6124,53 @@ pub async fn quick_search(
     }
     let total = all.len();
     let items = if limit < total {
-        all.select_nth_unstable(limit);
+        all.select_nth_unstable_by(limit, |a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         &mut all[..limit]
     } else {
         &mut all[..]
     };
-    items.sort_unstable();
+    items.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
     let items = items
         .iter()
-        .map(|&(_, n, i)| {
-            let (l, t) = &indexes[n];
-            let e = &t.entries[i];
-            let kind = e.kind.as_str();
-            let parent_title = if kind != "folder" {
-                e.path
-                    .as_deref()
-                    .and_then(|p| state.chapter_parent_title(l, t.book_id(e), p))
-            } else {
-                None
-            };
-            QuickItemDto {
-                lib: l.id.clone(),
-                kind,
-                title: e.title.clone(),
-                parent_title,
-                context: t.context(e).to_string(),
-                author: t.author(e).to_string(),
-                book_id: t.book_id(e).map(|s| s.to_string()),
-                path: e.path.clone(),
-                lb: e.lb.clone(),
-                quote: None,
+        .map(|(_, n, _, hit)| {
+            let (l, src) = &indexes[*n];
+            match (src, hit) {
+                (TitleSource::Mem(t), QuickHit::Mem(i)) => {
+                    let e = &t.entries[*i];
+                    let kind = e.kind.as_str();
+                    let parent_title = if kind != "folder" {
+                        e.path
+                            .as_deref()
+                            .and_then(|p| state.chapter_parent_title(l, t.book_id(e), p))
+                    } else {
+                        None
+                    };
+                    QuickItemDto {
+                        lib: l.id.clone(),
+                        kind,
+                        title: e.title.clone(),
+                        parent_title,
+                        context: t.context(e).to_string(),
+                        author: t.author(e).to_string(),
+                        book_id: t.book_id(e).map(|s| s.to_string()),
+                        path: e.path.clone(),
+                        lb: e.lb.clone(),
+                        quote: None,
+                    }
+                }
+                (_, QuickHit::DiskZim { path, title }) => QuickItemDto {
+                    lib: l.id.clone(),
+                    kind: "article",
+                    title: title.clone(),
+                    parent_title: None,
+                    context: l.title.clone(),
+                    author: String::new(),
+                    book_id: None,
+                    path: Some(path.clone()),
+                    lb: None,
+                    quote: None,
+                },
+                _ => unreachable!(),
             }
         })
         .collect::<Vec<_>>();
@@ -6009,11 +6200,27 @@ pub async fn citation_command(text: String) -> Result<Option<PastedCiteDto>, Str
     }))
 }
 
+enum TitleSource {
+    Mem(Arc<TitleIndex>),
+    DiskZim(Arc<smart_library_core::zim_titles::ZimTitleStore>),
+}
+
 /// The title lists of the libraries that can be read, built in parallel
 /// the first time (a library that cannot be opened is left out).
-fn titles_of(state: &AppState, libs: &[Library]) -> Vec<(Library, Arc<TitleIndex>)> {
+fn titles_of(state: &AppState, libs: &[Library]) -> Vec<(Library, TitleSource)> {
     std::thread::scope(|s| {
-        let jobs: Vec<_> = libs.iter().map(|l| s.spawn(move || state.titles(l).ok())).collect();
+        let jobs: Vec<_> = libs
+            .iter()
+            .map(|l| {
+                s.spawn(move || {
+                    if state.is_large_zim_lib(l) {
+                        state.zim_title_store_with(l, None).ok().map(TitleSource::DiskZim)
+                    } else {
+                        state.titles(l).ok().map(TitleSource::Mem)
+                    }
+                })
+            })
+            .collect();
         libs.iter()
             .zip(jobs)
             .filter_map(|(l, j)| j.join().ok().flatten().map(|t| (l.clone(), t)))
@@ -6077,6 +6284,22 @@ pub async fn prepare_titles(app: AppHandle) -> Result<(), String> {
             for l in &libs {
                 let app = app.clone();
                 s.spawn(move || {
+                    if st.is_large_zim_lib(l) {
+                        if st.zim_title_store_if_ready(l).is_some() {
+                            return;
+                        }
+                        if !st.titles_building.lock().unwrap().insert(l.id.clone()) {
+                            return;
+                        }
+                        let emit = |done: usize, total: usize| {
+                            let _ = app.emit("titles-progress", TitlesProgressDto { lib: l.id.clone(), done, total });
+                        };
+                        emit(0, 0);
+                        let _ = st.zim_title_store_with(l, Some(&emit));
+                        st.titles_building.lock().unwrap().remove(&l.id);
+                        let _ = app.emit("titles-done", TitlesDoneDto { lib: l.id.clone() });
+                        return;
+                    }
                     if st.titles.read().unwrap().contains_key(&l.id) {
                         return;
                     }
@@ -6134,19 +6357,27 @@ pub async fn resolve_book_refs(
     state: State<'_, AppState>,
 ) -> Result<ResolveBookRefsDto, String> {
     let libs = state.libraries.read().unwrap().clone();
-    let mut ready: Vec<(Library, Arc<TitleIndex>)> = Vec::with_capacity(libs.len());
+    let mut ready: Vec<(Library, TitleSource)> = Vec::with_capacity(libs.len());
     let mut pending = false;
 
     for l in &libs {
+        if state.is_large_zim_lib(l) {
+            if let Some(store) = state.zim_title_store_if_ready(l) {
+                ready.push((l.clone(), TitleSource::DiskZim(store)));
+                continue;
+            }
+            pending = true;
+            continue;
+        }
         if let Some(t) = state.titles.read().unwrap().get(&l.id).cloned() {
-            ready.push((l.clone(), t));
+            ready.push((l.clone(), TitleSource::Mem(t)));
             continue;
         }
         let is_building = state.titles_building.lock().unwrap().contains(&l.id);
         let is_fast = matches!(l.kind.as_str(), "notes" | "folder") || l.id == lib;
         if !is_building && is_fast {
             if let Ok(t) = state.titles(l) {
-                ready.push((l.clone(), t));
+                ready.push((l.clone(), TitleSource::Mem(t)));
                 continue;
             }
         }
@@ -6166,8 +6397,44 @@ pub async fn resolve_book_refs(
         let mut hits: Vec<(u8, u8, u8, usize, usize, BookRefTargetDto)> = Vec::new();
         let mut seen_targets: HashSet<(String, Option<String>, Option<String>)> = HashSet::new();
 
-        for (lib_order, (l, idx)) in ready.iter().enumerate() {
+        for (lib_order, (l, src)) in ready.iter().enumerate() {
             let is_current_lib = l.id == lib;
+            let idx = match src {
+                TitleSource::Mem(t) => t,
+                TitleSource::DiskZim(store) => {
+                    for (entry_order, (target_path, target_title)) in store.exact_matches(trimmed).into_iter().enumerate() {
+                        if is_current_lib && path.as_deref() == Some(target_path.as_str()) {
+                            continue;
+                        }
+                        let dedup_key = (l.id.clone(), None, Some(target_path.clone()));
+                        if !seen_targets.insert(dedup_key) {
+                            continue;
+                        }
+                        hits.push((
+                            if is_current_lib { 0 } else { 1 },
+                            0,
+                            0,
+                            lib_order,
+                            entry_order,
+                            BookRefTargetDto {
+                                lib: l.id.clone(),
+                                lib_title: l.title.clone(),
+                                is_current_lib,
+                                kind: "article",
+                                title: target_title,
+                                context: l.title.clone(),
+                                author: String::new(),
+                                book_id: None,
+                                path: Some(target_path),
+                                folder_path: None,
+                                lb: None,
+                                is_alias: false,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+            };
             let raw_hits = idx.exact_matches(trimmed);
 
             // Collect matched article paths in this library first so a book folder that

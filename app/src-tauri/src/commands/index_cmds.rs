@@ -194,7 +194,7 @@ fn try_sync_prop_targets_incremental(
         }
         IndexSource::Zim(z) => {
             let jobs: Vec<usize> = {
-                let locked = z.lock().unwrap();
+                let mut locked = z.lock().unwrap();
                 if has_root {
                     let all = locked.article_jobs();
                     if all.len() > INCREMENTAL_INDEX_MAX_CHANGES {
@@ -2107,7 +2107,7 @@ pub(super) fn sync_migrated_props_to_index(
             }
             IndexSource::Zim(z) => {
                 let jobs: Vec<usize> = {
-                    let locked = z.lock().unwrap();
+                    let mut locked = z.lock().unwrap();
                     targets
                         .iter()
                         .filter_map(|(_, path)| locked.entry_index(path))

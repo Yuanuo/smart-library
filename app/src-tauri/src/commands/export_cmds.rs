@@ -444,9 +444,9 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
         }
         "zim" => {
             let z = state.zim(&l)?;
-            let guard = z.lock().unwrap();
+            let mut guard = z.lock().unwrap();
             for i in guard.article_jobs() {
-                let entry = &guard.entries[i];
+                let Some(entry) = guard.get_entry(i) else { continue };
                 let title = if entry.title.trim().is_empty() {
                     entry.path.clone()
                 } else {

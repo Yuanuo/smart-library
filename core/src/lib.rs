@@ -48,4 +48,5 @@ pub mod titles;
 pub mod toc;
 pub mod volume;
 pub mod zim;
+pub mod zim_titles;
 mod zim_links;

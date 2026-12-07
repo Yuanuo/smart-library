@@ -317,7 +317,7 @@ impl AppState {
                     return Some(path_trim.to_string());
                 }
                 if let Ok(z) = self.zim(&lib) {
-                    if let Ok(guard) = z.lock() {
+                    if let Ok(mut guard) = z.lock() {
                         if let Some(id) = guard.node_id_for_path(path_trim) {
                             return Some(id);
                         }
@@ -513,9 +513,13 @@ impl AppState {
                 })
             }
             "zim" => {
-                let z = self.zim(&lib).ok()?;
-                let guard = z.lock().ok()?;
-                let path = guard.path_for_node_id(nid)?;
+                let path = if let Some(store) = self.zim_title_store_if_ready(&lib) {
+                    store.path_for_node_id(nid)
+                } else {
+                    let z = self.zim(&lib).ok()?;
+                    let guard = z.lock().ok()?;
+                    guard.path_for_node_id(nid)
+                }?;
                 Some(ResolvedTarget {
                     lib: lib.id,
                     node_id: nid.to_string(),

@@ -150,7 +150,7 @@ pub async fn ai_doc_text(
         let z = state.zim(&l)?;
         let mut z = z.lock().unwrap();
         let i = z.entry_index(&path).ok_or("ZIM 文章不存在")?;
-        let title = z.entries[i].title.clone();
+        let title = z.entry_title(i).ok_or("ZIM 文章不存在")?;
         let plain = z.article(i, None)?;
         return Ok(AiDocDto {
             lib: l.id,

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use zip::ZipArchive;
@@ -36,16 +36,76 @@ pub fn decode_entry_name(raw: &[u8]) -> String {
     }
 }
 
+/// Read raw entry names sequentially from the ZIP Central Directory without
+/// seeking to every entry's Local File Header.
+///
+/// `zip::ZipArchive::by_index_raw` seeks to each Local File Header on disk,
+/// which turns opening an 85k-entry `bookcase.zip` into 85k random seeks.
+/// Returns `None` if the Central Directory layout is unexpected or contains
+/// duplicate names (caller then falls back to `by_index_raw`).
+fn read_central_directory_names(
+    path: &Path,
+    cd_start: u64,
+    expected_len: usize,
+) -> Option<Vec<(String, usize)>> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let cd_bytes_len = file_len.checked_sub(cd_start)? as usize;
+    // Sanity bound: Central Directory + EOCD for an archive of ~100k files is < 32 MB.
+    if cd_bytes_len == 0 || cd_bytes_len > 256 * 1024 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(cd_start)).ok()?;
+    let mut buf = vec![0u8; cd_bytes_len];
+    file.read_exact(&mut buf).ok()?;
+
+    let mut all = Vec::with_capacity(expected_len);
+    let mut pos = 0usize;
+    for i in 0..expected_len {
+        let header = buf.get(pos..pos + 46)?;
+        if &header[0..4] != b"PK\x01\x02" {
+            return None;
+        }
+        let name_len = u16::from_le_bytes([header[28], header[29]]) as usize;
+        let extra_len = u16::from_le_bytes([header[30], header[31]]) as usize;
+        let comment_len = u16::from_le_bytes([header[32], header[33]]) as usize;
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let raw_name = buf.get(name_start..name_end)?;
+        all.push((decode_entry_name(raw_name), i));
+        pos = name_end.checked_add(extra_len)?.checked_add(comment_len)?;
+    }
+    // Verify we reached the end of the Central Directory (not truncated by
+    // duplicate entry names collapsed inside ZipArchive's IndexMap).
+    if buf.get(pos..pos + 4) == Some(b"PK\x01\x02".as_slice()) {
+        return None;
+    }
+    Some(all)
+}
+
 impl ZipSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
-        let file = File::open(path.as_ref()).map_err(|e| format!("{}: {}", path.as_ref().display(), e))?;
+        let path = path.as_ref();
+        let file = File::open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
         let mut archive = ZipArchive::new(file).map_err(|e| format!("not a zip file: {}", e))?;
 
-        let mut all: Vec<(String, usize)> = Vec::with_capacity(archive.len());
-        for i in 0..archive.len() {
-            let entry = archive.by_index_raw(i).map_err(|e| format!("zip entry {}: {}", i, e))?;
-            all.push((decode_entry_name(entry.name_raw()), i));
-        }
+        let all = match read_central_directory_names(
+            path,
+            archive.central_directory_start(),
+            archive.len(),
+        ) {
+            Some(entries) => entries,
+            None => {
+                let mut entries: Vec<(String, usize)> = Vec::with_capacity(archive.len());
+                for i in 0..archive.len() {
+                    let entry = archive
+                        .by_index_raw(i)
+                        .map_err(|e| format!("zip entry {}: {}", i, e))?;
+                    entries.push((decode_entry_name(entry.name_raw()), i));
+                }
+                entries
+            }
+        };
 
         let candidates = ["Bookcase/CBETA/", "CBETA/", "", "cbeta/Bookcase/CBETA/"];
         let prefix = candidates
@@ -229,5 +289,30 @@ mod tests {
 
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn zip_source_reads_central_directory_without_local_header_seeks() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("sl-zip-cd-{}.zip", std::process::id()));
+        let _ = fs::remove_file(&path);
+        {
+            let f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("Bookcase/CBETA/index.xml", opts).unwrap();
+            zw.write_all(b"<index/>").unwrap();
+            zw.start_file("Bookcase/CBETA/XML/T/T01n0001.xml", opts).unwrap();
+            zw.write_all(b"<body/>").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let src = ZipSource::open(&path).unwrap();
+        assert!(src.exists("index.xml"));
+        assert_eq!(src.read("index.xml").as_deref(), Some(&b"<index/>"[..]));
+        assert_eq!(src.read("XML/T/T01n0001.xml").as_deref(), Some(&b"<body/>"[..]));
+
+        let _ = fs::remove_file(&path);
     }
 }

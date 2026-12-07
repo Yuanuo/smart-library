@@ -297,6 +297,18 @@ impl SearchIndex {
         Ok(SearchIndex { index, reader, f, tops })
     }
 
+    /// Lightweight index metadata check without opening Tantivy segments or readers.
+    /// Returns `(version_matches_and_has_tantivy_meta, data_version)` when
+    /// `smart-library-index.json` is present and valid JSON.
+    pub fn probe(dir: &Path) -> Option<(bool, Option<String>)> {
+        let meta = std::fs::read_to_string(dir.join(META_FILE)).ok()?;
+        let meta: serde_json::Value = serde_json::from_str(&meta).ok()?;
+        let version_ok = meta["index_version"].as_u64() == Some(INDEX_VERSION as u64);
+        let ready = version_ok && dir.join("meta.json").is_file();
+        let data_version = meta["data_version"].as_str().map(|s| s.to_string());
+        Some((ready, data_version))
+    }
+
     /// Data version recorded when the index was built.
     pub fn data_version(dir: &Path) -> Option<String> {
         let meta = std::fs::read_to_string(dir.join(META_FILE)).ok()?;

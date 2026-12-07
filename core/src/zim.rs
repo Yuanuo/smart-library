@@ -7,6 +7,14 @@ use std::path::Path;
 const MAX_CLUSTER: u64 = 256 * 1024 * 1024;
 const MAX_STRING: usize = 1024 * 1024;
 
+/// Archives at or above this entry count use on-demand disk binary search
+/// (`Zim::open_lazy`) and a disk-backed SQLite title index (`ZimTitleStore`)
+/// instead of keeping every entry and title in RAM.
+pub const LARGE_ZIM_ENTRIES: usize = 100_000;
+
+/// Small LRU-like cap for on-demand entry reads in lazy mode.
+const LAZY_ENTRY_CACHE_CAP: usize = 4096;
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub namespace: u8,
@@ -18,6 +26,24 @@ pub struct Entry {
     blob: u32,
 }
 
+impl Entry {
+    pub fn is_html_article(&self) -> bool {
+        is_content(self.namespace)
+            && self.redirect.is_none()
+            && self
+                .mime
+                .as_deref()
+                .is_some_and(|m| m.starts_with("text/html"))
+    }
+}
+
+struct LazyMeta {
+    count: usize,
+    paths_pos: u64,
+    mimes: Vec<String>,
+    entry_cache: HashMap<usize, Entry>,
+}
+
 pub struct Zim {
     file: File,
     pub entries: Vec<Entry>,
@@ -26,6 +52,7 @@ pub struct Zim {
     cached: Option<(u32, Vec<u8>, bool)>,
     paths: HashMap<String, usize>,
     node_ids: HashMap<String, usize>,
+    lazy: Option<LazyMeta>,
 }
 
 /// Content entries sit in namespace `A` in old dumps and in `C` since libzim
@@ -197,9 +224,156 @@ fn read_mimes(file: &mut File, mime_pos: u64) -> Result<Vec<String>, String> {
     Ok(mimes)
 }
 
+fn read_entry_at(
+    file: &mut File,
+    file_len: u64,
+    pos: u64,
+    mimes: &[String],
+) -> Result<Entry, String> {
+    if pos.checked_add(12).filter(|&v| v <= file_len).is_none() {
+        return Err("Invalid ZIM entry offset".into());
+    }
+    let mut fixed = [0u8; 16];
+    read_at(file, pos, &mut fixed[..12])?;
+    let mime_id = u16le(&fixed[..2]);
+    let namespace = fixed[3];
+    let redirect = if mime_id == 0xffff {
+        Some(u32le(&fixed[8..12]))
+    } else {
+        None
+    };
+    let (cluster, blob) = if redirect.is_none() {
+        file.read_exact(&mut fixed[12..16])
+            .map_err(|e| e.to_string())?;
+        (u32le(&fixed[8..12]), u32le(&fixed[12..16]))
+    } else {
+        (0, 0)
+    };
+    let path = cstring(file)?;
+    let title = cstring(file)?;
+    let mime = if redirect.is_some() {
+        None
+    } else {
+        Some(
+            mimes
+                .get(mime_id as usize)
+                .ok_or("Invalid MIME index")?
+                .clone(),
+        )
+    };
+    Ok(Entry {
+        namespace,
+        title: if title.is_empty() {
+            path.clone()
+        } else {
+            title
+        },
+        path,
+        mime,
+        redirect,
+        cluster,
+        blob,
+    })
+}
+
+fn read_entry_key_at(file: &mut File, file_len: u64, pos: u64) -> Result<(u8, String), String> {
+    if pos.checked_add(12).filter(|&v| v <= file_len).is_none() {
+        return Err("Invalid ZIM entry offset".into());
+    }
+    let mut fixed = [0u8; 12];
+    read_at(file, pos, &mut fixed)?;
+    let mime_id = u16le(&fixed[..2]);
+    let namespace = fixed[3];
+    if mime_id != 0xffff {
+        let mut skip = [0u8; 4];
+        file.read_exact(&mut skip).map_err(|e| e.to_string())?;
+    }
+    let path = cstring(file)?;
+    Ok((namespace, path))
+}
+
 impl Zim {
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::open_with(path, |_, _| true)
+    }
+
+    /// Open a ZIM archive in on-demand mode: reads only the 80-byte header, MIME
+    /// table and cluster offset table. Individual entries are located via binary
+    /// search on the sorted `urlPtrPos` table on disk, keeping RAM near zero even
+    /// for 50-100 GB Wikipedia archives with millions of entries.
+    pub fn open_lazy(path: &Path) -> Result<Self, String> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        let head = read_header(&mut file, file_len)?;
+        let mimes = read_mimes(&mut file, head.mime_pos)?;
+        let mut ptr = vec![0; head.cluster_count.checked_mul(8).ok_or("Too many clusters")?];
+        read_at(&mut file, head.clusters_pos, &mut ptr)?;
+        let clusters: Vec<u64> = ptr
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        if clusters.iter().any(|&p| p >= file_len) {
+            return Err("Invalid ZIM cluster offset".into());
+        }
+        Ok(Self {
+            file,
+            entries: Vec::new(),
+            clusters,
+            file_len,
+            cached: None,
+            paths: HashMap::new(),
+            node_ids: HashMap::new(),
+            lazy: Some(LazyMeta {
+                count: head.count,
+                paths_pos: head.paths_pos,
+                mimes,
+                entry_cache: HashMap::new(),
+            }),
+        })
+    }
+
+    /// Stream every entry of a ZIM file without keeping all entries in memory.
+    /// Useful for one-time disk indexing (SQLite title DB, full-text index) on
+    /// huge archives. Returns the number of entries scanned.
+    pub fn scan_entries_with(
+        path: &Path,
+        mut progress: impl FnMut(usize, usize) -> bool,
+        mut on_entry: impl FnMut(usize, &Entry) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        let head = read_header(&mut file, file_len)?;
+        let mimes = read_mimes(&mut file, head.mime_pos)?;
+        const CHUNK_ENTRIES: usize = 16_384;
+        let mut ptr_buf = vec![0u8; CHUNK_ENTRIES * 8];
+        let mut i = 0usize;
+        while i < head.count {
+            let batch = (head.count - i).min(CHUNK_ENTRIES);
+            let byte_len = batch * 8;
+            read_at(&mut file, head.paths_pos + (i as u64) * 8, &mut ptr_buf[..byte_len])?;
+            for (k, chunk) in ptr_buf[..byte_len].as_chunks::<8>().0.iter().enumerate() {
+                let idx = i + k;
+                if idx % 4096 == 0 && !progress(idx, head.count) {
+                    return Err("已取消".into());
+                }
+                let pos = u64::from_le_bytes(*chunk);
+                let entry = read_entry_at(&mut file, file_len, pos, &mimes)?;
+                on_entry(idx, &entry)?;
+            }
+            i += batch;
+        }
+        progress(head.count, head.count);
+        Ok(head.count)
+    }
+
+    pub fn is_lazy(&self) -> bool {
+        self.lazy.is_some()
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.lazy.as_ref().map_or(self.entries.len(), |l| l.count)
     }
 
     /// Check that a file is a ZIM archive this build can read, without parsing
@@ -332,7 +506,7 @@ impl Zim {
             paths.insert(format!("{}/{}", namespace as char, path), i);
             entries.push(Entry { namespace, path, title, mime, redirect, cluster, blob });
         }
-        Some(Zim { file, entries, clusters, file_len, cached: None, paths, node_ids })
+        Some(Zim { file, entries, clusters, file_len, cached: None, paths, node_ids, lazy: None })
     }
 
     /// Open like [`Zim::open`], calling `progress(done, total)` every few
@@ -424,6 +598,7 @@ impl Zim {
             cached: None,
             paths,
             node_ids,
+            lazy: None,
         })
     }
     pub fn article_indices(&self) -> impl Iterator<Item = usize> + '_ {
@@ -438,21 +613,106 @@ impl Zim {
             })
             .map(|(i, _)| i)
     }
+    /// Retrieve a single entry by index (in-memory lookup or cached on-demand disk read).
+    pub fn get_entry(&mut self, index: usize) -> Option<Entry> {
+        if let Some(lazy) = self.lazy.as_mut() {
+            if index >= lazy.count {
+                return None;
+            }
+            if let Some(cached) = lazy.entry_cache.get(&index) {
+                return Some(cached.clone());
+            }
+            let mut ptr = [0u8; 8];
+            read_at(&mut self.file, lazy.paths_pos + (index as u64) * 8, &mut ptr).ok()?;
+            let pos = u64::from_le_bytes(ptr);
+            let entry = read_entry_at(&mut self.file, self.file_len, pos, &lazy.mimes).ok()?;
+            if lazy.entry_cache.len() >= LAZY_ENTRY_CACHE_CAP {
+                lazy.entry_cache.clear();
+            }
+            lazy.entry_cache.insert(index, entry.clone());
+            Some(entry)
+        } else {
+            self.entries.get(index).cloned()
+        }
+    }
+
+    pub fn entry_title(&mut self, index: usize) -> Option<String> {
+        self.get_entry(index).map(|e| e.title)
+    }
+
+    pub fn entry_mime(&mut self, index: usize) -> Option<String> {
+        self.get_entry(index).and_then(|e| e.mime)
+    }
+
     /// Process entries in cluster order to avoid decompressing the same cluster repeatedly.
-    pub fn article_jobs(&self) -> Vec<usize> {
+    /// In lazy mode, streams the pointer table in chunks to collect only `(cluster, blob, index)`
+    /// for HTML articles without holding all entries in memory.
+    pub fn article_jobs(&mut self) -> Vec<usize> {
+        if let Some(lazy) = self.lazy.as_ref() {
+            let count = lazy.count;
+            let paths_pos = lazy.paths_pos;
+            let mimes = &lazy.mimes;
+            const CHUNK: usize = 16_384;
+            let mut ptr_buf = vec![0u8; CHUNK * 8];
+            let mut jobs: Vec<(u32, u32, usize)> = Vec::new();
+            let mut i = 0usize;
+            while i < count {
+                let batch = (count - i).min(CHUNK);
+                let byte_len = batch * 8;
+                if read_at(&mut self.file, paths_pos + (i as u64) * 8, &mut ptr_buf[..byte_len]).is_err() {
+                    break;
+                }
+                for (k, chunk) in ptr_buf[..byte_len].as_chunks::<8>().0.iter().enumerate() {
+                    let pos = u64::from_le_bytes(*chunk);
+                    if let Ok(e) = read_entry_at(&mut self.file, self.file_len, pos, mimes) {
+                        if e.is_html_article() {
+                            jobs.push((e.cluster, e.blob, i + k));
+                        }
+                    }
+                }
+                i += batch;
+            }
+            jobs.sort_unstable();
+            return jobs.into_iter().map(|(_, _, idx)| idx).collect();
+        }
         let mut jobs: Vec<_> = self.article_indices().collect();
         jobs.sort_unstable_by_key(|&i| (self.entries[i].cluster, self.entries[i].blob));
         jobs
     }
-    pub fn entry_index(&self, path: &str) -> Option<usize> {
+
+    pub fn entry_index(&mut self, path: &str) -> Option<usize> {
+        if let Some(lazy) = self.lazy.as_ref() {
+            let bytes = path.as_bytes();
+            if bytes.len() < 2 || bytes[1] != b'/' {
+                return None;
+            }
+            let target_ns = bytes[0];
+            let target_rel = &bytes[2..];
+            let paths_pos = lazy.paths_pos;
+            let mut lo = 0usize;
+            let mut hi = lazy.count;
+            let mut ptr = [0u8; 8];
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                read_at(&mut self.file, paths_pos + (mid as u64) * 8, &mut ptr).ok()?;
+                let pos = u64::from_le_bytes(ptr);
+                let (ns, rel) = read_entry_key_at(&mut self.file, self.file_len, pos).ok()?;
+                match (ns, rel.as_bytes()).cmp(&(target_ns, target_rel)) {
+                    std::cmp::Ordering::Equal => return Some(mid),
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                }
+            }
+            return None;
+        }
         self.paths.get(path).copied()
     }
 
     /// Follow redirects (up to 32 hops) to the canonical target entry index.
-    pub fn canonical_index(&self, index: usize) -> Option<usize> {
+    pub fn canonical_index(&mut self, index: usize) -> Option<usize> {
         let mut i = index;
         for _ in 0..32 {
-            let e = self.entries.get(i)?;
+            let e = self.get_entry(i)?;
             match e.redirect {
                 Some(next) => i = next as usize,
                 None => return Some(i),
@@ -463,11 +723,12 @@ impl Zim {
 
     /// Resolve a ZIM path (`A/...` or `C/...`) through any redirects to its
     /// deterministic `node_id`.
-    pub fn node_id_for_path(&self, path: &str) -> Option<String> {
+    pub fn node_id_for_path(&mut self, path: &str) -> Option<String> {
         if let Some(idx) = self.entry_index(path) {
             if let Some(target) = self.canonical_index(idx) {
-                let e = &self.entries[target];
-                return Some(crate::node_id::derived_zim_id(&e.path));
+                if let Some(e) = self.get_entry(target) {
+                    return Some(crate::node_id::derived_zim_id(&e.path));
+                }
             }
         }
         if path.trim().is_empty() {
@@ -477,6 +738,8 @@ impl Zim {
     }
 
     /// Look up the ZIM `"{ns}/{path}"` for a given `node_id`.
+    /// Note: in lazy mode, `node_ids` is not kept in RAM; callers should query
+    /// `ZimTitleStore::path_for_node_id` instead.
     pub fn path_for_node_id(&self, node_id: &str) -> Option<String> {
         let &idx = self.node_ids.get(node_id)?;
         let e = self.entries.get(idx)?;
@@ -485,7 +748,7 @@ impl Zim {
     /// Find the article referenced by a Wikimedia URL in this archive.
     /// `wiki_url` spells the path `/A/…`; newer archives keep content under
     /// `C/`, and spaces in the title may be written either way.
-    pub fn resolve_wiki_url(&self, href: &str) -> Result<(String, Option<String>), String> {
+    pub fn resolve_wiki_url(&mut self, href: &str) -> Result<(String, Option<String>), String> {
         let (_, path) = wiki_url(href).ok_or("不是可匹配的维基文章链接")?;
         let escaped = path.replace('_', "%20");
         let candidates = [
@@ -504,7 +767,7 @@ impl Zim {
         last
     }
     /// Resolve a relative HTML link to a readable article and its fragment.
-    pub fn resolve_link(&self, source: &str, href: &str) -> Result<(String, Option<String>), String> {
+    pub fn resolve_link(&mut self, source: &str, href: &str) -> Result<(String, Option<String>), String> {
         if !is_internal_href(href) { return Err("不是包内链接".into()); }
         let (raw_path, fragment) = href.split_once('#').map_or((href, None), |(p, f)| (p, Some(f)));
         let raw_path = raw_path.split('?').next().unwrap_or("");
@@ -525,7 +788,7 @@ impl Zim {
         };
         let mut i = self.entry_index(&path).ok_or_else(|| format!("数据包中没有词条：{path}"))?;
         for _ in 0..32 {
-            let entry = self.entries.get(i).ok_or("无效的 ZIM 重定向")?;
+            let entry = self.get_entry(i).ok_or("无效的 ZIM 重定向")?;
             if let Some(next) = entry.redirect { i = next as usize; continue; }
             if !is_content(entry.namespace) || !entry.mime.as_deref().is_some_and(|m| m.starts_with("text/html")) {
                 return Err("链接目标不是可阅读的文章".into());
@@ -541,7 +804,7 @@ impl Zim {
         index: usize,
         render: Option<&crate::render::RenderOptions>,
     ) -> Result<crate::article::Article, String> {
-        let entry = self.entries.get(index).ok_or("Invalid ZIM entry index")?;
+        let entry = self.get_entry(index).ok_or("Invalid ZIM entry index")?;
         if !is_content(entry.namespace)
             || !entry
                 .mime
@@ -556,7 +819,7 @@ impl Zim {
         Ok(read_zim_article(html, &path, render))
     }
     pub fn index_doc(&mut self, index: usize) -> Result<crate::library::IndexDoc, String> {
-        let entry = self.entries.get(index).ok_or("Invalid ZIM entry index")?;
+        let entry = self.get_entry(index).ok_or("Invalid ZIM entry index")?;
         let title = entry.title.clone();
         let path = format!("{}/{}", entry.namespace as char, entry.path);
         let text = self.article(index, None)?.search_view().plain;
@@ -574,7 +837,7 @@ impl Zim {
     pub fn read(&mut self, index: usize) -> Result<Vec<u8>, String> {
         let mut i = index;
         for _ in 0..32 {
-            let e = self.entries.get(i).ok_or("Invalid ZIM entry index")?;
+            let e = self.get_entry(i).ok_or("Invalid ZIM entry index")?;
             if let Some(next) = e.redirect {
                 i = next as usize;
                 continue;
