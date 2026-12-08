@@ -1558,14 +1558,36 @@ impl AppState {
             }
         }
 
+        struct IdMigrationUndo {
+            old_id: String,
+            target_id: String,
+            prev_fallbacks: Vec<String>,
+            rekeyed_dbs: bool,
+            rekeyed_denied: bool,
+            moved_lock: bool,
+            renamed_repo: bool,
+            wrote_rebuild_marker: bool,
+        }
+        let mut id_undo: Option<IdMigrationUndo> = None;
+        let orig_title = current.title.clone();
+
         if let Some((old_id, target_id)) = pending_id_migration {
             // Do not silently overwrite or merge personal data that already exists
             // under `target_id` (e.g. left behind after unbinding another copy).
             if !self.personal_data_exists_for_lib(&target_id)? {
+                let prev_fallbacks = self
+                    .libraries
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|l| l.id == old_id)
+                    .map(|l| l.id_fallbacks.clone())
+                    .unwrap_or_default();
+
                 // Migrate user-owned personal data records first and roll back all
                 // databases if any single database fails.
                 self.rekey_personal_dbs(&old_id, &target_id)?;
-                let _ = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id);
+                let rekeyed_denied = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id).is_ok();
 
                 // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
                 // so Windows does not reject the directory rename due to open Tantivy handles.
@@ -1582,39 +1604,60 @@ impl AppState {
                     .lock()
                     .unwrap()
                     .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
-                {
+                let moved_lock = {
                     let mut locks = self.folder_locks.lock().unwrap();
                     if let Some(lock) = locks.remove(&old_id) {
                         locks.insert(target_id.clone(), lock);
+                        true
+                    } else {
+                        false
                     }
-                }
+                };
 
                 let old_repo = self.data_dir.join("repos").join(&old_id);
                 let new_repo = self.data_dir.join("repos").join(&target_id);
+                let mut renamed_repo = false;
                 if old_repo.exists() && !new_repo.exists() {
                     if let Some(parent) = new_repo.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    let _ = std::fs::rename(&old_repo, &new_repo);
+                    if std::fs::rename(&old_repo, &new_repo).is_ok() {
+                        renamed_repo = true;
+                    }
                 }
                 let new_index_dir = self.index_dir(&target_id);
-                if new_index_dir.join("smart-library-index.json").exists() {
-                    let _ = std::fs::write(new_index_dir.join("rebuild-required"), b"id-changed");
+                let mut wrote_rebuild_marker = false;
+                if new_index_dir.join("smart-library-index.json").exists()
+                    && !new_index_dir.join("rebuild-required").exists()
+                    && std::fs::write(new_index_dir.join("rebuild-required"), b"id-changed").is_ok()
+                {
+                    wrote_rebuild_marker = true;
                 }
 
                 {
                     let mut libs = self.libraries.write().unwrap();
                     if let Some(idx) = libs.iter().position(|l| l.id == old_id) {
                         if !libs[idx].id_fallbacks.iter().any(|x| x == &old_id) {
-                            libs[idx].id_fallbacks.push(old_id);
+                            libs[idx].id_fallbacks.push(old_id.clone());
                         }
                         libs[idx].id_fallbacks.retain(|x| !x.eq_ignore_ascii_case(&target_id));
                         libs[idx].id = target_id.clone();
                         sync.id_changed = true;
-                        sync.new_id = target_id;
+                        sync.new_id = target_id.clone();
                         dirty_registry = true;
                     }
                 }
+
+                id_undo = Some(IdMigrationUndo {
+                    old_id,
+                    target_id,
+                    prev_fallbacks,
+                    rekeyed_dbs: true,
+                    rekeyed_denied,
+                    moved_lock,
+                    renamed_repo,
+                    wrote_rebuild_marker,
+                });
             }
         }
 
@@ -1637,7 +1680,54 @@ impl AppState {
             self.titles.write().unwrap().remove(&sync.new_id);
         }
         if dirty_registry {
-            self.save_registry()?;
+            if let Err(e) = self.save_registry() {
+                // Roll back in-memory registry, repo rename, locks, and personal DBs
+                // so a failed `libraries.json` write never leaves personal data orphaned.
+                if let Some(undo) = id_undo {
+                    {
+                        let mut libs = self.libraries.write().unwrap();
+                        if let Some(idx) = libs.iter().position(|l| l.id == undo.target_id) {
+                            libs[idx].id = undo.old_id.clone();
+                            libs[idx].id_fallbacks = undo.prev_fallbacks;
+                            if sync.title_changed {
+                                libs[idx].title = orig_title;
+                            }
+                        }
+                    }
+                    if undo.wrote_rebuild_marker {
+                        let _ = std::fs::remove_file(self.index_dir(&undo.target_id).join("rebuild-required"));
+                    }
+                    if undo.renamed_repo {
+                        let old_repo = self.data_dir.join("repos").join(&undo.old_id);
+                        let new_repo = self.data_dir.join("repos").join(&undo.target_id);
+                        if new_repo.exists() && !old_repo.exists() {
+                            let _ = std::fs::rename(&new_repo, &old_repo);
+                        }
+                    }
+                    if undo.moved_lock {
+                        let mut locks = self.folder_locks.lock().unwrap();
+                        if let Some(lock) = locks.remove(&undo.target_id) {
+                            locks.insert(undo.old_id.clone(), lock);
+                        }
+                    }
+                    if undo.rekeyed_denied {
+                        let _ = crate::mcp_server::rekey_denied_lib(&self.config_dir, &undo.target_id, &undo.old_id);
+                    }
+                    if undo.rekeyed_dbs {
+                        let _ = self.ai_chat.rekey_lib(&undo.target_id, &undo.old_id);
+                        let _ = self.history.rekey_lib(&undo.target_id, &undo.old_id);
+                        let _ = self.snapshots.rekey_lib(&undo.target_id, &undo.old_id);
+                        let _ = self.marks.rekey_lib(&undo.target_id, &undo.old_id);
+                        let _ = self.props.rekey_lib(&undo.target_id, &undo.old_id);
+                    }
+                } else if sync.title_changed {
+                    let mut libs = self.libraries.write().unwrap();
+                    if let Some(idx) = libs.iter().position(|l| l.id == sync.new_id) {
+                        libs[idx].title = orig_title;
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(sync)
     }
@@ -8591,6 +8681,81 @@ mod library_id_tests {
         assert_eq!(
             state.props.get("abc", None, "a.md").unwrap().get("tags"),
             Some(&vec!["旧库标签".to_string()])
+        );
+
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn sync_folder_library_identity_rolls_back_dbs_and_repo_when_save_registry_fails() {
+        let tmp = std::env::temp_dir().join(format!("sl_id_save_fail_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "hello\n").unwrap();
+
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let lib = Library {
+            id: "remote".into(),
+            kind: "folder".into(),
+            title: "repo".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        std::fs::write(
+            cfg.join("libraries.json"),
+            serde_json::to_vec(&serde_json::json!({ "libraries": [&lib] })).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new(cfg.clone(), data.clone());
+        let repo_dir = data.join("repos").join("remote").join("index");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("smart-library-index.json"), b"{}").unwrap();
+
+        let mut dims = props::Dims::new();
+        dims.insert("tags".into(), vec!["个人标签".into()]);
+        state.props.set("remote", None, "a.md", &dims).unwrap();
+        state.marks.set_node_tags("remote", None, "a.md", "a", "repo", &["书签".into()]).unwrap();
+        state.history.touch("remote", "a.md", None, "a").unwrap();
+        state.snapshots.create("remote", "a.md", "manual", "v1", "md", "hello").unwrap();
+
+        // Inject a real `save_registry()` write failure by turning `libraries.json.tmp` into a directory.
+        let blocker = cfg.join("libraries.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+
+        std::fs::write(root.join(".meta.json"), r#"{".": {"id": "std-rollback", "title": "新标题"}}"#).unwrap();
+        assert!(state.sync_folder_library_identity("remote").is_err());
+
+        // Everything must be rolled back to `remote` so personal data is never orphaned.
+        assert_eq!(state.libraries.read().unwrap()[0].id, "remote");
+        assert_eq!(state.libraries.read().unwrap()[0].title, "repo");
+        assert!(!state.props.has_lib("std-rollback").unwrap());
+        assert!(!state.marks.has_lib("std-rollback").unwrap());
+        assert!(!state.history.has_lib("std-rollback").unwrap());
+        assert!(!state.snapshots.has_lib("std-rollback").unwrap());
+        assert_eq!(
+            state.props.get("remote", None, "a.md").unwrap().get("tags"),
+            Some(&vec!["个人标签".to_string()])
+        );
+        assert_eq!(state.marks.node_tags("remote", None, "a.md").unwrap(), vec!["书签"]);
+        assert!(data.join("repos/remote/index/smart-library-index.json").is_file());
+        assert!(!data.join("repos/remote/index/rebuild-required").exists());
+        assert!(!data.join("repos/std-rollback").exists());
+
+        // Once the disk issue clears, retrying migration succeeds cleanly.
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let sync = state.sync_folder_library_identity("remote").unwrap();
+        assert!(sync.id_changed);
+        assert_eq!(sync.new_id, "std-rollback");
+        assert_eq!(
+            state.props.get("std-rollback", None, "a.md").unwrap().get("tags"),
+            Some(&vec!["个人标签".to_string()])
         );
 
         drop(state);
