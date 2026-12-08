@@ -1563,7 +1563,7 @@ impl AppState {
             target_id: String,
             prev_fallbacks: Vec<String>,
             rekeyed_dbs: bool,
-            rekeyed_denied: bool,
+            prev_denied_libs: Option<Vec<String>>,
             moved_lock: bool,
             renamed_repo: bool,
             wrote_rebuild_marker: bool,
@@ -1587,7 +1587,9 @@ impl AppState {
                 // Migrate user-owned personal data records first and roll back all
                 // databases if any single database fails.
                 self.rekey_personal_dbs(&old_id, &target_id)?;
-                let rekeyed_denied = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id).is_ok();
+                let prev_denied_libs = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id)
+                    .ok()
+                    .flatten();
 
                 // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
                 // so Windows does not reject the directory rename due to open Tantivy handles.
@@ -1653,7 +1655,7 @@ impl AppState {
                     target_id,
                     prev_fallbacks,
                     rekeyed_dbs: true,
-                    rekeyed_denied,
+                    prev_denied_libs,
                     moved_lock,
                     renamed_repo,
                     wrote_rebuild_marker,
@@ -1710,8 +1712,8 @@ impl AppState {
                             locks.insert(undo.old_id.clone(), lock);
                         }
                     }
-                    if undo.rekeyed_denied {
-                        let _ = crate::mcp_server::rekey_denied_lib(&self.config_dir, &undo.target_id, &undo.old_id);
+                    if let Some(prev_denied) = undo.prev_denied_libs {
+                        let _ = crate::mcp_server::restore_denied_libs(&self.config_dir, prev_denied);
                     }
                     if undo.rekeyed_dbs {
                         let _ = self.ai_chat.rekey_lib(&undo.target_id, &undo.old_id);
@@ -8725,6 +8727,12 @@ mod library_id_tests {
         state.history.touch("remote", "a.md", None, "a").unwrap();
         state.snapshots.create("remote", "a.md", "manual", "v1", "md", "hello").unwrap();
 
+        // Pre-populate MCP `denied_libs` with `std-rollback` only (not `remote`).
+        // Rolling back a failed migration must NOT move `std-rollback` onto `remote`.
+        let mut mcp_cfg = crate::mcp_server::McpConfig::default();
+        mcp_cfg.denied_libs = vec!["std-rollback".into()];
+        mcp_cfg.save(&cfg).unwrap();
+
         // Inject a real `save_registry()` write failure by turning `libraries.json.tmp` into a directory.
         let blocker = cfg.join("libraries.json.tmp");
         std::fs::create_dir_all(&blocker).unwrap();
@@ -8732,7 +8740,12 @@ mod library_id_tests {
         std::fs::write(root.join(".meta.json"), r#"{".": {"id": "std-rollback", "title": "新标题"}}"#).unwrap();
         assert!(state.sync_folder_library_identity("remote").is_err());
 
-        // Everything must be rolled back to `remote` so personal data is never orphaned.
+        // Everything must be rolled back to `remote` so personal data is never orphaned,
+        // and MCP `denied_libs` must remain untouched.
+        assert_eq!(
+            crate::mcp_server::McpConfig::load(&cfg).denied_libs,
+            vec!["std-rollback".to_string()]
+        );
         assert_eq!(state.libraries.read().unwrap()[0].id, "remote");
         assert_eq!(state.libraries.read().unwrap()[0].title, "repo");
         assert!(!state.props.has_lib("std-rollback").unwrap());

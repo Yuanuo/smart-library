@@ -105,11 +105,15 @@ impl McpConfig {
 }
 
 /// Update `denied_libs` in `mcp.json` when a library adopts a new standard ID.
-pub fn rekey_denied_lib(config_dir: &Path, old_id: &str, new_id: &str) -> Result<bool, String> {
+/// Returns `Ok(Some(previous_denied_libs))` when `mcp.json` was actually
+/// modified so callers can restore the exact prior list on rollback, or
+/// `Ok(None)` when no change was made.
+pub fn rekey_denied_lib(config_dir: &Path, old_id: &str, new_id: &str) -> Result<Option<Vec<String>>, String> {
     if old_id == new_id || !McpConfig::path(config_dir).is_file() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut cfg = McpConfig::load(config_dir);
+    let prev = cfg.denied_libs.clone();
     let mut changed = false;
     for id in &mut cfg.denied_libs {
         if id == old_id {
@@ -120,8 +124,22 @@ pub fn rekey_denied_lib(config_dir: &Path, old_id: &str, new_id: &str) -> Result
     if changed {
         cfg = cfg.normalized();
         cfg.save(config_dir)?;
+        Ok(Some(prev))
+    } else {
+        Ok(None)
     }
-    Ok(changed)
+}
+
+/// Restore `denied_libs` in `mcp.json` to an earlier snapshot captured before
+/// a rolled-back library ID migration.
+pub fn restore_denied_libs(config_dir: &Path, prev_denied_libs: Vec<String>) -> Result<(), String> {
+    if !McpConfig::path(config_dir).is_file() {
+        return Ok(());
+    }
+    let mut cfg = McpConfig::load(config_dir);
+    cfg.denied_libs = prev_denied_libs;
+    cfg = cfg.normalized();
+    cfg.save(config_dir)
 }
 
 #[derive(Debug, Clone, Serialize)]
