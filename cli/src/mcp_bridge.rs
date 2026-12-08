@@ -18,6 +18,17 @@ struct ParsedUrl {
     path: String,
 }
 
+const MAX_RESP_BYTES: u64 = 32 * 1024 * 1024;
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+fn has_header_ctl(s: &str) -> bool {
+    s.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+}
+
 fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
     let rest = raw
         .trim()
@@ -27,17 +38,20 @@ fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
         Some(idx) => (&rest[..idx], rest[idx..].to_string()),
         None => (rest, "/mcp".to_string()),
     };
+    if has_header_ctl(host_port) || has_header_ctl(&path) || path.chars().any(|c| c.is_whitespace()) {
+        return Err(format!("本地 MCP 地址包含非法字符：{raw}"));
+    }
     let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) => {
+        Some((h, p)) if !host_port.ends_with(']') => {
             let port = p
                 .parse::<u16>()
                 .map_err(|_| format!("无效端口号：{p}"))?;
             (h.to_string(), port)
         }
-        None => (host_port.to_string(), 80),
+        _ => (host_port.to_string(), 80),
     };
-    if host.is_empty() {
-        return Err(format!("无效主机名：{raw}"));
+    if host.is_empty() || !is_loopback_host(&host) {
+        return Err(format!("仅允许连接本机回环地址（127.0.0.1 / localhost / [::1]），收到：{raw}"));
     }
     Ok(ParsedUrl { host, port, path })
 }
@@ -48,6 +62,9 @@ struct HttpResponse {
 }
 
 fn post_json(url: &ParsedUrl, token: &str, payload: &[u8]) -> Result<HttpResponse, String> {
+    if has_header_ctl(token) {
+        return Err("MCP Token 包含非法控制字符".into());
+    }
     let addr = format!("{}:{}", url.host, url.port);
     let mut stream = TcpStream::connect(&addr).map_err(|e| {
         format!(
@@ -82,8 +99,12 @@ fn post_json(url: &ParsedUrl, token: &str, payload: &[u8]) -> Result<HttpRespons
 
     let mut raw = Vec::new();
     stream
+        .take(MAX_RESP_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| format!("读取 Smart Library 响应失败：{e}"))?;
+    if (raw.len() as u64) > MAX_RESP_BYTES {
+        return Err("Smart Library 响应体积超过上限".into());
+    }
 
     parse_http_response(&raw)
 }
@@ -336,5 +357,15 @@ mod tests {
         assert!(notif.is_none());
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn parse_http_url_enforces_loopback_and_blocks_crlf() {
+        assert!(parse_http_url("http://127.0.0.1:27123/mcp").is_ok());
+        assert!(parse_http_url("http://localhost:27123/mcp").is_ok());
+        assert!(parse_http_url("http://[::1]:27123/mcp").is_ok());
+        assert!(parse_http_url("http://evil.example:27123/mcp").is_err());
+        assert!(parse_http_url("http://127.0.0.1:27123/mcp\r\nX-Injected: 1").is_err());
+        assert!(parse_http_url("http://127.0.0.1:27123/mcp HTTP/1.1").is_err());
     }
 }

@@ -468,6 +468,13 @@ pub async fn git_check(custom_path: Option<String>, state: State<'_, AppState>) 
     let config_dir = state.config_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(p) = custom_path.map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()) {
+            let fname = Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if fname != "git" && fname != "git.exe" {
+                return Err(format!("只能指定 git 或 git.exe 可执行文件：{}", p));
+            }
             let ver = probe_git_version(&p).ok_or_else(|| format!("指定的路径不是有效的 git 可执行文件：{}", p))?;
             save_git_config(&config_dir, &GitConfig { git_path: p.clone() })?;
             return Ok(GitCheckDto { available: true, path: p, version: ver });

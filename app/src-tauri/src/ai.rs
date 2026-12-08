@@ -102,14 +102,25 @@ fn models_url_candidates(format: &str, base_url: &str) -> Vec<(String, bool)> {
     out
 }
 
+fn validate_base_url(base_url: &str) -> Result<(), String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err("请先填写大模型接口地址（Base URL）".into());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "大模型接口地址（Base URL）格式无效，请以 http:// 或 https:// 开头".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("大模型接口地址仅支持 http:// 或 https:// 协议".into());
+    }
+    Ok(())
+}
+
 pub async fn fetch_models(
     format: String,
     base_url: String,
     api_key: String,
 ) -> Result<Vec<String>, String> {
-    if base_url.trim().is_empty() {
-        return Err("请先填写大模型接口地址（Base URL）".into());
-    }
+    validate_base_url(&base_url)?;
     let candidates = models_url_candidates(&format, &base_url);
     let client = build_client(Some(15))?;
     let key = api_key.trim();
@@ -196,9 +207,7 @@ pub async fn fetch_models(
 }
 
 fn validate_config(cfg: &AiModelConfig) -> Result<(), String> {
-    if cfg.base_url.trim().is_empty() {
-        return Err("请先在设置中填写大模型接口地址（Base URL）".into());
-    }
+    validate_base_url(&cfg.base_url)?;
     if cfg.model.trim().is_empty() {
         return Err("请先在设置中填写模型名称（Model）".into());
     }
@@ -218,7 +227,9 @@ fn build_client(timeout_secs: Option<u64>) -> Result<reqwest::Client, String> {
     INIT_CRYPTO.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    let mut b = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(20));
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(secs) = timeout_secs {
         b = b.timeout(std::time::Duration::from_secs(secs));
     }
@@ -616,8 +627,12 @@ async fn stream_inner(
     let mut buf: Vec<u8> = Vec::new();
     let mut tool_calls: BTreeMap<usize, AiToolCall> = BTreeMap::new();
 
+    const MAX_SSE_BUF_BYTES: usize = 4 * 1024 * 1024;
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("读取响应流出错：{}", e))?;
+        if buf.len().saturating_add(bytes.len()) > MAX_SSE_BUF_BYTES {
+            return Err("响应流单行数据超过大小上限（4 MB）".into());
+        }
         buf.extend_from_slice(&bytes);
 
         while let Some(nl) = buf.iter().position(|&b| b == b'\n') {

@@ -15,6 +15,14 @@ pub async fn backup_create(
     let data_dir = state.data_dir.clone();
     let backup_gate = state.backup_gate.clone();
     let dest_path = PathBuf::from(dest);
+    let ext = dest_path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "smartbak" {
+        return Err("备份文件必须使用 .smartbak 扩展名".into());
+    }
+    super::reject_internal_app_path(&dest_path, &state, "创建备份")?;
     let version = display_version();
     let opts = BackupOptions {
         include_secrets,

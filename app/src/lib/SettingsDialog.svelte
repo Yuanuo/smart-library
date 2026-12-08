@@ -297,7 +297,7 @@
   let mcpConfig = $state({
     enabled: false,
     port: 27123,
-    allow_write: true,
+    allow_write: false,
     token: "",
     denied_libs: [],
   });

@@ -38,11 +38,17 @@ impl AppState {
         self.config_dir.join("dicts.json")
     }
 
-    fn ensure_dicts(&self) {
+    fn ensure_dicts(&self) -> Result<(), String> {
+        if self.dict_importing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("正在导入词典，请稍后再试".into());
+        }
         if self.dicts.read().unwrap().is_some() {
-            return;
+            return Ok(());
         }
         let mut guard = self.dicts.write().unwrap();
+        if self.dict_importing.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("正在导入词典，请稍后再试".into());
+        }
         if guard.is_none() {
             let cfg = std::fs::read_to_string(self.dict_config_path())
                 .ok()
@@ -50,18 +56,19 @@ impl AppState {
                 .unwrap_or_default();
             *guard = Some(DictManager::from_config(cfg));
         }
+        Ok(())
     }
 
-    fn dict_state_dto(&self) -> DictStateDto {
-        self.ensure_dicts();
+    fn dict_state_dto(&self) -> Result<DictStateDto, String> {
+        self.ensure_dicts()?;
         let guard = self.dicts.read().unwrap();
-        let mgr = guard.as_ref().unwrap();
+        let mgr = guard.as_ref().ok_or("词典尚未就绪，请稍后再试")?;
         let cfg = mgr.config();
-        DictStateDto {
+        Ok(DictStateDto {
             paths: cfg.paths.clone(),
             disabled: cfg.disabled.clone(),
             dicts: mgr.list(),
-        }
+        })
     }
 
     fn save_dict_config(&self, cfg: &DictConfig) -> Result<(), String> {
@@ -75,7 +82,7 @@ impl AppState {
 
 #[tauri::command]
 pub async fn dict_config_get(state: State<'_, AppState>) -> Result<DictStateDto, String> {
-    Ok(state.dict_state_dto())
+    state.dict_state_dto()
 }
 
 #[tauri::command]
@@ -86,26 +93,26 @@ pub async fn dict_config_set(
 ) -> Result<DictStateDto, String> {
     let cfg = DictConfig { paths, disabled };
     state.save_dict_config(&cfg)?;
-    state.ensure_dicts();
+    state.ensure_dicts()?;
     {
         let mut guard = state.dicts.write().unwrap();
         if let Some(mgr) = guard.as_mut() {
             mgr.set_config(cfg);
         }
     }
-    Ok(state.dict_state_dto())
+    state.dict_state_dto()
 }
 
 #[tauri::command]
 pub async fn dict_reload(state: State<'_, AppState>) -> Result<DictStateDto, String> {
-    state.ensure_dicts();
+    state.ensure_dicts()?;
     {
         let mut guard = state.dicts.write().unwrap();
         if let Some(mgr) = guard.as_mut() {
             mgr.reload();
         }
     }
-    Ok(state.dict_state_dto())
+    state.dict_state_dto()
 }
 
 #[tauri::command]
@@ -116,9 +123,9 @@ pub async fn dict_search(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<DictSearchResult, String> {
-    state.ensure_dicts();
+    state.ensure_dicts()?;
     let guard = state.dicts.read().unwrap();
-    let mgr = guard.as_ref().unwrap();
+    let mgr = guard.as_ref().ok_or("正在导入词典，请稍后再试")?;
     Ok(mgr.search(
         &query,
         scope_ids.as_deref(),
@@ -133,9 +140,9 @@ pub async fn dict_entry(
     entry_id: u32,
     state: State<'_, AppState>,
 ) -> Result<DictEntryDetail, String> {
-    state.ensure_dicts();
+    state.ensure_dicts()?;
     let guard = state.dicts.read().unwrap();
-    let mgr = guard.as_ref().unwrap();
+    let mgr = guard.as_ref().ok_or("正在导入词典，请稍后再试")?;
     mgr.get_entry(&dict_id, entry_id)
 }
 
@@ -146,10 +153,18 @@ pub async fn dict_lookup(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<Vec<DictEntryDetail>, String> {
-    state.ensure_dicts();
+    state.ensure_dicts()?;
     let guard = state.dicts.read().unwrap();
-    let mgr = guard.as_ref().unwrap();
+    let mgr = guard.as_ref().ok_or("正在导入词典，请稍后再试")?;
     Ok(mgr.lookup_exact(&word, scope_ids.as_deref(), limit.unwrap_or(50)))
+}
+
+struct DictImportGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DictImportGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Import TXT / StarDict / MDX dictionaries into `<data>/dicts` and add that
@@ -161,13 +176,25 @@ pub async fn dict_import(
     state: State<'_, AppState>,
 ) -> Result<DictImportResultDto, String> {
     if paths.is_empty() {
-        state.ensure_dicts();
         return Ok(DictImportResultDto {
             imported: Vec::new(),
             failed: Vec::new(),
-            state: state.dict_state_dto(),
+            state: state.dict_state_dto()?,
         });
     }
+    if state
+        .dict_importing
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Err("正在导入词典，请等待当前导入完成".into());
+    }
+    let _import_guard = DictImportGuard(state.dict_importing.clone());
     let out_dir = state.data_dir.join("dicts");
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("创建词典目录失败 {}: {e}", out_dir.display()))?;
@@ -202,7 +229,7 @@ pub async fn dict_import(
         }
         state.save_dict_config(&config)?;
     }
-    state.ensure_dicts();
+    drop(_import_guard);
     Ok(DictImportResultDto {
         imported: imported
             .into_iter()
@@ -219,6 +246,6 @@ pub async fn dict_import(
             })
             .collect(),
         failed,
-        state: state.dict_state_dto(),
+        state: state.dict_state_dto()?,
     })
 }

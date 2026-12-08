@@ -29,7 +29,7 @@ pub struct McpConfig {
     pub enabled: bool,
     #[serde(default = "default_port")]
     pub port: u16,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_write: bool,
     #[serde(default)]
     pub token: String,
@@ -41,16 +41,12 @@ fn default_port() -> u16 {
     DEFAULT_PORT
 }
 
-fn default_true() -> bool {
-    true
-}
-
 impl Default for McpConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             port: DEFAULT_PORT,
-            allow_write: true,
+            allow_write: false,
             token: String::new(),
             denied_libs: Vec::new(),
         }
@@ -624,6 +620,17 @@ async fn write_json(stream: &mut TcpStream, status: u16, val: &Value, keep_alive
     write_response(stream, status, "application/json; charset=utf-8", &bytes, keep_alive).await
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn check_auth(req: &ParsedHttpRequest, expected_token: &str) -> bool {
     let expected = expected_token.trim();
     if expected.is_empty() {
@@ -631,13 +638,13 @@ fn check_auth(req: &ParsedHttpRequest, expected_token: &str) -> bool {
     }
     if let Some(auth) = req.header("authorization") {
         if let Some(bearer) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer ")) {
-            if bearer.trim() == expected {
+            if constant_time_eq(bearer.trim().as_bytes(), expected.as_bytes()) {
                 return true;
             }
         }
     }
     if let Some(key) = req.header("x-api-key") {
-        if key.trim() == expected {
+        if constant_time_eq(key.trim().as_bytes(), expected.as_bytes()) {
             return true;
         }
     }
@@ -1043,5 +1050,21 @@ mod tests {
         assert_eq!(res["protocolVersion"], "2024-11-05");
         assert_eq!(res["serverInfo"]["name"], "smart-library");
         assert!(res["capabilities"].get("tools").is_some());
+    }
+
+    #[test]
+    fn default_config_disables_write_while_preserving_legacy_configs() {
+        let def = McpConfig::default();
+        assert!(!def.allow_write);
+        assert!(def.token.is_empty());
+
+        // Legacy mcp.json with allow_write=true and empty token remains compatible.
+        let legacy: McpConfig = serde_json::from_str(
+            r#"{"enabled":true,"port":27123,"allow_write":true,"token":"","denied_libs":[]}"#,
+        )
+        .unwrap();
+        assert!(legacy.enabled);
+        assert!(legacy.allow_write);
+        assert!(legacy.token.is_empty());
     }
 }

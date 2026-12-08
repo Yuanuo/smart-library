@@ -236,7 +236,15 @@ function readLocalCache() {
 
 function writeLocalCache(snapshot) {
   try {
-    localStorage.setItem(KEY, JSON.stringify(snapshot));
+    // Never persist AI provider API keys in WebView localStorage; the startup
+    // cache is only for zero-flash visual preferences.
+    const safe = {
+      ...snapshot,
+      aiPresets: Array.isArray(snapshot?.aiPresets)
+        ? snapshot.aiPresets.map((p) => ({ ...p, apiKey: "" }))
+        : snapshot?.aiPresets,
+    };
+    localStorage.setItem(KEY, JSON.stringify(safe));
   } catch {}
 }
 

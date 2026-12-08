@@ -184,6 +184,7 @@ pub struct AppState {
     ai_chat: AiChatStore,
     pub(crate) snapshots: SnapshotStore,
     dicts: RwLock<Option<DictManager>>,
+    dict_importing: Arc<AtomicBool>,
 }
 
 fn load_restored_marks_override(data_dir: &Path, libraries: &[Library]) -> HashSet<String> {
@@ -309,6 +310,7 @@ impl AppState {
             ai_chat,
             snapshots,
             dicts: RwLock::new(None),
+            dict_importing: Arc::new(AtomicBool::new(false)),
         };
         // Sync folder libraries with root `/.meta.json` identity (standard id / title),
         // then run upgrade migration for writable folder properties.
@@ -3189,10 +3191,33 @@ fn check_file_ext(path: &str, allowed: &[&str], what: &str) -> Result<(), String
     Ok(())
 }
 
+pub(crate) fn reject_internal_app_path(path: &Path, state: &AppState, what: &str) -> Result<(), String> {
+    let normalize = |p: &Path| -> PathBuf {
+        if let Ok(c) = std::fs::canonicalize(p) {
+            return c;
+        }
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+            if let Ok(cp) = std::fs::canonicalize(parent) {
+                return cp.join(name);
+            }
+        }
+        p.to_path_buf()
+    };
+    let target = normalize(path);
+    for forbidden in [&state.config_dir, &state.data_dir] {
+        let base = normalize(forbidden);
+        if target == base || target.starts_with(&base) {
+            return Err(format!("{what}不允许访问程序内部配置或数据目录"));
+        }
+    }
+    Ok(())
+}
+
 /// The text of a file the user chose to import a table from.
 #[tauri::command]
-pub async fn read_text_file(path: String) -> Result<String, String> {
+pub async fn read_text_file(path: String, state: State<'_, AppState>) -> Result<String, String> {
     check_file_ext(&path, TEXT_READ_EXTS, "读取文本")?;
+    reject_internal_app_path(Path::new(&path), &state, "读取文本")?;
     let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {}", path, e))?;
     if meta.len() > 32 * 1024 * 1024 {
         return Err(format!("{}: 文件超过 32 MB", path));
@@ -3466,7 +3491,7 @@ pub async fn note_attach(request: tauri::ipc::Request<'_>, state: State<'_, AppS
 /// Write bytes to a file the user chose (the request body is the content,
 /// the header `path` the percent-encoded path).
 #[tauri::command]
-pub async fn save_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+pub async fn save_bytes(request: tauri::ipc::Request<'_>, state: State<'_, AppState>) -> Result<(), String> {
     let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
         return Err("没有内容".into());
     };
@@ -3478,6 +3503,7 @@ pub async fn save_bytes(request: tauri::ipc::Request<'_>) -> Result<(), String> 
         return Err("保存路径必须是绝对路径".into());
     }
     check_file_ext(&path, SAVE_BYTES_EXTS, "保存")?;
+    reject_internal_app_path(Path::new(&path), &state, "保存")?;
     if data.len() > 512 * 1024 * 1024 {
         return Err("保存的内容超过 512 MB".into());
     }
