@@ -89,7 +89,14 @@ function cleanNode(node, doc) {
 /** Sanitize untrusted HTML (e.g. dictionary entries) against XSS before `{@html}`. */
 export function sanitizeHtml(html) {
   if (!html) return "";
-  if (typeof DOMParser === "undefined") return html;
+  if (typeof DOMParser === "undefined") {
+    return String(html)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
   const parsed = new DOMParser().parseFromString(html, "text/html");
   const out = document.createElement("div");
   for (const child of parsed.body.childNodes) {

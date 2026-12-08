@@ -225,17 +225,16 @@
   function click(e) {
     const a = e.target.closest?.("a");
     if (!a) return;
-    const raw = a.dataset.smartlib || a.getAttribute("href") || "";
+    const raw = (a.dataset.smartlib || a.getAttribute("href") || "").trim();
+    if (raw.startsWith("#")) return;
+    e.preventDefault();
+    e.stopPropagation();
     const to = parseSource(raw);
     if (to) {
-      e.preventDefault();
-      e.stopPropagation();
       onjump?.(to);
       return;
     }
     if (/^https?:\/\//i.test(raw)) {
-      e.preventDefault();
-      e.stopPropagation();
       onexternal?.(raw);
     }
   }

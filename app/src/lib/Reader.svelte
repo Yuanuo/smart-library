@@ -204,7 +204,7 @@
     tick().then(() => {
       if (!scroller) return;
       scroller.querySelectorAll(".flash").forEach((e) => e.classList.remove("flash"));
-      const el = t ? scroller.querySelector(`[data-lb="${t}"]`) : null;
+      const el = t ? scroller.querySelector(`[data-lb="${CSS.escape(t)}"]`) : null;
       if (el) {
         el.scrollIntoView({ block: q ? "start" : "center" });
         if (!q) el.classList.add("flash");
@@ -586,7 +586,7 @@
 
   function jumpToLocalLb(lb) {
     if (!scroller || !lb) return;
-    const el = scroller.querySelector(`[data-lb="${lb}"]`);
+    const el = scroller.querySelector(`[data-lb="${CSS.escape(lb)}"]`);
     if (!el) return;
     scroller.querySelectorAll(".flash").forEach((e) => e.classList.remove("flash"));
     restoring = true;
@@ -680,10 +680,13 @@
       return;
     }
     const rawA = e.target.closest?.("a[href]");
-    const rawHref = rawA?.getAttribute("href") || "";
-    if (/^https?:\/\//i.test(rawHref)) {
+    if (rawA) {
+      const rawHref = (rawA.getAttribute("href") || "").trim();
+      if (rawHref.startsWith("#")) return;
       e.preventDefault();
-      onexternal?.(rawHref);
+      if (/^https?:\/\//i.test(rawHref)) {
+        onexternal?.(rawHref);
+      }
     }
   }
 

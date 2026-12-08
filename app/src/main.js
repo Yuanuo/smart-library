@@ -22,19 +22,36 @@ const aiChatWin = params.get("aichat");
 const dictWin = params.get("dict");
 const dictEntryWin = params.get("dictentry");
 const rawWin = params.get("raw");
+function safeParseParam(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const dictEntryInfo = safeParseParam(dictEntryWin);
+const dictInfo = safeParseParam(dictWin);
+const rawInfo = safeParseParam(rawWin);
+const aiChatInfo = safeParseParam(aiChatWin);
+const searchInfo = safeParseParam(searchWin);
+const popoutInfo = safeParseParam(popout);
+
 const target = document.getElementById("app");
-if (dictEntryWin) {
-  mount(DictEntryWindow, { target, props: { info: JSON.parse(dictEntryWin) } });
-} else if (dictWin) {
-  mount(DictWindow, { target, props: { info: JSON.parse(dictWin) } });
-} else if (rawWin) {
-  mount(RawWindow, { target, props: { info: JSON.parse(rawWin) } });
-} else if (aiChatWin) {
-  mount(AiChatWindow, { target, props: { info: JSON.parse(aiChatWin) } });
-} else if (searchWin) {
-  mount(SearchWindow, { target, props: { info: JSON.parse(searchWin) } });
-} else if (popout) {
-  mount(Popout, { target, props: { info: JSON.parse(popout) } });
+if (dictEntryInfo) {
+  mount(DictEntryWindow, { target, props: { info: dictEntryInfo } });
+} else if (dictInfo) {
+  mount(DictWindow, { target, props: { info: dictInfo } });
+} else if (rawInfo) {
+  mount(RawWindow, { target, props: { info: rawInfo } });
+} else if (aiChatInfo) {
+  mount(AiChatWindow, { target, props: { info: aiChatInfo } });
+} else if (searchInfo) {
+  mount(SearchWindow, { target, props: { info: searchInfo } });
+} else if (popoutInfo) {
+  mount(Popout, { target, props: { info: popoutInfo } });
 } else if (panel) {
   mount(PanelWindow, { target, props: { kind: panel } });
 } else {

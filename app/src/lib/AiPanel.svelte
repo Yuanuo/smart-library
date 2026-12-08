@@ -24,6 +24,7 @@
   import AiSaveNoteDialog from "./AiSaveNoteDialog.svelte";
   import { settings, update as updateSettings, activeAiPreset, toBackendAiConfig, AI_PROVIDER_TEMPLATES, isAiConfigured, isLocalAiUrl } from "./settings.svelte.js";
   import { formatShortcut, formatCombo } from "./shortcuts.js";
+  import { parseSource } from "./clip.js";
 
   let {
     // "doc" | "search" | "chat"
@@ -234,9 +235,33 @@
     if (!md) return "";
     try {
       const raw = marked.parse(md, { breaks: true, gfm: true });
-      return DOMPurify.sanitize(raw);
+      return DOMPurify.sanitize(raw, {
+        FORBID_TAGS: ["form", "input", "button", "textarea", "select", "style", "iframe", "object", "embed"],
+        ALLOWED_URI_REGEXP: /^(?:https?:|smartlib:)/i,
+      });
     } catch {
       return md.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+  }
+
+  function onMsgBodyClick(e) {
+    const a = e.target?.closest?.("a[href]");
+    if (!a) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const href = (a.getAttribute("href") || "").trim();
+    if (!href) return;
+    const to = parseSource(href);
+    if (to) {
+      onOpenDoc?.(to);
+      return;
+    }
+    if (/^https?:\/\//i.test(href)) {
+      const mode = settings.externalLinkOpen || "window";
+      const op = mode === "browser"
+        ? api.openExternalUrl(href)
+        : api.openExternalWindow(href, !!settings.aiOn);
+      op.catch(() => {});
     }
   }
 
@@ -1258,7 +1283,8 @@
               {/each}
             </div>
           {/if}
-          <div class="msg-body">{@html renderMd(m.content || (busy && idx === messages.length - 1 ? "思考中…" : ""))}</div>
+          <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+          <div class="msg-body" onclick={onMsgBodyClick}>{@html renderMd(m.content || (busy && idx === messages.length - 1 ? "思考中…" : ""))}</div>
           {#if m.role === "assistant" && m.content}
             <div class="msg-actions">
               <button class="link" onclick={() => copyReply(m.content)}>复制</button>

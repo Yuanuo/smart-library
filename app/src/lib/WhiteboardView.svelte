@@ -207,6 +207,18 @@
               onChange: readonly ? undefined : changed,
               theme: isDark() ? "dark" : "light",
               langCode: "zh-CN",
+              validateEmbeddable: false,
+              onLinkOpen: (element, event) => {
+                event.preventDefault();
+                const raw = (element?.link || "").trim();
+                if (/^https?:\/\//i.test(raw)) {
+                  const mode = settings.externalLinkOpen || "window";
+                  const op = mode === "browser"
+                    ? api.openExternalUrl(raw)
+                    : api.openExternalWindow(raw, !!settings.aiOn);
+                  op.catch(() => {});
+                }
+              },
               UIOptions: { canvasActions: { loadScene: false } },
             }),
           ),
