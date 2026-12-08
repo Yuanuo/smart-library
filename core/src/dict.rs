@@ -502,9 +502,13 @@ impl Dictionary {
             }
         }
         let idx = matched_idx?;
-        let mut entry = archive.by_index(idx).ok()?;
+        let entry = archive.by_index(idx).ok()?;
+        const MAX_DICT_EXTRA_BYTES: u64 = 16 * 1024 * 1024;
         let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).ok()?;
+        entry.take(MAX_DICT_EXTRA_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if (buf.len() as u64) > MAX_DICT_EXTRA_BYTES {
+            return None;
+        }
         Some(buf)
     }
 

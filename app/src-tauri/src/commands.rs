@@ -4946,6 +4946,9 @@ pub async fn raw_source(
         }
         "folder" => {
             let path = path.ok_or("没有指定文件")?;
+            if folder::FolderLibrary::has_hidden_segment(&path) {
+                return Err("不能访问隐藏或系统文件".into());
+            }
             let p = state.folder(&l)?.abs(&path)?;
             let name = path.rsplit('/').next().unwrap_or(&path);
             let ext = name.rsplit_once('.').map(|(_, e)| e.to_lowercase()).unwrap_or_default();

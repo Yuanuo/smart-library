@@ -188,6 +188,9 @@ pub async fn ai_doc_text(
     if l.kind == "folder" {
         let f = state.folder(&l)?;
         let path = path.ok_or("没有指定文件")?;
+        if folder::FolderLibrary::has_hidden_segment(&path) {
+            return Err("不能访问隐藏或系统文件".into());
+        }
         let name = path.rsplit('/').next().unwrap_or(&path);
         let title = state.resolve_display_title(&l, None, &path, &f.display_title(&path)).pretty();
         let edit_kind = folder::EditKind::of(name);

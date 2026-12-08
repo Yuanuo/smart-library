@@ -703,13 +703,27 @@ pub fn create_backup(
 }
 
 fn validate_archive_rel_path(rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || rel.contains('\\') {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('\\')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
         return Err(format!("备份包包含非法路径：{}", rel));
     }
     let p = Path::new(rel);
     for comp in p.components() {
         match comp {
-            Component::Normal(_) => {}
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.contains(':')
+                    || s.ends_with('.')
+                    || s.ends_with(' ')
+                    || s.chars().any(|c| c.is_control())
+                {
+                    return Err(format!("备份包包含非法路径组件：{}", rel));
+                }
+            }
             _ => return Err(format!("备份包包含非法路径组件：{}", rel)),
         }
     }
@@ -829,21 +843,26 @@ pub fn stage_restore(archive_path: &Path, data_dir: &Path) -> Result<BackupManif
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("创建暂存子目录失败：{}", e))?;
             }
-            let mut entry = zip
+            let entry = zip
                 .by_name(&fe.path)
                 .map_err(|e| format!("读取备份条目失败（{}）：{}", fe.path, e))?;
-            let size = entry.size();
-            if size > MAX_ENTRY_BYTES {
-                return Err(format!("备份条目过大（{}）：{}", fe.path, size));
+            if entry.size() > MAX_ENTRY_BYTES {
+                return Err(format!("备份条目过大（{}）：{}", fe.path, entry.size()));
             }
-            total = total.saturating_add(size);
+            let remaining = MAX_RESTORE_BYTES.saturating_sub(total);
+            let entry_cap = MAX_ENTRY_BYTES.min(remaining);
+            let mut out = File::create(&out_path)
+                .map_err(|e| format!("写入暂存文件失败（{}）：{}", out_path.display(), e))?;
+            let mut limited = entry.take(entry_cap.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut out)
+                .map_err(|e| format!("解压备份文件失败（{}）：{}", fe.path, e))?;
+            if copied > MAX_ENTRY_BYTES {
+                return Err(format!("备份条目实际解压大小超过上限（{}）", fe.path));
+            }
+            total = total.saturating_add(copied);
             if total > MAX_RESTORE_BYTES {
                 return Err("备份解压后超过大小上限".to_string());
             }
-            let mut out = File::create(&out_path)
-                .map_err(|e| format!("写入暂存文件失败（{}）：{}", out_path.display(), e))?;
-            std::io::copy(&mut entry, &mut out)
-                .map_err(|e| format!("解压备份文件失败（{}）：{}", fe.path, e))?;
         }
 
         // Write `ready.json` last as the atomic commit marker for startup.

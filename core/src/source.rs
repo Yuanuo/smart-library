@@ -129,13 +129,19 @@ impl ZipSource {
     }
 }
 
+const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+
 impl Source for ZipSource {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         let index = *self.names.get(path)?;
         let mut archive = self.archive.lock().ok()?;
-        let mut entry = archive.by_index(index).ok()?;
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).ok()?;
+        let entry = archive.by_index(index).ok()?;
+        let cap = entry.size().min(1024 * 1024) as usize;
+        let mut buf = Vec::with_capacity(cap);
+        entry.take(MAX_ZIP_ENTRY_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if (buf.len() as u64) > MAX_ZIP_ENTRY_BYTES {
+            return None;
+        }
         Some(buf)
     }
 
@@ -178,13 +184,29 @@ fn relative(path: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
+impl DirSource {
+    fn safe_path(&self, path: &str) -> Option<PathBuf> {
+        let rel = relative(path)?;
+        let mut cur = self.root.clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+        }
+        Some(cur)
+    }
+}
+
 impl Source for DirSource {
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        fs::read(self.root.join(relative(path)?)).ok()
+        fs::read(self.safe_path(path)?).ok()
     }
 
     fn exists(&self, path: &str) -> bool {
-        relative(path).is_some_and(|p| self.root.join(p).is_file())
+        self.safe_path(path).is_some_and(|p| p.is_file())
     }
 
     fn list(&self) -> Vec<String> {

@@ -50,6 +50,8 @@ fn clean_pdf(text: &str) -> String {
     out
 }
 
+const MAX_DOC_XML_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The text of the XML entries of a zip file that `pick` chooses (in name order): the content of the
 /// `text` elements, a line break at the end of each `para` element, a space for `blank` elements.
 fn zipped(path: &Path, pick: impl Fn(&str) -> bool, text: &[&str], para: &[&str], blank: &[&str]) -> Result<String, String> {
@@ -58,9 +60,20 @@ fn zipped(path: &Path, pick: impl Fn(&str) -> bool, text: &[&str], para: &[&str]
     let mut names: Vec<String> = (0..zip.len()).filter_map(|i| zip.by_index(i).ok().map(|f| f.name().to_string())).filter(|n| pick(n)).collect();
     names.sort_by_key(|n| (n.len(), n.clone())); // slide2 before slide10
     let mut out = String::new();
+    let mut total_read: u64 = 0;
     for n in names {
-        let mut xml = String::new();
-        zip.by_name(&n).map_err(|e| e.to_string())?.read_to_string(&mut xml).map_err(|e| format!("{}: {}", n, e))?;
+        let remaining = MAX_DOC_XML_BYTES.saturating_sub(total_read);
+        let entry = zip.by_name(&n).map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        entry
+            .take(remaining.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("{}: {}", n, e))?;
+        if (raw.len() as u64) > remaining {
+            return Err("文档解压后超过大小上限".into());
+        }
+        total_read = total_read.saturating_add(raw.len() as u64);
+        let xml = String::from_utf8(raw).map_err(|e| format!("{}: {}", n, e))?;
         xml_text(&xml, text, para, blank, &mut out);
     }
     Ok(out)

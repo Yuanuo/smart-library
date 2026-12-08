@@ -481,11 +481,24 @@ impl FolderLibrary {
         self
     }
 
+    pub fn has_hidden_segment(rel: &str) -> bool {
+        rel.split('/').any(|p| p.starts_with('.'))
+    }
+
     pub fn abs(&self, rel: &str) -> Result<PathBuf, String> {
-        if rel.split('/').any(|p| p == ".." || p.contains(':') || p.contains('\\')) {
+        if rel.split('/').any(|p| p == ".." || p.contains(':') || p.contains('\\') || p.contains('\0')) {
             return Err(format!("路径不合法：{}", rel));
         }
-        Ok(rel.split('/').filter(|p| !p.is_empty()).fold(self.root.clone(), |p, s| p.join(s)))
+        let mut cur = self.root.clone();
+        for seg in rel.split('/').filter(|p| !p.is_empty()) {
+            cur.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("路径不能经过符号链接：{}", rel));
+                }
+            }
+        }
+        Ok(cur)
     }
 
     /// One level of the tree: folders first, then the files that pass the
@@ -898,9 +911,15 @@ impl FolderLibrary {
     /// Valid cross-platform names rename the directory on disk; names with
     /// restricted characters keep the disk path and persist `title` in `.meta.json`.
     fn rename_dir(&self, rel: &str, name: &str) -> Result<String, String> {
+        if rel.is_empty() || Self::has_hidden_segment(rel) {
+            return Err(format!("不能重命名系统或隐藏目录：{}", rel));
+        }
         let name = name.trim();
         if name.is_empty() {
             return Err("名称不能为空".into());
+        }
+        if name.starts_with('.') {
+            return Err("名称不能以「.」开头".into());
         }
         if name.contains('/') {
             return Err("名称不能包含「/」".into());
@@ -937,6 +956,9 @@ impl FolderLibrary {
         self.need_writable()?;
         if rel.is_empty() {
             return Err("不能移动整个知识库".into());
+        }
+        if Self::has_hidden_segment(rel) {
+            return Err(format!("不能移动系统或隐藏项：{}", rel));
         }
         let path = self.abs(rel)?;
         let is_dir = path.is_dir();
@@ -4834,6 +4856,25 @@ mod tests {
         assert_eq!(report.pictures, 0);
         assert!(outside.is_file(), "outside file must not be moved by crafted trash.json");
         assert!(lib.picture_path(pic_name).map(|p| !p.exists()).unwrap_or(true));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn move_and_rename_block_hidden_system_dirs() {
+        let base = tmp("hidden-dir-guard");
+        let root = base.join("lib");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".smart-library")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+
+        let lib = FolderLibrary::open(&root, FolderFilter::default()).unwrap().with_writable(true);
+        assert!(lib.move_to(".git", "notes").is_err());
+        assert!(lib.move_to(".smart-library", "notes").is_err());
+        assert!(lib.rename(".git", "moved_git").is_err());
+        assert!(lib.rename("notes", ".hidden").is_err());
+        assert!(root.join(".git").is_dir());
+        assert!(root.join(".smart-library").is_dir());
 
         let _ = std::fs::remove_dir_all(&base);
     }
