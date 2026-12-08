@@ -1044,6 +1044,11 @@ pub async fn exec_tool_with_policy(
                 Err(e) => return err_res(e),
             };
             let created_val = serde_json::to_value(&dto).unwrap_or(json!({}));
+            let actual_lib = created_val["lib"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&lib_id)
+                .to_string();
             let doc_id = created_val["id"].as_str().unwrap_or("").to_string();
 
             if !content.trim().is_empty() && !doc_id.is_empty() {
@@ -1055,11 +1060,11 @@ pub async fn exec_tool_with_policy(
                 } else {
                     content
                 };
-                if let Err(e) = commands::save_note(lib_id.clone(), doc_id.clone(), body, None, state).await {
+                if let Err(e) = commands::save_note(actual_lib.clone(), doc_id.clone(), body, None, state).await {
                     return err_res(format!("文档已创建（id={}），但写入内容失败：{}", doc_id, e));
                 }
             }
-            ok_mutated(created_val, lib_id, Some(doc_id))
+            ok_mutated(created_val, actual_lib, Some(doc_id))
         }
 
         "edit_note" => {

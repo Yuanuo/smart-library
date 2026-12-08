@@ -5153,11 +5153,14 @@ fn external_context_menu_script(ai_on: bool, token: &str) -> String {
   window.__slExtMenuInstalled = true;
   const AI_ON = {ai_flag};
   const TOKEN = "{token}";
+  const _enc = encodeURIComponent;
+  const _stringify = JSON.stringify;
+  const _createElement = document.createElement.bind(document);
   const clip = (s, n = 18) => s.length > n ? s.slice(0, n) + "…" : s;
   const pageVol = () => ({{ title: document.title || location.href, url: location.href }});
   const sendAction = (payload) => {{
     try {{
-      location.href = "http://smartlib-action.localhost/?token=" + encodeURIComponent(TOKEN) + "&data=" + encodeURIComponent(JSON.stringify(payload));
+      location.href = "http://smartlib-action.localhost/?token=" + _enc(TOKEN) + "&data=" + _enc(_stringify(payload));
     }} catch (_) {{}}
   }};
   const copyStr = async (s) => {{
@@ -5174,11 +5177,11 @@ fn external_context_menu_script(ai_on: bool, token: &str) -> String {
 
   function ensureHost() {{
     if (host && document.documentElement.contains(host)) return;
-    host = document.createElement("div");
+    host = _createElement("div");
     host.id = "__sl_ext_ctx_host";
     host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;";
     shadow = host.attachShadow({{ mode: "closed" }});
-    const style = document.createElement("style");
+    const style = _createElement("style");
     style.textContent = `
       .menu {{
         position: fixed;
@@ -5236,7 +5239,7 @@ fn external_context_menu_script(ai_on: bool, token: &str) -> String {
         background: rgba(128,128,128,0.22);
       }}
     `;
-    box = document.createElement("div");
+    box = _createElement("div");
     box.className = "menu";
     box.style.display = "none";
     shadow.appendChild(style);
@@ -5259,6 +5262,7 @@ fn external_context_menu_script(ai_on: bool, token: &str) -> String {
   window.addEventListener("blur", closeMenu);
 
   window.addEventListener("contextmenu", (e) => {{
+    if (!e.isTrusted) return;
     e.preventDefault();
     e.stopPropagation();
     ensureHost();
@@ -5296,15 +5300,16 @@ fn external_context_menu_script(ai_on: bool, token: &str) -> String {
     box.innerHTML = "";
     for (const it of items) {{
       if (it === "sep") {{
-        const s = document.createElement("div");
+        const s = _createElement("div");
         s.className = "sep";
         box.appendChild(s);
       }} else {{
-        const b = document.createElement("button");
+        const b = _createElement("button");
         b.type = "button";
         b.className = "item";
         b.textContent = it.label;
         b.onclick = (ev) => {{
+          if (!ev.isTrusted) return;
           ev.stopPropagation();
           closeMenu();
           it.action();
@@ -5363,7 +5368,45 @@ fn parse_external_action_url(nav_url: &tauri::Url, expected_token: &str) -> Opti
     serde_json::from_str::<serde_json::Value>(&raw_data?).ok()
 }
 
+fn external_window_nav_allowed(nav_url: &tauri::Url) -> bool {
+    if smart_library_core::zim::external_url(nav_url.as_str()).is_none() {
+        return false;
+    }
+    let Some(host) = nav_url.host_str() else {
+        return false;
+    };
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".localhost") {
+        return false;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                    return false;
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn is_allowed_external_action_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "search" | "phrase" | "quick" | "note" | "diary" | "note-last" | "ai-external" | "open-system-browser"
+    )
+}
+
 fn create_external_window(app: &AppHandle, parsed: tauri::Url, ai_on: bool) -> Result<(), String> {
+    if !external_window_nav_allowed(&parsed) {
+        return Err("不支持在内置窗口中打开本机或受限地址".into());
+    }
     let seq = EXT_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let label = format!("ext-{seq}");
     let token = next_external_token(seq);
@@ -5379,20 +5422,23 @@ fn create_external_window(app: &AppHandle, parsed: tauri::Url, ai_on: bool) -> R
         .on_navigation(move |nav_url| {
             if nav_url.scheme() == "http" && nav_url.host_str() == Some("smartlib-action.localhost") {
                 if let Some(payload) = parse_external_action_url(nav_url, &expected_token) {
-                    if payload.get("type").and_then(|v| v.as_str()) == Some("open-system-browser") {
-                        if let Some(u) = payload.get("url").and_then(|v| v.as_str()) {
-                            let _ = open_external_url_sync(u);
+                    let kind = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if is_allowed_external_action_type(kind) {
+                        if kind == "open-system-browser" {
+                            if let Some(u) = payload.get("url").and_then(|v| v.as_str()) {
+                                let _ = open_external_url_sync(u);
+                            }
+                        } else {
+                            let _ = app_for_nav.emit_to("main", "popout-action", payload);
                         }
-                    } else {
-                        let _ = app_for_nav.emit_to("main", "popout-action", payload);
                     }
                 }
                 return false;
             }
-            true
+            external_window_nav_allowed(nav_url)
         })
         .on_new_window(move |new_url, _features| {
-            if smart_library_core::zim::external_url(new_url.as_str()).is_some() {
+            if external_window_nav_allowed(&new_url) {
                 let app_handle = app_for_new.clone();
                 std::thread::spawn(move || {
                     let _ = create_external_window(&app_handle, new_url, ai_on);

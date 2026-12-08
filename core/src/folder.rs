@@ -1557,6 +1557,16 @@ impl FolderLibrary {
     }
 
     /// The entries of the trash index (empty when there is none or it cannot be read;
+    fn safe_trash_entry(entry: &str) -> bool {
+        !entry.is_empty()
+            && entry != "."
+            && entry != ".."
+            && !entry.contains('/')
+            && !entry.contains('\\')
+            && !entry.contains(':')
+            && !entry.contains('\0')
+    }
+
     /// the files themselves are still listed from the folder).
     fn read_trash(&self) -> Vec<TrashItem> {
         let Ok(text) = std::fs::read_to_string(self.trash_file()) else { return Vec::new() };
@@ -1566,10 +1576,14 @@ impl FolderLibrary {
             .map(|a| {
                 a.iter()
                     .filter_map(|i| {
+                        let entry = i["entry"].as_str()?.to_string();
+                        if !Self::safe_trash_entry(&entry) {
+                            return None;
+                        }
                         let meta = i.get("meta").filter(|m| !m.is_null()).cloned();
                         let meta_pos = i.get("meta_pos").and_then(|p| p.as_u64()).map(|p| p as usize);
                         Some(TrashItem {
-                            entry: i["entry"].as_str()?.to_string(),
+                            entry,
                             rel: i["rel"].as_str().unwrap_or("").to_string(),
                             kind: i["kind"].as_str().unwrap_or("file").to_string(),
                             time: i["time"].as_i64().unwrap_or(0),
@@ -1988,7 +2002,7 @@ impl FolderLibrary {
     /// come back too. Returns where it went and how many pictures returned.
     pub fn restore(&self, entry: &str) -> Result<RestoreReport, String> {
         self.need_writable()?;
-        if entry.is_empty() || entry.contains('/') || entry.contains('\\') || entry.contains(':') || entry == "." || entry == ".." {
+        if !Self::safe_trash_entry(entry) {
             return Err("回收站条目不对".into());
         }
         let src = self.trash_dir().join(entry);
@@ -2060,7 +2074,10 @@ impl FolderLibrary {
             if target.is_file() {
                 continue; // still there, or shared with a note that was not deleted
             }
-            let (pos, from) = match index.iter().position(|t| t.kind == "picture" && rel_name(&t.rel) == name) {
+            let (pos, from) = match index
+                .iter()
+                .position(|t| t.kind == "picture" && Self::safe_trash_entry(&t.entry) && rel_name(&t.rel) == name)
+            {
                 Some(i) => (Some(i), self.trash_dir().join(&index[i].entry)),
                 None => match legacy_picture(&self.trash_dir(), &name) {
                     Some(p) => (None, p),
@@ -4782,5 +4799,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn restore_ignores_traversal_picture_entry_in_trash_json() {
+        let base = tmp("trash-pic-traversal");
+        let root = base.join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = base.join("secret.png");
+        std::fs::write(&outside, b"secret-bytes").unwrap();
+
+        let lib = FolderLibrary::open(&root, FolderFilter::default()).unwrap().with_writable(true);
+        let pic_name = "0123456789abcdef0123456789abcdef.png";
+        let note_path = root.join("note.md");
+        std::fs::write(&note_path, format!("![pic](attach:{pic_name})\n")).unwrap();
+
+        // Trash the note normally, then inject a malicious picture entry into trash.json.
+        lib.delete("note.md").unwrap();
+        let trashed = lib.trash().unwrap();
+        assert_eq!(trashed.len(), 1);
+        let note_entry = trashed[0].entry.clone();
+
+        let trash_json = root.join(SIDECAR_DIR).join("trash.json");
+        let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&trash_json).unwrap()).unwrap();
+        v["items"].as_array_mut().unwrap().push(serde_json::json!({
+            "entry": "../../../secret.png",
+            "rel": format!("attachments/{pic_name}"),
+            "kind": "picture",
+            "time": 1
+        }));
+        std::fs::write(&trash_json, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+
+        let report = lib.restore(&note_entry).unwrap();
+        assert_eq!(report.pictures, 0);
+        assert!(outside.is_file(), "outside file must not be moved by crafted trash.json");
+        assert!(lib.picture_path(pic_name).map(|p| !p.exists()).unwrap_or(true));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
