@@ -1816,66 +1816,39 @@ pub async fn inspect_zim(path: String) -> Result<ZimInfoDto, String> {
 pub async fn add_zim(
     path: String,
     library_id: Option<String>,
-    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<StatusDto, String> {
     let path = std::fs::canonicalize(path.trim().trim_matches('"')).map_err(|e| e.to_string())?;
-    state.bind_cancel.store(false, Ordering::SeqCst);
-    let info = smart_library_core::zim::Zim::probe(&path)?;
-    let is_large = info.entries >= smart_library_core::zim::LARGE_ZIM_ENTRIES;
-    let stamp = zim_version(&path.to_string_lossy())?;
-    let title_stamp = format!("zim:{stamp}:v{}", smart_library_core::search::INDEX_VERSION);
+    // Quick header + MIME table validation only (< 1 ms). The root node appears
+    // in the library tree immediately; `prepare_titles` then uniformly checks,
+    // builds or loads the title cache (`titles.db` for large ZIMs, `titles.bin`
+    // for small/medium ones) in the background with per-library progress.
+    smart_library_core::zim::Zim::probe(&path)?;
     let clean_path = folder::strip_win_prefix(&path.to_string_lossy());
-    let (z, prebuilt_id, prebuilt_store) = if is_large {
-        // Check duplicate before spending time building the SQLite title store.
-        let id = {
-            let libs = state.libraries.read().unwrap();
-            if libs.iter().any(|l| l.kind == "zim" && same_path(&l.source, &clean_path)) {
-                return Err("这个 ZIM 数据包已经绑定".into());
-            }
-            self::library_id(library_id.as_deref(), "zim", &libs)?
-        };
-        bind_progress(&app, "正在建立 ZIM 标题索引…", 0, info.entries);
-        let z = smart_library_core::zim::Zim::open_lazy(&path)?;
-        let db_path = state.zim_titles_db_path(&id);
-        let store = smart_library_core::zim_titles::ZimTitleStore::build_from_zim(
-            &path,
-            &db_path,
-            &title_stamp,
-            |done, total| {
-                bind_progress(&app, "正在建立 ZIM 标题索引…", done, total);
-                !state.bind_cancel.load(Ordering::SeqCst)
-            },
-        )?;
-        (z, Some(id), Some(Arc::new(store)))
-    } else {
-        bind_progress(&app, "正在读取 ZIM…", 0, 0);
-        let z = smart_library_core::zim::Zim::open_with(&path, |done, total| {
-            bind_progress(&app, "正在读取 ZIM…", done, total);
-            !state.bind_cancel.load(Ordering::SeqCst)
-        })?;
-        (z, None, None)
-    };
-    let id = {
+    {
         let mut libs = state.libraries.write().unwrap();
-        if libs.iter().any(|l| l.kind == "zim" && same_path(&l.source, &clean_path)) { return Err("这个 ZIM 数据包已经绑定".into()); }
-        let title = Path::new(&clean_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "ZIM".into());
-        let id = match prebuilt_id {
-            Some(id) => id,
-            None => self::library_id(library_id.as_deref(), "zim", &libs)?,
-        };
-        libs.push(Library { id: id.clone(), kind: "zim".into(), title, source: clean_path, tree: String::new(), exts: vec![], max_mb: 0, writable: false, remote: String::new(), ..Default::default() });
-        id
-    };
-    if let Some(store) = prebuilt_store {
-        state.zim_title_stores.write().unwrap().insert(id.clone(), (title_stamp, store));
-    } else {
-        // Keep what was just read for small/medium ZIMs.
-        state.write_zim_cache(&id, &z, &stamp);
+        if libs.iter().any(|l| l.kind == "zim" && same_path(&l.source, &clean_path)) {
+            return Err("这个 ZIM 数据包已经绑定".into());
+        }
+        let title = Path::new(&clean_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "ZIM".into());
+        let id = self::library_id(library_id.as_deref(), "zim", &libs)?;
+        libs.push(Library {
+            id,
+            kind: "zim".into(),
+            title,
+            source: clean_path,
+            tree: String::new(),
+            exts: vec![],
+            max_mb: 0,
+            writable: false,
+            remote: String::new(),
+            ..Default::default()
+        });
     }
-    state.zims.write().unwrap().insert(id, (stamp, Arc::new(Mutex::new(z))));
     state.save_registry()?;
-    bind_progress(&app, "完成", 1, 1);
     Ok(status_of(&state))
 }
 
