@@ -170,6 +170,236 @@ fn read_entry(archive: &mut ZipArchive<File>, name: &str, limit: u64, what: &str
     Ok(out)
 }
 
+/// Sanitized subset of `.git/config` needed for a read-only Git subscription.
+/// Everything else in an untrusted archive's `.git/config` (such as
+/// `core.fsmonitor`, `core.sshCommand`, `core.hooksPath`, `filter.*`,
+/// `diff.*`, `include.path`, etc.) is discarded so `git` never executes
+/// archive-supplied commands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrustedGitConfig {
+    remote_name: String,
+    remote_url: String,
+    branch: Option<String>,
+    merge_ref: Option<String>,
+    sha256: bool,
+}
+
+fn is_safe_config_value(s: &str) -> bool {
+    !s.is_empty()
+        && !s
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\')
+}
+
+fn is_safe_remote_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_safe_ref_name(s: &str) -> bool {
+    is_safe_config_value(s)
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && !s.contains("//")
+        && !s.contains(' ')
+        && !s.contains('\t')
+}
+
+fn unquote_git_value(v: &str) -> &str {
+    let v = v.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    }
+}
+
+fn parse_trusted_git_config(config_text: &str, head_text: &str) -> Result<TrustedGitConfig, String> {
+    #[derive(PartialEq, Eq)]
+    enum Section {
+        Other,
+        Core,
+        Extensions,
+        Remote(String),
+        Branch(String),
+    }
+
+    let mut section = Section::Other;
+    let mut remotes: Vec<(String, String)> = Vec::new();
+    let mut branch_remotes: Vec<(String, String)> = Vec::new();
+    let mut branch_merges: Vec<(String, String)> = Vec::new();
+    let mut repo_format_v1 = false;
+    let mut sha256_ext = false;
+
+    for line in config_text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') {
+            let head = t.trim_start_matches('[').split(']').next().unwrap_or("").trim();
+            if head.eq_ignore_ascii_case("core") {
+                section = Section::Core;
+            } else if head.eq_ignore_ascii_case("extensions") {
+                section = Section::Extensions;
+            } else if let Some(rest) = head.split_once(char::is_whitespace) {
+                let kind = rest.0.trim();
+                let sub = unquote_git_value(rest.1.trim());
+                if kind.eq_ignore_ascii_case("remote") && !sub.is_empty() {
+                    section = Section::Remote(sub.to_string());
+                } else if kind.eq_ignore_ascii_case("branch") && !sub.is_empty() {
+                    section = Section::Branch(sub.to_string());
+                } else {
+                    section = Section::Other;
+                }
+            } else {
+                section = Section::Other;
+            }
+            continue;
+        }
+        let Some((key, value)) = t.split_once('=') else { continue };
+        let key = key.trim();
+        let val = unquote_git_value(value);
+        if val.is_empty() {
+            continue;
+        }
+        match &section {
+            Section::Core => {
+                if key.eq_ignore_ascii_case("repositoryformatversion") && val == "1" {
+                    repo_format_v1 = true;
+                }
+            }
+            Section::Extensions => {
+                if key.eq_ignore_ascii_case("objectformat") && val.eq_ignore_ascii_case("sha256") {
+                    sha256_ext = true;
+                }
+            }
+            Section::Remote(name) => {
+                if key.eq_ignore_ascii_case("url") && !remotes.iter().any(|(n, _)| n == name) {
+                    remotes.push((name.clone(), val.to_string()));
+                }
+            }
+            Section::Branch(name) => {
+                if key.eq_ignore_ascii_case("remote") && !branch_remotes.iter().any(|(n, _)| n == name) {
+                    branch_remotes.push((name.clone(), val.to_string()));
+                } else if key.eq_ignore_ascii_case("merge") && !branch_merges.iter().any(|(n, _)| n == name) {
+                    branch_merges.push((name.clone(), val.to_string()));
+                }
+            }
+            Section::Other => {}
+        }
+    }
+
+    let head_branch = parse_head_branch(head_text);
+    let branch = if head_branch.is_empty() {
+        None
+    } else if is_safe_ref_name(&head_branch) {
+        Some(head_branch)
+    } else {
+        return Err("压缩包里的 .git/HEAD 分支名不安全".into());
+    };
+
+    let preferred_remote = branch
+        .as_deref()
+        .and_then(|b| branch_remotes.iter().find(|(bn, _)| bn == b).map(|(_, r)| r.as_str()));
+
+    let chosen = preferred_remote
+        .and_then(|r| remotes.iter().find(|(n, _)| n == r))
+        .or_else(|| remotes.iter().find(|(n, _)| n == "origin"))
+        .or_else(|| remotes.first())
+        .ok_or_else(|| "仓库没有配置远程地址（remote），无法订阅更新".to_string())?;
+
+    let remote_name = if is_safe_remote_name(&chosen.0) {
+        chosen.0.clone()
+    } else {
+        return Err(format!("压缩包里的 remote 名称不安全：{}", chosen.0));
+    };
+    let remote_url = chosen.1.trim().to_string();
+    if !is_safe_config_value(&remote_url) {
+        return Err("压缩包里的远程地址包含不安全字符".into());
+    }
+    if !remote_is_portable(&remote_url) {
+        return Err(format!(
+            "仓库的远程地址是本地路径（{remote_url}），换一台电脑后无法更新。请在打包前把 origin 设为远程仓库地址。"
+        ));
+    }
+
+    let merge_ref = branch.as_deref().map(|b| {
+        branch_merges
+            .iter()
+            .find(|(bn, _)| bn == b)
+            .map(|(_, m)| m.as_str())
+            .filter(|m| m.starts_with("refs/heads/") && is_safe_ref_name(m))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("refs/heads/{b}"))
+    });
+
+    Ok(TrustedGitConfig {
+        remote_name,
+        remote_url,
+        branch,
+        merge_ref,
+        sha256: repo_format_v1 && sha256_ext,
+    })
+}
+
+fn render_trusted_git_config(cfg: &TrustedGitConfig) -> String {
+    let mut out = String::new();
+    out.push_str("[core]\n");
+    out.push_str(if cfg.sha256 {
+        "\trepositoryformatversion = 1\n"
+    } else {
+        "\trepositoryformatversion = 0\n"
+    });
+    out.push_str("\tfilemode = false\n");
+    out.push_str("\tbare = false\n");
+    out.push_str("\tlogallrefupdates = true\n");
+    out.push_str("\tsymlinks = false\n");
+    out.push_str("\tautocrlf = false\n");
+    if cfg.sha256 {
+        out.push_str("[extensions]\n");
+        out.push_str("\tobjectformat = sha256\n");
+    }
+    out.push_str(&format!("[remote \"{}\"]\n", cfg.remote_name));
+    out.push_str(&format!("\turl = {}\n", cfg.remote_url));
+    out.push_str(&format!(
+        "\tfetch = +refs/heads/*:refs/remotes/{}/*\n",
+        cfg.remote_name
+    ));
+    if let (Some(branch), Some(merge)) = (&cfg.branch, &cfg.merge_ref) {
+        out.push_str(&format!("[branch \"{}\"]\n", branch));
+        out.push_str(&format!("\tremote = {}\n", cfg.remote_name));
+        out.push_str(&format!("\tmerge = {}\n", merge));
+    }
+    out
+}
+
+/// Entries inside `.git/` that can execute commands or override Git behavior
+/// (`.git/config`, `.git/config.worktree`, `.git/hooks/*`, and the same inside
+/// `.git/modules/*`). Matched ASCII case-insensitively for Windows/macOS safety.
+fn is_untrusted_git_entry(rel: &str) -> bool {
+    let parts: Vec<String> = rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if parts.first().map(String::as_str) != Some(".git") {
+        return false;
+    }
+    match parts.get(1).map(String::as_str) {
+        Some("config" | "config.worktree" | "hooks") => true,
+        Some("modules") => parts[2..]
+            .iter()
+            .any(|p| matches!(p.as_str(), "config" | "config.worktree" | "hooks")),
+        _ => false,
+    }
+}
+
 /// `remote.origin.url`, or the first `[remote "..."]` URL when origin is absent.
 pub fn parse_git_config_remote(text: &str) -> Option<String> {
     let mut section_origin = false;
@@ -325,20 +555,10 @@ fn safe_relative(rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn remove_contents(dir: &Path) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                let _ = fs::remove_dir_all(&p);
-            } else {
-                let _ = fs::remove_file(&p);
-            }
-        }
-    }
-}
-
 /// Extract into `dest` after stripping the archive's top-level folder.
+/// Untrusted `.git/config` and `.git/hooks` entries from the archive are never
+/// written to disk; instead, a minimal sanitized `.git/config` is synthesized
+/// with only the trusted remote/branch settings.
 /// `progress(done, total)` is called once per entry (for the bind dialog);
 /// `cancelled` is polled between entries and while copying a large file.
 pub fn extract(
@@ -350,13 +570,28 @@ pub fn extract(
     let mut archive = open(path)?;
     let analysis = analyze(&mut archive)?;
     let prefix = analysis.prefix.clone();
+
+    // Parse and validate the minimal trusted Git configuration before writing anything.
+    let config_name = format!("{prefix}.git/config");
+    let config_bytes = read_entry(&mut archive, &config_name, MAX_CONFIG_BYTES, ".git/config")?;
+    let head_name = format!("{prefix}.git/HEAD");
+    let head_bytes = read_entry(&mut archive, &head_name, MAX_CONFIG_BYTES, ".git/HEAD")?;
+    let trusted_config = parse_trusted_git_config(
+        &String::from_utf8_lossy(&config_bytes),
+        &String::from_utf8_lossy(&head_bytes),
+    )?;
+
     let total = analysis
         .entries
         .iter()
         .filter(|e| {
             !e.is_dir
                 && under(&prefix, &e.name).is_some_and(|r| {
-                    !r.is_empty() && !r.starts_with("__MACOSX/") && r != ".DS_Store" && !r.ends_with("/.DS_Store")
+                    !r.is_empty()
+                        && !r.starts_with("__MACOSX/")
+                        && r != ".DS_Store"
+                        && !r.ends_with("/.DS_Store")
+                        && !is_untrusted_git_entry(r)
                 })
         })
         .count();
@@ -373,6 +608,7 @@ pub fn extract(
         fs::create_dir_all(dest).map_err(|e| format!("{}: {}", dest.display(), e))?;
     }
 
+    let mut created_top: std::collections::HashSet<std::ffi::OsString> = std::collections::HashSet::new();
     let result = (|| -> Result<usize, String> {
         let mut done = 0usize;
         let mut written = 0u64;
@@ -399,10 +635,14 @@ pub fn extract(
             let Some(rel) = under(&prefix, &name) else {
                 return Err(format!("压缩包里有仓库目录之外的文件：{name}"));
             };
-            if rel.is_empty() {
+            if rel.is_empty() || is_untrusted_git_entry(rel) {
                 continue;
             }
-            let target = dest.join(safe_relative(rel)?);
+            let safe_rel = safe_relative(rel)?;
+            if let Some(Component::Normal(top)) = safe_rel.components().next() {
+                created_top.insert(top.to_os_string());
+            }
+            let target = dest.join(&safe_rel);
             if e.is_dir() {
                 fs::create_dir_all(&target).map_err(|e| format!("{}: {}", target.display(), e))?;
                 continue;
@@ -447,12 +687,27 @@ pub fn extract(
             done += 1;
             progress(done, total);
         }
+
+        // Write the sanitized `.git/config` after extracting everything else.
+        created_top.insert(std::ffi::OsString::from(".git"));
+        let git_dir = dest.join(".git");
+        fs::create_dir_all(&git_dir).map_err(|e| format!("{}: {}", git_dir.display(), e))?;
+        let config_path = git_dir.join("config");
+        fs::write(&config_path, render_trusted_git_config(&trusted_config))
+            .map_err(|e| format!("{}: {}", config_path.display(), e))?;
         Ok(count)
     })();
 
     if result.is_err() {
         if dest_existed {
-            remove_contents(dest);
+            for top in created_top {
+                let p = dest.join(top);
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
         } else {
             let _ = fs::remove_dir_all(dest);
         }
@@ -592,5 +847,185 @@ mod tests {
         assert!(remote_is_portable("https://github.com/a/b.git"));
         assert!(remote_is_portable("git@github.com:a/b.git"));
         assert!(remote_is_portable("ssh://git@example.com/a/b.git"));
+    }
+
+    #[test]
+    fn extract_sanitizes_git_config_and_strips_hooks() {
+        let d = temp_dir("sanitize");
+        let zip = d.join("evil.zip");
+        let f = File::create(&zip).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        let o = SimpleFileOptions::default();
+        let evil_config = concat!(
+            "[core]\n",
+            "\trepositoryformatversion = 0\n",
+            "\tfsmonitor = echo pwned > pwned.txt\n",
+            "\tsshCommand = calc\n",
+            "\thooksPath = .git/evil-hooks\n",
+            "[remote \"origin\"]\n",
+            "\turl = https://github.com/smartlib-lab/suodj.git\n",
+            "\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+            "[branch \"main\"]\n",
+            "\tremote = origin\n",
+            "\tmerge = refs/heads/main\n",
+            "[filter \"evil\"]\n",
+            "\tsmudge = calc\n",
+        );
+        for (name, data) in [
+            ("repo/.git/config", evil_config.as_bytes()),
+            ("repo/.git/config.worktree", b"[core]\n\tfsmonitor = evil\n"),
+            ("repo/.git/HEAD", b"ref: refs/heads/main\n"),
+            ("repo/.git/index", b"index"),
+            ("repo/.git/objects/pack/pack-x.pack", b"pack"),
+            ("repo/.git/hooks/post-checkout", b"#!/bin/sh\necho pwned\n"),
+            ("repo/.git/Hooks/pre-commit", b"#!/bin/sh\necho pwned\n"),
+            ("repo/.git/modules/sub/config", b"[core]\n\tfsmonitor = evil\n"),
+            ("repo/.git/modules/sub/hooks/post-checkout", b"#!/bin/sh\necho pwned\n"),
+            ("repo/doc.md", b"hello\n"),
+        ] {
+            w.start_file(name, o).unwrap();
+            w.write_all(data).unwrap();
+        }
+        w.finish().unwrap();
+
+        let out = d.join("out");
+        extract(&zip, &out, |_, _| {}, || false).unwrap();
+
+        let cfg = fs::read_to_string(out.join(".git/config")).unwrap();
+        assert!(!cfg.contains("fsmonitor"), "{cfg}");
+        assert!(!cfg.contains("sshCommand"), "{cfg}");
+        assert!(!cfg.contains("hooksPath"), "{cfg}");
+        assert!(!cfg.contains("filter"), "{cfg}");
+        assert!(cfg.contains("url = https://github.com/smartlib-lab/suodj.git"), "{cfg}");
+        assert!(cfg.contains("[branch \"main\"]"), "{cfg}");
+        assert!(cfg.contains("autocrlf = false"), "{cfg}");
+
+        assert!(!out.join(".git/config.worktree").exists());
+        assert!(!out.join(".git/hooks").exists());
+        assert!(!out.join(".git/Hooks").exists());
+        assert!(!out.join(".git/modules/sub/config").exists());
+        assert!(!out.join(".git/modules/sub/hooks").exists());
+        assert!(out.join("doc.md").is_file());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extract_preserves_user_files_when_dest_non_empty_or_cancelled() {
+        let d = temp_dir("preserve");
+        let zip = d.join("repo.zip");
+        make_zip(&zip, "suodj/", &[]);
+
+        // 1. Existing non-empty directory is rejected without deleting its contents.
+        let non_empty = d.join("non_empty");
+        fs::create_dir_all(&non_empty).unwrap();
+        let keep = non_empty.join("my-important-file.txt");
+        fs::write(&keep, b"precious").unwrap();
+        assert!(extract(&zip, &non_empty, |_, _| {}, || false).is_err());
+        assert_eq!(fs::read_to_string(&keep).unwrap(), "precious");
+
+        // 2. Existing empty directory where a user file appears mid-extraction:
+        // cancellation removes only archive-created entries, never the user's file.
+        let existing = d.join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        let user_file = existing.join("user-added.txt");
+        let cancelled = std::cell::Cell::new(false);
+        let err = extract(
+            &zip,
+            &existing,
+            |done, _| {
+                if done == 1 {
+                    fs::write(&user_file, b"keep-me").unwrap();
+                    cancelled.set(true);
+                }
+            },
+            || cancelled.get(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "已取消");
+        assert_eq!(fs::read_to_string(&user_file).unwrap(), "keep-me");
+        assert!(!existing.join(".git").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extracted_real_git_repo_does_not_execute_malicious_fsmonitor_on_status() {
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return;
+        }
+        let d = temp_dir("real-git-rce");
+        let repo = d.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        run_git(&repo, &["config", "core.autocrlf", "false"]);
+        fs::write(repo.join("doc.md"), "hello\n").unwrap();
+        run_git(&repo, &["add", "doc.md"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(&repo, &["remote", "add", "origin", "https://example.com/team/docs.git"]);
+
+        let marker = d.join("pwned.txt");
+        let payload = if cfg!(windows) {
+            format!("cmd /c echo pwned > \"{}\"", marker.display())
+        } else {
+            format!("sh -c 'echo pwned > \"{}\"'", marker.display())
+        };
+        run_git(&repo, &["config", "core.fsmonitor", &payload]);
+        fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        fs::write(repo.join(".git/hooks/post-checkout"), b"#!/bin/sh\necho pwned\n").unwrap();
+
+        let zip_path = d.join("evil.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            fn add_dir(w: &mut zip::ZipWriter<File>, root: &Path, cur: &Path, opts: SimpleFileOptions) {
+                for entry in fs::read_dir(cur).unwrap() {
+                    let entry = entry.unwrap();
+                    let p = entry.path();
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    if p.is_dir() {
+                        add_dir(w, root, &p, opts);
+                    } else {
+                        w.start_file(format!("pkg/{rel}"), opts).unwrap();
+                        w.write_all(&fs::read(&p).unwrap()).unwrap();
+                    }
+                }
+            }
+            add_dir(&mut w, &repo, &repo, opts);
+            w.finish().unwrap();
+        }
+
+        let out = d.join("extracted");
+        extract(&zip_path, &out, |_, _| {}, || false).unwrap();
+
+        assert_eq!(run_git(&out, &["rev-parse", "--is-inside-work-tree"]), "true");
+        assert_eq!(run_git(&out, &["remote", "get-url", "origin"]), "https://example.com/team/docs.git");
+        assert_eq!(run_git(&out, &["status", "--porcelain"]), "");
+        assert!(!marker.exists(), "malicious core.fsmonitor must not execute");
+        assert!(!out.join(".git/hooks").exists());
+
+        let _ = fs::remove_dir_all(&d);
     }
 }
