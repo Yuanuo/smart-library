@@ -572,7 +572,22 @@ impl Props {
         tx.commit().map_err(err)
     }
 
+    /// Whether any property or alias record exists for `lib`.
+    pub fn has_lib(&self, lib: &str) -> Result<bool, String> {
+        let c = self.conn.lock().unwrap();
+        let exists: i64 = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM node_props WHERE lib = ?1)
+                     OR EXISTS(SELECT 1 FROM node_alias WHERE lib = ?1)",
+                params![lib],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(exists != 0)
+    }
+
     /// Re-associate all properties and aliases from `old_lib` to `new_lib`.
+    /// Fails without overwriting if a conflicting record already exists under `new_lib`.
     pub fn rekey_lib(&self, old_lib: &str, new_lib: &str) -> Result<(), String> {
         if old_lib == new_lib {
             return Ok(());
@@ -580,12 +595,12 @@ impl Props {
         let mut c = self.conn.lock().unwrap();
         let tx = c.transaction().map_err(err)?;
         tx.execute(
-            "UPDATE OR REPLACE node_props SET lib = ?2 WHERE lib = ?1",
+            "UPDATE node_props SET lib = ?2 WHERE lib = ?1",
             params![old_lib, new_lib],
         )
         .map_err(err)?;
         tx.execute(
-            "UPDATE OR REPLACE node_alias SET lib = ?2 WHERE lib = ?1",
+            "UPDATE node_alias SET lib = ?2 WHERE lib = ?1",
             params![old_lib, new_lib],
         )
         .map_err(err)?;

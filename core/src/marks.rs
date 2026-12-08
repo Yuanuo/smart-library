@@ -479,6 +479,19 @@ impl Marks {
         tx.commit().map_err(err)
     }
 
+    /// Whether any mark record exists for `lib`.
+    pub fn has_lib(&self, lib: &str) -> Result<bool, String> {
+        let c = self.conn.lock().unwrap();
+        let exists: i64 = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM marks WHERE lib = ?1)",
+                params![lib],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(exists != 0)
+    }
+
     /// Re-associate all marks from `old_lib` to `new_lib`.
     pub fn rekey_lib(&self, old_lib: &str, new_lib: &str) -> Result<(), String> {
         if old_lib == new_lib {

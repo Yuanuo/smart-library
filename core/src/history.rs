@@ -664,13 +664,26 @@ impl History {
     }
 
     /// Re-associate all history entries from `old_lib` to `new_lib`.
+    /// Whether any history record exists for `lib`.
+    pub fn has_lib(&self, lib: &str) -> Result<bool, String> {
+        let c = self.conn.lock().unwrap();
+        let exists: i64 = c
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM history WHERE lib = ?1)",
+                params![lib],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        Ok(exists != 0)
+    }
+
     pub fn rekey_lib(&self, old_lib: &str, new_lib: &str) -> Result<(), String> {
         if old_lib == new_lib {
             return Ok(());
         }
         let c = self.conn.lock().unwrap();
         c.execute(
-            "UPDATE OR REPLACE history SET lib = ?2 WHERE lib = ?1",
+            "UPDATE history SET lib = ?2 WHERE lib = ?1",
             params![old_lib, new_lib],
         )
         .map_err(err)?;

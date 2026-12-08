@@ -1463,10 +1463,56 @@ impl AppState {
         }
     }
 
+    /// Whether any user-owned personal database already holds records under `lib`.
+    fn personal_data_exists_for_lib(&self, lib: &str) -> Result<bool, String> {
+        Ok(self.props.has_lib(lib)?
+            || self.marks.has_lib(lib)?
+            || self.snapshots.has_lib(lib)?
+            || self.history.has_lib(lib)?
+            || self.ai_chat.has_lib(lib)?)
+    }
+
+    /// Rekey all five personal databases from `old_id` to `target_id`.
+    /// Refuses if `target_id` already has any personal data, and rolls back
+    /// previously rekeyed databases if a later one fails.
+    fn rekey_personal_dbs(&self, old_id: &str, target_id: &str) -> Result<(), String> {
+        if old_id == target_id {
+            return Ok(());
+        }
+        if self.personal_data_exists_for_lib(target_id)? {
+            return Err(format!("目标知识库 ID「{target_id}」下已存在个人数据，已跳过自动迁移"));
+        }
+        self.props.rekey_lib(old_id, target_id)?;
+        if let Err(e) = self.marks.rekey_lib(old_id, target_id) {
+            let _ = self.props.rekey_lib(target_id, old_id);
+            return Err(e);
+        }
+        if let Err(e) = self.snapshots.rekey_lib(old_id, target_id) {
+            let _ = self.marks.rekey_lib(target_id, old_id);
+            let _ = self.props.rekey_lib(target_id, old_id);
+            return Err(e);
+        }
+        if let Err(e) = self.history.rekey_lib(old_id, target_id) {
+            let _ = self.snapshots.rekey_lib(target_id, old_id);
+            let _ = self.marks.rekey_lib(target_id, old_id);
+            let _ = self.props.rekey_lib(target_id, old_id);
+            return Err(e);
+        }
+        if let Err(e) = self.ai_chat.rekey_lib(old_id, target_id) {
+            let _ = self.history.rekey_lib(target_id, old_id);
+            let _ = self.snapshots.rekey_lib(target_id, old_id);
+            let _ = self.marks.rekey_lib(target_id, old_id);
+            let _ = self.props.rekey_lib(target_id, old_id);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Sync a folder library's ID and default title against its root `/.meta.json`:
     /// - If `/.meta.json` specifies a valid, unused `id` different from `l.id`,
-    ///   adopt it, record the previous ID in `id_fallbacks`, rename `repos/<old>`
-    ///   to `repos/<new>`, and mark the index as needing a full rebuild.
+    ///   and no personal data already exists under that target ID, adopt it,
+    ///   record the previous ID in `id_fallbacks`, rename `repos/<old>` to
+    ///   `repos/<new>`, and mark the index as needing a full rebuild.
     /// - If `/.meta.json` specifies a `title` and the user has not customized the
     ///   library title locally (still matches the default folder/repo name), adopt it.
     pub(super) fn sync_folder_library_identity(&self, id: &str) -> Result<LibraryIdentitySync, String> {
@@ -1513,61 +1559,61 @@ impl AppState {
         }
 
         if let Some((old_id, target_id)) = pending_id_migration {
-            // Migrate user-owned personal data records first and fail before committing the
-            // new ID to the registry if any database fails.
-            self.props.rekey_lib(&old_id, &target_id)?;
-            self.marks.rekey_lib(&old_id, &target_id)?;
-            self.snapshots.rekey_lib(&old_id, &target_id)?;
-            self.history.rekey_lib(&old_id, &target_id)?;
-            self.ai_chat.rekey_lib(&old_id, &target_id)?;
-            let _ = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id);
+            // Do not silently overwrite or merge personal data that already exists
+            // under `target_id` (e.g. left behind after unbinding another copy).
+            if !self.personal_data_exists_for_lib(&target_id)? {
+                // Migrate user-owned personal data records first and roll back all
+                // databases if any single database fails.
+                self.rekey_personal_dbs(&old_id, &target_id)?;
+                let _ = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id);
 
-            // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
-            // so Windows does not reject the directory rename due to open Tantivy handles.
-            self.folders.write().unwrap().remove(&old_id);
-            self.folder_node_indexes.write().unwrap().remove(&old_id);
-            self.virtual_trees.write().unwrap().remove(&old_id);
-            self.titles.write().unwrap().remove(&old_id);
-            self.indexes.write().unwrap().remove(&old_id);
-            self.dirty.lock().unwrap().remove(&old_id);
-            self.dirty_meta.lock().unwrap().remove(&old_id);
-            self.checked_folder_indexes.lock().unwrap().remove(&old_id);
-            self.sidecar_seen.lock().unwrap().remove(&old_id);
-            self.stamps
-                .lock()
-                .unwrap()
-                .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
-            {
-                let mut locks = self.folder_locks.lock().unwrap();
-                if let Some(lock) = locks.remove(&old_id) {
-                    locks.insert(target_id.clone(), lock);
-                }
-            }
-
-            let old_repo = self.data_dir.join("repos").join(&old_id);
-            let new_repo = self.data_dir.join("repos").join(&target_id);
-            if old_repo.exists() && !new_repo.exists() {
-                if let Some(parent) = new_repo.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::rename(&old_repo, &new_repo);
-            }
-            let new_index_dir = self.index_dir(&target_id);
-            if new_index_dir.join("smart-library-index.json").exists() {
-                let _ = std::fs::write(new_index_dir.join("rebuild-required"), b"id-changed");
-            }
-
-            {
-                let mut libs = self.libraries.write().unwrap();
-                if let Some(idx) = libs.iter().position(|l| l.id == old_id) {
-                    if !libs[idx].id_fallbacks.iter().any(|x| x == &old_id) {
-                        libs[idx].id_fallbacks.push(old_id);
+                // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
+                // so Windows does not reject the directory rename due to open Tantivy handles.
+                self.folders.write().unwrap().remove(&old_id);
+                self.folder_node_indexes.write().unwrap().remove(&old_id);
+                self.virtual_trees.write().unwrap().remove(&old_id);
+                self.titles.write().unwrap().remove(&old_id);
+                self.indexes.write().unwrap().remove(&old_id);
+                self.dirty.lock().unwrap().remove(&old_id);
+                self.dirty_meta.lock().unwrap().remove(&old_id);
+                self.checked_folder_indexes.lock().unwrap().remove(&old_id);
+                self.sidecar_seen.lock().unwrap().remove(&old_id);
+                self.stamps
+                    .lock()
+                    .unwrap()
+                    .retain(|k, _| !k.starts_with(&format!("{}|", old_id)));
+                {
+                    let mut locks = self.folder_locks.lock().unwrap();
+                    if let Some(lock) = locks.remove(&old_id) {
+                        locks.insert(target_id.clone(), lock);
                     }
-                    libs[idx].id_fallbacks.retain(|x| !x.eq_ignore_ascii_case(&target_id));
-                    libs[idx].id = target_id.clone();
-                    sync.id_changed = true;
-                    sync.new_id = target_id;
-                    dirty_registry = true;
+                }
+
+                let old_repo = self.data_dir.join("repos").join(&old_id);
+                let new_repo = self.data_dir.join("repos").join(&target_id);
+                if old_repo.exists() && !new_repo.exists() {
+                    if let Some(parent) = new_repo.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::rename(&old_repo, &new_repo);
+                }
+                let new_index_dir = self.index_dir(&target_id);
+                if new_index_dir.join("smart-library-index.json").exists() {
+                    let _ = std::fs::write(new_index_dir.join("rebuild-required"), b"id-changed");
+                }
+
+                {
+                    let mut libs = self.libraries.write().unwrap();
+                    if let Some(idx) = libs.iter().position(|l| l.id == old_id) {
+                        if !libs[idx].id_fallbacks.iter().any(|x| x == &old_id) {
+                            libs[idx].id_fallbacks.push(old_id);
+                        }
+                        libs[idx].id_fallbacks.retain(|x| !x.eq_ignore_ascii_case(&target_id));
+                        libs[idx].id = target_id.clone();
+                        sync.id_changed = true;
+                        sync.new_id = target_id;
+                        dirty_registry = true;
+                    }
                 }
             }
         }
@@ -8415,6 +8461,78 @@ mod library_id_tests {
         assert_eq!(state.marks.node_tags("std-migrated", None, "a.md").unwrap(), vec!["书签标签"]);
         assert!(state.history.list("", 10).unwrap().iter().any(|h| h.lib == "std-migrated" && h.path == "a.md"));
         assert_eq!(state.snapshots.list("std-migrated", "a.md").unwrap().len(), 1);
+
+        drop(state);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn sync_folder_library_identity_skips_migration_when_target_has_personal_data() {
+        let tmp = std::env::temp_dir().join(format!("sl_id_conflict_skip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("repo-copy");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "hello\n").unwrap();
+        std::fs::write(root.join(".meta.json"), r#"{".": {"id": "abc"}}"#).unwrap();
+
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let lib = Library {
+            id: "abc-2".into(),
+            kind: "folder".into(),
+            title: "repo-copy".into(),
+            source: root.to_string_lossy().into_owned(),
+            exts: vec!["md".into()],
+            ..Default::default()
+        };
+        std::fs::write(
+            cfg.join("libraries.json"),
+            serde_json::to_vec(&serde_json::json!({ "libraries": [&lib] })).unwrap(),
+        )
+        .unwrap();
+
+        // Pre-populate personal data for both `abc` (left behind after unbinding) and `abc-2`.
+        let props_db = props::Props::open(&data.join("props.db")).unwrap();
+        let mut dims_abc = props::Dims::new();
+        dims_abc.insert("tags".into(), vec!["旧库标签".into()]);
+        props_db.set("abc", None, "a.md", &dims_abc).unwrap();
+        let mut dims_abc2 = props::Dims::new();
+        dims_abc2.insert("tags".into(), vec!["副本标签".into()]);
+        props_db.set("abc-2", None, "a.md", &dims_abc2).unwrap();
+        drop(props_db);
+
+        let marks_db = Marks::open(&data.join("marks.db")).unwrap();
+        marks_db.set_node_tags("abc", None, "a.md", "a", "abc", &["旧收藏".into()]).unwrap();
+        marks_db.set_node_tags("abc-2", None, "a.md", "a", "abc-2", &["副本收藏".into()]).unwrap();
+        drop(marks_db);
+
+        // AppState::new runs startup identity sync; it must NOT overwrite `abc`'s data.
+        let state = AppState::new(cfg, data);
+        assert_eq!(state.libraries.read().unwrap()[0].id, "abc-2");
+        assert_eq!(
+            state.props.get("abc", None, "a.md").unwrap().get("tags"),
+            Some(&vec!["旧库标签".to_string()])
+        );
+        // `abc-2`'s personal data stays under `abc-2` (may be keyed by migrated node_id).
+        let abc2_props = state.props.all("abc-2").unwrap();
+        assert!(
+            abc2_props
+                .iter()
+                .any(|(_, _, d)| d.get("tags").is_some_and(|t| t.iter().any(|v| v == "副本标签"))),
+            "abc-2 tags missing: {:?}",
+            abc2_props
+        );
+        assert_eq!(state.marks.node_tags("abc", None, "a.md").unwrap(), vec!["旧收藏"]);
+
+        // Direct `props.rekey_lib` must fail instead of silently overwriting a conflicting key.
+        state.props.set("abc-2", None, "a.md", &dims_abc2).unwrap();
+        assert!(state.props.rekey_lib("abc-2", "abc").is_err());
+        assert_eq!(
+            state.props.get("abc", None, "a.md").unwrap().get("tags"),
+            Some(&vec!["旧库标签".to_string()])
+        );
 
         drop(state);
         std::fs::remove_dir_all(&tmp).unwrap();
