@@ -656,25 +656,189 @@ fn kill_git_child(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
-fn remove_dir_contents(dir: &Path) {
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
+/// Exclusive temporary directory created alongside `dest` so `git clone` and
+/// ZIP extraction/validation run in isolation. Dropping it before `commit_into`
+/// removes only this staging directory and never touches `dest`.
+struct StagingDir {
+    path: PathBuf,
+    committed: bool,
+}
+
+enum CommittedDest {
+    /// Target directory did not exist before commit.
+    CreatedDir(PathBuf),
+    /// Target directory existed as an empty directory and was atomically replaced.
+    ReplacedEmptyDir(PathBuf),
+    /// Target directory existed as an empty directory that could not be removed
+    /// (e.g. held open on Windows), so only the listed top-level entries were moved in.
+    MovedEntries {
+        dir: PathBuf,
+        entries: Vec<std::ffi::OsString>,
+    },
+}
+
+impl CommittedDest {
+    fn rollback(&self) {
+        match self {
+            Self::CreatedDir(p) => {
+                let _ = std::fs::remove_dir_all(p);
+            }
+            Self::ReplacedEmptyDir(p) => {
+                let _ = std::fs::remove_dir_all(p);
+                let _ = std::fs::create_dir(p);
+            }
+            Self::MovedEntries { dir, entries } => {
+                for name in entries {
+                    let p = dir.join(name);
+                    if p.is_dir() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    } else {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
             }
         }
     }
 }
 
-fn cleanup_failed_clone(canon: &Path, created: bool) {
-    if created {
-        let _ = std::fs::remove_dir_all(canon);
-    } else {
-        remove_dir_contents(canon);
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
+}
+
+impl StagingDir {
+    fn create_for(dest: &Path) -> Result<Self, String> {
+        let parent = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::env::current_dir().map_err(|e| format!("无法获取当前目录：{e}"))?,
+        };
+        std::fs::create_dir_all(&parent)
+            .map_err(|e| format!("无法创建父目录 {}：{}", parent.display(), e))?;
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..100u32 {
+            let name = format!(".smart-library-import-{pid}-{nanos}-{attempt}");
+            let cand = parent.join(name);
+            match std::fs::create_dir(&cand) {
+                Ok(()) => return Ok(Self { path: cand, committed: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("无法创建临时目录 {}：{}", cand.display(), e)),
+            }
+        }
+        Err("无法创建临时导入目录".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn commit_into(mut self, dest: &Path) -> Result<CommittedDest, String> {
+        if dest.exists() {
+            if !dest.is_dir() {
+                return Err(format!("目标路径不是文件夹：{}", dest.display()));
+            }
+            if std::fs::read_dir(dest)
+                .map_err(|e| format!("{}: {}", dest.display(), e))?
+                .next()
+                .is_some()
+            {
+                return Err("目标文件夹在导入期间已变为非空，为保护已有文件已取消写入".into());
+            }
+            // Prefer atomic empty-dir replacement: `remove_dir` only succeeds if
+            // the OS confirms `dest` is still empty.
+            if std::fs::remove_dir(dest).is_ok() {
+                match std::fs::rename(&self.path, dest) {
+                    Ok(()) => {
+                        self.committed = true;
+                        return Ok(CommittedDest::ReplacedEmptyDir(dest.to_path_buf()));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::create_dir(dest);
+                        return Err(format!("写入目标文件夹失败：{}", e));
+                    }
+                }
+            }
+            // Fallback when an empty `dest` cannot be unlinked (e.g. open in Explorer):
+            // re-check emptiness and move only our top-level entries into `dest`.
+            if std::fs::read_dir(dest)
+                .map_err(|e| format!("{}: {}", dest.display(), e))?
+                .next()
+                .is_some()
+            {
+                return Err("目标文件夹在导入期间已变为非空，为保护已有文件已取消写入".into());
+            }
+            let mut moved = Vec::new();
+            let rd = std::fs::read_dir(&self.path)
+                .map_err(|e| format!("读取临时目录失败：{}", e))?;
+            for entry in rd {
+                let entry = entry.map_err(|e| format!("读取临时目录失败：{}", e))?;
+                let name = entry.file_name();
+                let target = dest.join(&name);
+                if let Err(e) = std::fs::rename(entry.path(), &target) {
+                    let partial = CommittedDest::MovedEntries {
+                        dir: dest.to_path_buf(),
+                        entries: moved,
+                    };
+                    partial.rollback();
+                    return Err(format!("写入目标文件夹失败：{}", e));
+                }
+                moved.push(name);
+            }
+            let _ = std::fs::remove_dir(&self.path);
+            self.committed = true;
+            return Ok(CommittedDest::MovedEntries {
+                dir: dest.to_path_buf(),
+                entries: moved,
+            });
+        }
+
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("无法创建父目录 {}：{}", parent.display(), e))?;
+            }
+        }
+        std::fs::rename(&self.path, dest).map_err(|e| format!("写入目标文件夹失败：{}", e))?;
+        self.committed = true;
+        Ok(CommittedDest::CreatedDir(dest.to_path_buf()))
+    }
+}
+
+/// Compute the canonical path `dest` will have once created, without creating `dest`.
+fn planned_canonical(dest: &Path) -> Result<String, String> {
+    if dest.exists() {
+        return folder::canonical(&dest.to_string_lossy());
+    }
+    let abs = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(dest)
+    };
+    let mut cur = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else { break };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        cur = parent;
+    }
+    let mut base = if cur.exists() {
+        std::fs::canonicalize(cur).map_err(|e| format!("{}: {}", dest.display(), e))?
+    } else {
+        cur.to_path_buf()
+    };
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(folder::strip_win_prefix(&base.to_string_lossy()))
 }
 
 /// Clone a remote Git repository (shallow `--depth 1`) — or bind an already-cloned local
@@ -705,53 +869,38 @@ pub async fn add_git_library(
         return Err("请指定本地存放目录".into());
     }
     let dest_path = PathBuf::from(&dest_trimmed);
-    let (created, is_non_empty) = if dest_path.exists() {
+    let is_non_empty = if dest_path.exists() {
         if !dest_path.is_dir() {
             return Err(format!("目标路径不是文件夹：{}", dest_trimmed));
         }
         let mut iter = std::fs::read_dir(&dest_path).map_err(|e| format!("{}: {}", dest_trimmed, e))?;
-        (false, iter.next().is_some())
+        iter.next().is_some()
     } else {
         if url.is_empty() {
             return Err("请填写 Git 仓库地址".into());
         }
-        std::fs::create_dir_all(&dest_path).map_err(|e| format!("无法创建目标文件夹 {}：{}", dest_trimmed, e))?;
-        (true, false)
+        false
     };
 
-    let canon = match folder::canonical(&dest_trimmed) {
-        Ok(c) => c,
-        Err(e) => {
-            if created {
-                let _ = std::fs::remove_dir(&dest_path);
-            }
-            return Err(e);
-        }
-    };
+    let planned = planned_canonical(&dest_path)?;
 
     // Validate folder conflict and library_id before cloning or binding.
-    let check_res: Result<(), String> = {
+    {
         let libs = state.libraries.read().unwrap();
         let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
-        if let Some(c) = folder::conflict(&existing, &canon) {
-            Err(c)
-        } else {
-            super::library_id(library_id.as_deref(), "remote", &libs).map(|_| ())
+        if let Some(c) = folder::conflict(&existing, &planned) {
+            return Err(c);
         }
-    };
-    if let Err(e) = check_res {
-        if created {
-            let _ = std::fs::remove_dir(&canon);
-        }
-        return Err(e);
+        super::library_id(library_id.as_deref(), "remote", &libs)?;
     }
 
+    let mut committed: Option<CommittedDest> = None;
     let effective_url = if is_non_empty {
         // Reuse an already-cloned local Git repository if it has a configured remote.
         let detected = tauri::async_runtime::spawn_blocking({
             let git_bin = git_bin.clone();
-            let canon = canon.clone();
-            move || detect_local_git_repo(&git_bin, &canon)
+            let planned = planned.clone();
+            move || detect_local_git_repo(&git_bin, &planned)
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -771,20 +920,19 @@ pub async fn add_git_library(
         detected_url
     } else {
         if url.is_empty() {
-            if created {
-                let _ = std::fs::remove_dir(&canon);
-            }
             return Err("请填写 Git 仓库地址".into());
         }
         let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        let staging = StagingDir::create_for(&dest_path)?;
+        let staging_str = staging.path().to_string_lossy().into_owned();
         let cancel = state.bind_cancel.clone();
         let clone_res = tauri::async_runtime::spawn_blocking({
             let url = url.clone();
-            let canon = canon.clone();
+            let staging_str = staging_str.clone();
             let git_bin = git_bin.clone();
             let app = app.clone();
             move || {
-                let clone_dest = git_path(&canon);
+                let clone_dest = git_path(&staging_str);
                 if cancel.load(Ordering::SeqCst) {
                     return Err("已取消".into());
                 }
@@ -852,16 +1000,24 @@ pub async fn add_git_library(
         .await
         .map_err(|e| e.to_string())?;
 
-        if let Err(e) = clone_res {
-            cleanup_failed_clone(Path::new(&canon), created);
+        clone_res?;
+        committed = Some(staging.commit_into(&dest_path)?);
+        url
+    };
+
+    let canon = match folder::canonical(&dest_trimmed) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(c) = &committed {
+                c.rollback();
+            }
             return Err(e);
         }
-        url
     };
 
     match register_remote_library(
         &state,
-        canon.clone(),
+        canon,
         title.as_deref(),
         exts,
         max_mb,
@@ -871,8 +1027,8 @@ pub async fn add_git_library(
     ) {
         Ok(st) => Ok(st),
         Err(e) => {
-            if !is_non_empty {
-                cleanup_failed_clone(Path::new(&canon), created);
+            if let Some(c) = &committed {
+                c.rollback();
             }
             Err(e)
         }
@@ -1042,55 +1198,33 @@ pub async fn add_git_zip(
         return Err("请指定解压位置".into());
     }
     let dest_path = PathBuf::from(&dest_trimmed);
-    let (created, is_non_empty) = if dest_path.exists() {
+    if dest_path.exists() {
         if !dest_path.is_dir() {
             return Err(format!("目标路径不是文件夹：{}", dest_trimmed));
         }
-        let mut iter = std::fs::read_dir(&dest_path).map_err(|e| format!("{}: {}", dest_trimmed, e))?;
-        (false, iter.next().is_some())
-    } else {
-        std::fs::create_dir_all(&dest_path).map_err(|e| format!("无法创建目标文件夹 {}：{}", dest_trimmed, e))?;
-        (true, false)
-    };
-    if is_non_empty {
-        if created {
-            let _ = std::fs::remove_dir_all(&dest_path);
+        if std::fs::read_dir(&dest_path)
+            .map_err(|e| format!("{}: {}", dest_trimmed, e))?
+            .next()
+            .is_some()
+        {
+            return Err("目标文件夹不为空，请选择空目录".into());
         }
-        return Err("目标文件夹不为空，请选择空目录".into());
     }
-    let canon = match folder::canonical(&dest_trimmed) {
-        Ok(c) => c,
-        Err(e) => {
-            if created {
-                let _ = std::fs::remove_dir_all(&dest_path);
-            }
-            return Err(e);
-        }
-    };
+    let planned = planned_canonical(&dest_path)?;
     {
         let libs = state.libraries.read().unwrap();
         let existing: Vec<&str> = libs.iter().filter(|l| l.kind == "folder").map(|l| l.source.as_str()).collect();
-        if let Some(c) = folder::conflict(&existing, &canon) {
-            if created {
-                let _ = std::fs::remove_dir_all(&dest_path);
-            }
+        if let Some(c) = folder::conflict(&existing, &planned) {
             return Err(c);
         }
     }
 
-    let info = match tauri::async_runtime::spawn_blocking({
+    let info = tauri::async_runtime::spawn_blocking({
         let zip = zip.clone();
         move || smart_library_core::git_package::inspect(&zip)
     })
     .await
-    .map_err(|e| e.to_string())?
-    {
-        Ok(i) => i,
-        Err(e) => {
-            cleanup_failed_clone(Path::new(&canon), created);
-            return Err(e);
-        }
-    };
+    .map_err(|e| e.to_string())??;
 
     // The dialog fills the ID from the package's `.meta.json`. If that same ID
     // is already used on this machine, fall back to a generated one instead of
@@ -1100,34 +1234,40 @@ pub async fn add_git_zip(
     if let Some(id) = effective_id {
         let libs = state.libraries.read().unwrap();
         if !super::is_valid_library_id(id) {
-            cleanup_failed_clone(Path::new(&canon), created);
             return Err("知识库 ID 须以小写字母或数字开头，只能包含小写字母、数字、连字符和下划线，最多 64 位".into());
         }
         if super::id_taken(&libs, id, None) {
             if package_id == Some(id) {
                 effective_id = None;
             } else {
-                cleanup_failed_clone(Path::new(&canon), created);
                 return Err("知识库 ID 已被使用".into());
             }
         }
     }
 
     if state.bind_cancel.load(Ordering::SeqCst) {
-        cleanup_failed_clone(Path::new(&canon), created);
         return Err("已取消".into());
     }
+    let Some((git, _)) = resolve_git(&state.config_dir) else {
+        return Err("未检测到 Git，无法验证压缩包里的仓库".into());
+    };
+
+    // Extract and validate inside an exclusive sibling staging directory so
+    // cancellation or any validation failure never deletes files in `dest`.
+    let staging = StagingDir::create_for(&dest_path)?;
+    let staging_canon = folder::canonical(&staging.path().to_string_lossy())?;
+
     super::bind_progress(&app, "正在解压 Git 仓库包…", 0, 0);
     let cancel = state.bind_cancel.clone();
-    let extracted = tauri::async_runtime::spawn_blocking({
+    tauri::async_runtime::spawn_blocking({
         let zip = zip.clone();
-        let canon = canon.clone();
+        let staging_dir = staging.path().to_path_buf();
         let app = app.clone();
         move || {
             let mut last = std::time::Instant::now();
             smart_library_core::git_package::extract(
                 &zip,
-                Path::new(&canon),
+                &staging_dir,
                 |done, total| {
                     if done == total || last.elapsed() >= Duration::from_millis(120) {
                         super::bind_progress(&app, "正在解压 Git 仓库包…", done, total);
@@ -1139,67 +1279,55 @@ pub async fn add_git_zip(
         }
     })
     .await
-    .map_err(|e| e.to_string())?;
-    if let Err(e) = extracted {
-        cleanup_failed_clone(Path::new(&canon), created);
-        return Err(e);
-    }
+    .map_err(|e| e.to_string())??;
     if state.bind_cancel.load(Ordering::SeqCst) {
-        cleanup_failed_clone(Path::new(&canon), created);
         return Err("已取消".into());
     }
 
-    let Some((git, _)) = resolve_git(&state.config_dir) else {
-        cleanup_failed_clone(Path::new(&canon), created);
-        return Err("未检测到 Git，无法验证压缩包里的仓库".into());
-    };
-    if git_stdout(&git, &canon, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
-        cleanup_failed_clone(Path::new(&canon), created);
+    if git_stdout(&git, &staging_canon, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
         return Err("压缩包里的 .git 不是可用的仓库根目录".into());
     }
-    let Some((remote, _branch)) = detect_local_git_repo(&git, &canon) else {
-        cleanup_failed_clone(Path::new(&canon), created);
+    let Some((remote, _branch)) = detect_local_git_repo(&git, &staging_canon) else {
         return Err("压缩包里的 .git 不是可用的仓库根目录".into());
     };
     if remote.trim().is_empty() {
-        cleanup_failed_clone(Path::new(&canon), created);
         return Err("压缩包里的仓库没有配置远程地址（remote），无法订阅更新".into());
     }
     if !smart_library_core::git_package::remote_is_portable(&remote) {
-        cleanup_failed_clone(Path::new(&canon), created);
         return Err(format!(
             "压缩包里的远程地址是本地路径（{remote}），换一台电脑后无法更新。请在打包前把 origin 设为远程仓库地址。"
         ));
     }
-    match is_dirty(&git, &canon) {
+    match is_dirty(&git, &staging_canon) {
         Ok(false) => {}
         Ok(true) => {
-            cleanup_failed_clone(Path::new(&canon), created);
             return Err("压缩包里的仓库有未提交的修改，无法作为可更新的订阅库。请在打包前提交并推送所有改动。".into());
         }
         Err(e) => {
-            cleanup_failed_clone(Path::new(&canon), created);
             return Err(e);
         }
     }
-    if let Some(eol) = git_stdout(&git, &canon, &["ls-files", "--eol"]) {
+    if let Some(eol) = git_stdout(&git, &staging_canon, &["ls-files", "--eol"]) {
         if eol.lines().any(|l| l.contains("w/crlf")) {
-            cleanup_failed_clone(Path::new(&canon), created);
             return Err("压缩包里的文本是 Windows 换行（CRLF），换到 Mac 上会被当成已修改。请用 `git clone --config core.autocrlf=false` 重新打包。".into());
         }
     }
-    // Keep future checkouts on LF too; the package is meant to travel.
-    let _ = new_cmd(&git)
-        .args(["-C", &git_path(&canon), "config", "core.autocrlf", "false"])
-        .output();
     if state.bind_cancel.load(Ordering::SeqCst) {
-        cleanup_failed_clone(Path::new(&canon), created);
         return Err("已取消".into());
     }
 
+    let committed = staging.commit_into(&dest_path)?;
+    let canon = match folder::canonical(&dest_trimmed) {
+        Ok(c) => c,
+        Err(e) => {
+            committed.rollback();
+            return Err(e);
+        }
+    };
+
     match register_remote_library(
         &state,
-        canon.clone(),
+        canon,
         title.as_deref(),
         exts,
         max_mb,
@@ -1209,7 +1337,7 @@ pub async fn add_git_zip(
     ) {
         Ok(st) => Ok(st),
         Err(e) => {
-            cleanup_failed_clone(Path::new(&canon), created);
+            committed.rollback();
             Err(e)
         }
     }
@@ -2052,5 +2180,49 @@ mod tests {
             cmd.get_envs().any(|(k, v)| k == std::ffi::OsStr::new("HTTPS_PROXY") && v == Some(want)),
             "new_cmd did not pass the detected proxy"
         );
+    }
+
+    #[test]
+    fn staging_dir_protects_user_files_on_failure_and_mid_import_non_empty() {
+        let base = temp_dir("staging-protect");
+
+        // 1. Dropped staging dir removes only staging, leaving existing empty dest untouched.
+        let dest1 = base.join("dest1");
+        std::fs::create_dir_all(&dest1).unwrap();
+        let staging_path = {
+            let s = StagingDir::create_for(&dest1).unwrap();
+            std::fs::write(s.path().join("cloned.md"), b"data").unwrap();
+            s.path().to_path_buf()
+        };
+        assert!(!staging_path.exists());
+        assert!(dest1.is_dir());
+
+        // 2. If user adds a file to the empty dest during import, commit refuses
+        //    and preserves the user's file while cleaning up staging.
+        let dest2 = base.join("dest2");
+        std::fs::create_dir_all(&dest2).unwrap();
+        let s2 = StagingDir::create_for(&dest2).unwrap();
+        let s2_path = s2.path().to_path_buf();
+        std::fs::write(s2.path().join("cloned.md"), b"data").unwrap();
+        let user_file = dest2.join("user-note.txt");
+        std::fs::write(&user_file, b"keep-me").unwrap();
+        let err = s2.commit_into(&dest2).err().expect("commit must fail when dest became non-empty");
+        assert!(err.contains("非空"), "{err}");
+        assert!(!s2_path.exists());
+        assert_eq!(std::fs::read_to_string(&user_file).unwrap(), "keep-me");
+        assert!(!dest2.join("cloned.md").exists());
+
+        // 3. Successful commit into existing empty dir + rollback restores empty dir.
+        let dest3 = base.join("dest3");
+        std::fs::create_dir_all(&dest3).unwrap();
+        let s3 = StagingDir::create_for(&dest3).unwrap();
+        std::fs::write(s3.path().join("cloned.md"), b"data").unwrap();
+        let committed = s3.commit_into(&dest3).unwrap();
+        assert!(dest3.join("cloned.md").is_file());
+        committed.rollback();
+        assert!(dest3.is_dir());
+        assert!(std::fs::read_dir(&dest3).unwrap().next().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
