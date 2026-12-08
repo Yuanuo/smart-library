@@ -56,6 +56,26 @@ fn open(path: &Path) -> Result<ZipArchive<File>, String> {
     ZipArchive::new(f).map_err(|_| "这不是有效的 ZIP 文件".to_string())
 }
 
+fn is_windows_git_short_name(seg_lower: &str) -> bool {
+    // Windows 8.3 short names for `.git` look like `git~1`, `git~2`, etc.
+    if let Some(rest) = seg_lower.strip_prefix("git~") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_unsafe_segment(part: &str) -> bool {
+    if part.contains(':')
+        || part.ends_with('.')
+        || part.ends_with(' ')
+        || part.chars().any(|c| c.is_control())
+    {
+        return true;
+    }
+    let trimmed = part.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    is_windows_git_short_name(&trimmed)
+}
+
 fn invalid_name(name: &str) -> Option<String> {
     if name.is_empty() || name.contains('\\') || name.contains('\0') || name.starts_with('/') {
         return Some(format!("压缩包里有不安全的路径：{name}"));
@@ -63,7 +83,8 @@ fn invalid_name(name: &str) -> Option<String> {
     for c in Path::new(name).components() {
         match c {
             Component::Normal(part) => {
-                if part.to_string_lossy().contains(':') {
+                let s = part.to_string_lossy();
+                if is_unsafe_segment(&s) {
                     return Some(format!("压缩包里有不安全的路径：{name}"));
                 }
             }
@@ -194,7 +215,7 @@ fn is_safe_config_value(s: &str) -> bool {
     !s.is_empty()
         && !s
             .chars()
-            .any(|c| c.is_control() || c == '"' || c == '\\')
+            .any(|c| c.is_control() || c == '"' || c == '\\' || c == '#' || c == ';')
 }
 
 fn is_safe_remote_name(s: &str) -> bool {
@@ -205,7 +226,7 @@ fn is_safe_remote_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn is_safe_ref_name(s: &str) -> bool {
+pub fn is_safe_ref_name(s: &str) -> bool {
     is_safe_config_value(s)
         && !s.starts_with('/')
         && !s.ends_with('/')
@@ -399,13 +420,17 @@ enum GitEntryPolicy {
 }
 
 /// Strictly classify archive entries using an allowlist for `.git/` metadata
-/// (matched ASCII case-insensitively for Windows/macOS safety).
+/// (matched ASCII case-insensitively and ignoring trailing dots/spaces for
+/// Windows/macOS safety).
 fn classify_git_entry(rel: &str, is_dir: bool) -> GitEntryPolicy {
     let parts: Vec<String> = rel
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.trim_end_matches(['.', ' ']).to_ascii_lowercase())
         .collect();
+    if parts.iter().any(|p| is_windows_git_short_name(p)) {
+        return GitEntryPolicy::Reject;
+    }
     let Some(first) = parts.first().map(String::as_str) else {
         return GitEntryPolicy::Allow;
     };
@@ -507,19 +532,71 @@ fn parse_head_branch(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Can this remote be reached from another computer? A `file://` or local
-/// path only works on the machine that packaged the archive.
+/// Can this remote be reached from another computer, and is it safe to pass
+/// to `git` / `ssh` without option injection? A `file://`, `ext::`, local
+/// path, or leading-`-` option value is rejected.
 pub fn remote_is_portable(url: &str) -> bool {
     let u = url.trim();
+    if u.is_empty()
+        || u.starts_with('-')
+        || u.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\' | '#' | ';')
+        })
+    {
+        return false;
+    }
     let lower = u.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ssh://") || lower.starts_with("git://") {
-        return true;
+    for prefix in ["http://", "https://", "ssh://", "git://"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let orig_rest = &u[prefix.len()..];
+            let authority = orig_rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() || rest.is_empty() {
+                return false;
+            }
+            let host_port = match authority.rsplit_once('@') {
+                Some((userinfo, hp)) => {
+                    if userinfo.is_empty() || userinfo.starts_with('-') {
+                        return false;
+                    }
+                    hp
+                }
+                None => authority,
+            };
+            let host = if host_port.starts_with('[') {
+                match host_port.find(']') {
+                    Some(end) => &host_port[1..end],
+                    None => return false,
+                }
+            } else {
+                host_port.split(':').next().unwrap_or("")
+            };
+            return !host.is_empty() && !host.starts_with('-');
+        }
     }
     // scp-like: git@github.com:owner/repo.git
     if !u.starts_with('/') && !u.starts_with('\\') && !u.contains("://") {
-        if let Some(colon) = u.find(':') {
-            let host = &u[..colon];
-            return host.contains('@') && !host.contains('/') && !host.contains('\\');
+        if let Some((user_host, repo_path)) = u.split_once(':') {
+            if repo_path.is_empty() || repo_path.starts_with('-') {
+                return false;
+            }
+            let mut parts = user_host.split('@');
+            let (Some(user), Some(host), None) = (parts.next(), parts.next(), parts.next()) else {
+                return false;
+            };
+            if user.is_empty()
+                || host.is_empty()
+                || user.starts_with('-')
+                || host.starts_with('-')
+                || user.contains('/')
+                || user.contains('\\')
+                || host.contains('/')
+                || host.contains('\\')
+            {
+                return false;
+            }
+            return host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
         }
     }
     false
@@ -598,7 +675,8 @@ fn safe_relative(rel: &str) -> Result<PathBuf, String> {
     for c in Path::new(rel).components() {
         match c {
             Component::Normal(part) => {
-                if part.to_string_lossy().contains(':') {
+                let s = part.to_string_lossy();
+                if is_unsafe_segment(&s) {
                     return Err(format!("压缩包里有不安全的路径：{rel}"));
                 }
                 out.push(part);
@@ -756,6 +834,9 @@ pub fn extract(
         // Write the sanitized `.git/config` after extracting everything else.
         created_top.insert(std::ffi::OsString::from(".git"));
         let git_dir = dest.join(".git");
+        if git_dir.join("hooks").exists() {
+            return Err("压缩包包含不安全的 Git hooks 目录".into());
+        }
         fs::create_dir_all(&git_dir).map_err(|e| format!("{}: {}", git_dir.display(), e))?;
         let config_path = git_dir.join("config");
         fs::write(&config_path, render_trusted_git_config(&trusted_config))
@@ -1140,6 +1221,52 @@ mod tests {
         assert!(!out3.join(".git/info/attributes").exists());
         assert!(!out3.join(".git/unknown-control").exists());
         assert!(out3.join(".git/info/exclude").is_file());
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rejects_windows_trailing_dot_space_git_bypass_and_option_injection_urls() {
+        let d = temp_dir("win-git-bypass");
+
+        // Trailing dot / space / 8.3 short name variants of `.git` must be rejected.
+        for evil_entry in [
+            "pkg/.git./hooks/post-merge",
+            "pkg/.git /commondir",
+            "pkg/GIT~1/hooks/post-checkout",
+        ] {
+            let z = d.join(format!("{}.zip", evil_entry.replace(['/', '.', ' ', '~'], "_")));
+            make_zip(&z, "pkg/", &[(evil_entry, b"#!/bin/sh\necho pwned\n")]);
+            assert!(inspect(&z).is_err(), "inspect must reject {evil_entry}");
+            let out = d.join(format!("out_{}", evil_entry.replace(['/', '.', ' ', '~'], "_")));
+            assert!(extract(&z, &out, |_, _| {}, || false).is_err(), "extract must reject {evil_entry}");
+            assert!(!out.exists());
+        }
+
+        // Option injection and dangerous remote URLs must be rejected.
+        for bad in [
+            "-oProxyCommand=calc@example.com:a/b.git",
+            "git@-oProxyCommand=calc:a/b.git",
+            "ssh://-oProxyCommand=calc/repo.git",
+            "ssh://-u@example.com/repo.git",
+            "https://example.com/a/b.git # comment",
+            "https://example.com/a/b.git;evil",
+            "ext::sh -c calc",
+            "--upload-pack=calc",
+        ] {
+            assert!(!remote_is_portable(bad), "must reject remote URL: {bad}");
+        }
+
+        // Valid remote URLs remain accepted.
+        for good in [
+            "https://github.com/org/repo.git",
+            "http://192.168.1.10:3000/org/repo.git",
+            "ssh://git@github.com:22/org/repo.git",
+            "ssh://[::1]:2222/org/repo.git",
+            "git@github.com:org/repo.git",
+        ] {
+            assert!(remote_is_portable(good), "must accept remote URL: {good}");
+        }
 
         let _ = fs::remove_dir_all(&d);
     }

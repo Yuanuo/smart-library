@@ -171,6 +171,18 @@ fn system_proxy() -> Option<String> {
     proxy_reachable(&proxy).then_some(proxy)
 }
 
+fn validate_clone_args(url: &str, branch: Option<&str>) -> Result<(), String> {
+    if !smart_library_core::git_package::remote_is_portable(url) {
+        return Err("不支持的 Git 仓库地址，请使用 https://、http://、ssh://、git:// 或 user@host:repo 格式".into());
+    }
+    if let Some(b) = branch {
+        if !smart_library_core::git_package::is_safe_ref_name(b) {
+            return Err(format!("分支名称包含不安全字符：{}", b));
+        }
+    }
+    Ok(())
+}
+
 fn new_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -923,6 +935,7 @@ pub async fn add_git_library(
             return Err("请填写 Git 仓库地址".into());
         }
         let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        validate_clone_args(&url, branch.as_deref())?;
         let staging = StagingDir::create_for(&dest_path)?;
         let staging_str = staging.path().to_string_lossy().into_owned();
         let cancel = state.bind_cancel.clone();
@@ -941,11 +954,21 @@ pub async fn add_git_library(
                 // LF everywhere: the same repository is shared with macOS and
                 // may be repackaged as a ZIP; Git for Windows would otherwise
                 // check text out as CRLF.
-                cmd.args(["clone", "--depth", "1", "--progress", "--config", "core.autocrlf=false"]);
+                cmd.args([
+                    "-c",
+                    "protocol.ext.allow=never",
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--progress",
+                    "--config",
+                    "core.autocrlf=false",
+                ]);
                 if let Some(b) = &branch {
                     cmd.args(["-b", b]);
                 }
-                cmd.arg(&url)
+                cmd.arg("--")
+                    .arg(&url)
                     .arg(&clone_dest)
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped());
@@ -1396,7 +1419,9 @@ fn check_remote_status(git_bin: &str, lib: String, source: &str, do_fetch: bool)
         // Never pass `--depth 1` on subsequent fetches: truncating the shallow boundary
         // severs the ancestor link from local HEAD to the new upstream tip and makes
         // `git pull --ff-only` fail with "Not possible to fast-forward".
-        let f = new_cmd(git_bin).args(["-C", &repo_dir, "fetch"]).output();
+        let f = new_cmd(git_bin)
+            .args(["-c", "protocol.ext.allow=never", "-C", &repo_dir, "fetch"])
+            .output();
         match f {
             Ok(o) if o.status.success() => {}
             Ok(o) => {
@@ -1469,7 +1494,7 @@ fn pull_remote_repo(git_bin: &str, source: &str) -> Result<bool, String> {
     let before = rev_parse(git_bin, source, "HEAD");
     let repo_dir = git_path(source);
     let mut out = new_cmd(git_bin)
-        .args(["-C", &repo_dir, "pull", "--ff-only"])
+        .args(["-c", "protocol.ext.allow=never", "-C", &repo_dir, "pull", "--ff-only"])
         .output()
         .map_err(|e| format!("执行 git pull 失败：{}", e))?;
     if !out.status.success() && is_shallow_repo(git_bin, source) {
@@ -1477,12 +1502,12 @@ fn pull_remote_repo(git_bin: &str, source: &str) -> Result<bool, String> {
         // (causing HEAD and upstream to look unrelated). Unshallowing restores the ancestor
         // chain while still enforcing `--ff-only` so true divergence is never overwritten.
         let unshallow = new_cmd(git_bin)
-            .args(["-C", &repo_dir, "fetch", "--unshallow"])
+            .args(["-c", "protocol.ext.allow=never", "-C", &repo_dir, "fetch", "--unshallow"])
             .output();
         if let Ok(u) = unshallow {
             if u.status.success() {
                 out = new_cmd(git_bin)
-                    .args(["-C", &repo_dir, "pull", "--ff-only"])
+                    .args(["-c", "protocol.ext.allow=never", "-C", &repo_dir, "pull", "--ff-only"])
                     .output()
                     .map_err(|e| format!("执行 git pull 失败：{}", e))?;
             }
@@ -1784,7 +1809,7 @@ fn pull_local_repo(git_bin: &str, source: &str) -> Result<bool, String> {
     let before = rev_parse(git_bin, source, "HEAD");
     let repo_dir = git_path(source);
     let out = new_cmd(git_bin)
-        .args(["-C", &repo_dir, "pull", "--rebase"])
+        .args(["-c", "protocol.ext.allow=never", "-C", &repo_dir, "pull", "--rebase"])
         .output()
         .map_err(|e| format!("执行 git pull 失败：{}", e))?;
     if !out.status.success() {
@@ -1906,7 +1931,7 @@ pub async fn git_local_commit_push(
 
         if push {
             let push_out = new_cmd(&git_bin)
-                .args(["-C", &repo_dir, "push"])
+                .args(["-c", "protocol.ext.allow=never", "-C", &repo_dir, "push"])
                 .output()
                 .map_err(|e| format!("执行 git push 失败：{}", e))?;
             if !push_out.status.success() {
@@ -2192,6 +2217,16 @@ mod tests {
     fn auto_id_keeps_the_package_stem() {
         let libs = vec![Library { id: "suodjkb".into(), ..Default::default() }];
         assert_eq!(super::new_id("suodjkb", &libs), "suodjkb-2");
+    }
+
+    #[test]
+    fn validate_clone_args_blocks_option_injection() {
+        assert!(validate_clone_args("--upload-pack=calc", None).is_err());
+        assert!(validate_clone_args("ext::sh -c calc", None).is_err());
+        assert!(validate_clone_args("-oProxyCommand=calc@host:repo", None).is_err());
+        assert!(validate_clone_args("https://github.com/a/b.git", Some("--evil")).is_err());
+        assert!(validate_clone_args("https://github.com/a/b.git", Some("main")).is_ok());
+        assert!(validate_clone_args("git@github.com:a/b.git", Some("release/v1")).is_ok());
     }
 
     #[test]
