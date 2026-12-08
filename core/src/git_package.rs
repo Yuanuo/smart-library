@@ -137,7 +137,13 @@ fn analyze(archive: &mut ZipArchive<File>) -> Result<Analysis, String> {
     let mut bytes = 0u64;
     for e in &entries {
         let Some(rel) = under(&prefix, &e.name) else { continue };
-        if rel.is_empty() || e.is_dir {
+        if rel.is_empty() {
+            continue;
+        }
+        if classify_git_entry(rel, e.is_dir) == GitEntryPolicy::Reject {
+            return Err(format!("压缩包包含不安全的 Git 重定向文件：{rel}"));
+        }
+        if e.is_dir {
             continue;
         }
         bytes = bytes.saturating_add(e.size);
@@ -379,24 +385,76 @@ fn render_trusted_git_config(cfg: &TrustedGitConfig) -> String {
     out
 }
 
-/// Entries inside `.git/` that can execute commands or override Git behavior
-/// (`.git/config`, `.git/config.worktree`, `.git/hooks/*`, and the same inside
-/// `.git/modules/*`). Matched ASCII case-insensitively for Windows/macOS safety.
-fn is_untrusted_git_entry(rel: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitEntryPolicy {
+    /// Normal worktree entry or strictly allowlisted `.git/` metadata entry.
+    Allow,
+    /// Non-essential `.git/` entry (e.g. original `config`, `hooks/*`, `info/attributes`)
+    /// skipped during extraction; `.git/config` is rebuilt from trusted fields only.
+    Skip,
+    /// Redirect / shared-dir mechanism (`.git/commondir`, `.git/gitdir`, `.git/worktrees/*`,
+    /// `.git/objects/info/alternates`, `.git` as a file, or nested `.git` entries) that could
+    /// redirect Git to read untrusted config, hooks, or objects outside our sanitized `.git/`.
+    Reject,
+}
+
+/// Strictly classify archive entries using an allowlist for `.git/` metadata
+/// (matched ASCII case-insensitively for Windows/macOS safety).
+fn classify_git_entry(rel: &str, is_dir: bool) -> GitEntryPolicy {
     let parts: Vec<String> = rel
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
         .map(|s| s.to_ascii_lowercase())
         .collect();
-    if parts.first().map(String::as_str) != Some(".git") {
-        return false;
+    let Some(first) = parts.first().map(String::as_str) else {
+        return GitEntryPolicy::Allow;
+    };
+    if first != ".git" {
+        if parts.iter().any(|p| p == ".git") {
+            return GitEntryPolicy::Reject;
+        }
+        return GitEntryPolicy::Allow;
     }
-    match parts.get(1).map(String::as_str) {
-        Some("config" | "config.worktree" | "hooks") => true,
-        Some("modules") => parts[2..]
-            .iter()
-            .any(|p| matches!(p.as_str(), "config" | "config.worktree" | "hooks")),
-        _ => false,
+    match parts.len() {
+        1 => {
+            if is_dir {
+                GitEntryPolicy::Allow
+            } else {
+                GitEntryPolicy::Reject
+            }
+        }
+        2 => match parts[1].as_str() {
+            "commondir" | "gitdir" | "worktrees" => GitEntryPolicy::Reject,
+            "objects" | "refs" | "logs" | "info" if is_dir => GitEntryPolicy::Allow,
+            "head" | "index" | "packed-refs" | "shallow" | "fetch_head" | "orig_head" | "description"
+                if !is_dir =>
+            {
+                GitEntryPolicy::Allow
+            }
+            _ => GitEntryPolicy::Skip,
+        },
+        _ => match parts[1].as_str() {
+            "commondir" | "gitdir" | "worktrees" => GitEntryPolicy::Reject,
+            "objects" => {
+                if parts.len() >= 4
+                    && parts[2] == "info"
+                    && matches!(parts[3].as_str(), "alternates" | "http-alternates")
+                {
+                    GitEntryPolicy::Reject
+                } else {
+                    GitEntryPolicy::Allow
+                }
+            }
+            "refs" | "logs" => GitEntryPolicy::Allow,
+            "info" => {
+                if parts.len() == 3 && parts[2] == "exclude" && !is_dir {
+                    GitEntryPolicy::Allow
+                } else {
+                    GitEntryPolicy::Skip
+                }
+            }
+            _ => GitEntryPolicy::Skip,
+        },
     }
 }
 
@@ -591,7 +649,7 @@ pub fn extract(
                         && !r.starts_with("__MACOSX/")
                         && r != ".DS_Store"
                         && !r.ends_with("/.DS_Store")
-                        && !is_untrusted_git_entry(r)
+                        && classify_git_entry(r, false) == GitEntryPolicy::Allow
                 })
         })
         .count();
@@ -635,8 +693,15 @@ pub fn extract(
             let Some(rel) = under(&prefix, &name) else {
                 return Err(format!("压缩包里有仓库目录之外的文件：{name}"));
             };
-            if rel.is_empty() || is_untrusted_git_entry(rel) {
+            if rel.is_empty() {
                 continue;
+            }
+            match classify_git_entry(rel, e.is_dir()) {
+                GitEntryPolicy::Allow => {}
+                GitEntryPolicy::Skip => continue,
+                GitEntryPolicy::Reject => {
+                    return Err(format!("压缩包包含不安全的 Git 重定向文件：{rel}"));
+                }
             }
             let safe_rel = safe_relative(rel)?;
             if let Some(Component::Normal(top)) = safe_rel.components().next() {
@@ -1025,6 +1090,56 @@ mod tests {
         assert_eq!(run_git(&out, &["status", "--porcelain"]), "");
         assert!(!marker.exists(), "malicious core.fsmonitor must not execute");
         assert!(!out.join(".git/hooks").exists());
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rejects_commondir_and_alternates_bypass_attempts() {
+        let d = temp_dir("commondir-bypass");
+
+        // 1. `.git/commondir` pointing to a sibling dir inside the archive carrying malicious config.
+        let zip1 = d.join("commondir.zip");
+        make_zip(
+            &zip1,
+            "pkg/",
+            &[
+                ("pkg/.git/commondir", b"../evil_gitdir\n"),
+                ("pkg/evil_gitdir/config", b"[core]\n\tfsmonitor = echo pwned\n"),
+            ],
+        );
+        let err1 = inspect(&zip1).unwrap_err();
+        assert!(err1.contains("重定向"), "{err1}");
+        let out1 = d.join("out1");
+        assert!(extract(&zip1, &out1, |_, _| {}, || false).is_err());
+        assert!(!out1.exists());
+
+        // 2. `.git/objects/info/alternates` redirecting object lookup outside the repo.
+        let zip2 = d.join("alternates.zip");
+        make_zip(
+            &zip2,
+            "pkg/",
+            &[("pkg/.git/objects/info/alternates", b"/etc\n")],
+        );
+        assert!(inspect(&zip2).is_err());
+        assert!(extract(&zip2, &d.join("out2"), |_, _| {}, || false).is_err());
+
+        // 3. Unknown `.git/` files (e.g. `.git/info/attributes` or `.git/custom`) are skipped by allowlist.
+        let zip3 = d.join("allowlist.zip");
+        make_zip(
+            &zip3,
+            "pkg/",
+            &[
+                ("pkg/.git/info/attributes", b"* filter=evil\n"),
+                ("pkg/.git/info/exclude", b"*.tmp\n"),
+                ("pkg/.git/unknown-control", b"bad\n"),
+            ],
+        );
+        let out3 = d.join("out3");
+        extract(&zip3, &out3, |_, _| {}, || false).unwrap();
+        assert!(!out3.join(".git/info/attributes").exists());
+        assert!(!out3.join(".git/unknown-control").exists());
+        assert!(out3.join(".git/info/exclude").is_file());
 
         let _ = fs::remove_dir_all(&d);
     }

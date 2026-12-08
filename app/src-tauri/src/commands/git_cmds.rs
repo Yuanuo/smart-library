@@ -1284,6 +1284,29 @@ pub async fn add_git_zip(
         return Err("已取消".into());
     }
 
+    // Verify before running worktree checks that Git resolves both `--git-dir`
+    // and `--git-common-dir` to our sanitized `<staging>/.git` (no commondir redirect).
+    let expected_git_dir = folder::canonical(&staging.path().join(".git").to_string_lossy())?;
+    let Some(resolved_common) = git_stdout(
+        &git,
+        &staging_canon,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=",
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ],
+    )
+    .and_then(|p| folder::canonical(&p).ok()) else {
+        return Err("压缩包里的 .git 不是可用的仓库根目录".into());
+    };
+    if !super::same_path(&resolved_common, &expected_git_dir) {
+        return Err("压缩包里的 .git 指向了外部共享目录，已拒绝导入".into());
+    }
+
     if git_stdout(&git, &staging_canon, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
         return Err("压缩包里的 .git 不是可用的仓库根目录".into());
     }
