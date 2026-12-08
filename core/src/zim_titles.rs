@@ -13,7 +13,10 @@ use crate::zim::Zim;
 use rusqlite::{params, Connection, OpenFlags};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const SCHEMA_VERSION: &str = "1";
 
@@ -50,7 +53,12 @@ impl ZimTitleStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp = db_path.with_extension("db.tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stem = db_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("titles");
+        let tmp = db_path.with_file_name(format!("{stem}.{}.{seq}.db.tmp", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
 
         let build_res = (|| -> Result<usize, String> {
@@ -110,9 +118,21 @@ impl ZimTitleStore {
 
         match build_res {
             Ok(_count) => {
+                // If another concurrent builder already produced a valid DB for this stamp,
+                // keep it and discard our temporary file instead of clobbering an open handle.
+                if let Some(existing) = Self::open_if_valid(db_path, stamp) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(existing);
+                }
                 // On Windows `rename` fails if the destination already exists.
                 let _ = std::fs::remove_file(db_path);
-                std::fs::rename(&tmp, db_path).map_err(|e| e.to_string())?;
+                if let Err(e) = std::fs::rename(&tmp, db_path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    if let Some(existing) = Self::open_if_valid(db_path, stamp) {
+                        return Ok(existing);
+                    }
+                    return Err(e.to_string());
+                }
                 Self::open_if_valid(db_path, stamp)
                     .ok_or_else(|| "无法重新打开刚生成的 ZIM 标题索引".to_string())
             }

@@ -6011,6 +6011,9 @@ pub struct QuickDto {
     total: usize,
     millis: f64,
     items: Vec<QuickItemDto>,
+    /// large ZIM libraries whose disk title index is not ready yet
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    building: Vec<String>,
 }
 
 /// Title quick search (design-spec 8.7) in one library or, without `lib`, in
@@ -6032,11 +6035,17 @@ pub async fn quick_search(
     let command = query.trim_start().starts_with('#');
     let words = query_words(&query);
     let libs = state.libraries.read().unwrap().clone();
-    let indexes = titles_of(&state, &libs);
     let within = match &within {
         Some(w) => Some((w.lib.clone(), resolve_within(&state, w)?)),
         None => None,
     };
+    // When scoped to a single library via `within`, only load that library's
+    // titles instead of preparing every library first.
+    let target_libs: Vec<Library> = match &within {
+        Some((wl, _)) => libs.iter().filter(|l| &l.id == wl).cloned().collect(),
+        None => libs.clone(),
+    };
+    let (indexes, building) = titles_of(&state, &target_libs);
     let mut counts = Vec::new();
     enum QuickHit {
         Mem(usize),
@@ -6200,6 +6209,7 @@ pub async fn quick_search(
         total,
         millis: start.elapsed().as_secs_f64() * 1000.0,
         items,
+        building,
     })
 }
 
@@ -6226,24 +6236,44 @@ enum TitleSource {
 
 /// The title lists of the libraries that can be read, built in parallel
 /// the first time (a library that cannot be opened is left out).
-fn titles_of(state: &AppState, libs: &[Library]) -> Vec<(Library, TitleSource)> {
+/// Large ZIM libraries are never built synchronously here so quick search stays
+/// responsive and never races with `prepare_titles`; unready large ZIM IDs are
+/// returned in the second tuple element.
+fn titles_of(state: &AppState, libs: &[Library]) -> (Vec<(Library, TitleSource)>, Vec<String>) {
+    enum LoadResult {
+        Ready(TitleSource),
+        Building,
+        Unavailable,
+    }
     std::thread::scope(|s| {
         let jobs: Vec<_> = libs
             .iter()
             .map(|l| {
                 s.spawn(move || {
                     if state.is_large_zim_lib(l) {
-                        state.zim_title_store_with(l, None).ok().map(TitleSource::DiskZim)
+                        match state.zim_title_store_if_ready(l) {
+                            Some(store) => LoadResult::Ready(TitleSource::DiskZim(store)),
+                            None => LoadResult::Building,
+                        }
                     } else {
-                        state.titles(l).ok().map(TitleSource::Mem)
+                        match state.titles(l) {
+                            Ok(t) => LoadResult::Ready(TitleSource::Mem(t)),
+                            Err(_) => LoadResult::Unavailable,
+                        }
                     }
                 })
             })
             .collect();
-        libs.iter()
-            .zip(jobs)
-            .filter_map(|(l, j)| j.join().ok().flatten().map(|t| (l.clone(), t)))
-            .collect()
+        let mut ready = Vec::new();
+        let mut building = Vec::new();
+        for (l, j) in libs.iter().zip(jobs) {
+            match j.join().unwrap_or(LoadResult::Unavailable) {
+                LoadResult::Ready(t) => ready.push((l.clone(), t)),
+                LoadResult::Building => building.push(l.id.clone()),
+                LoadResult::Unavailable => {}
+            }
+        }
+        (ready, building)
     })
 }
 
@@ -6288,6 +6318,21 @@ struct TitlesProgressDto {
 #[derive(Serialize, Clone)]
 struct TitlesDoneDto {
     lib: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+struct TitlesBuildingGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for TitlesBuildingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.id);
+        }
+    }
 }
 
 /// Build the title lists in the background, so that the first quick search
@@ -6310,13 +6355,20 @@ pub async fn prepare_titles(app: AppHandle) -> Result<(), String> {
                         if !st.titles_building.lock().unwrap().insert(l.id.clone()) {
                             return;
                         }
+                        let _guard = TitlesBuildingGuard {
+                            set: &st.titles_building,
+                            id: l.id.clone(),
+                        };
                         let emit = |done: usize, total: usize| {
                             let _ = app.emit("titles-progress", TitlesProgressDto { lib: l.id.clone(), done, total });
                         };
                         emit(0, 0);
-                        let _ = st.zim_title_store_with(l, Some(&emit));
-                        st.titles_building.lock().unwrap().remove(&l.id);
-                        let _ = app.emit("titles-done", TitlesDoneDto { lib: l.id.clone() });
+                        let err = st.zim_title_store_with(l, Some(&emit)).err();
+                        if let Some(ref e) = err {
+                            eprintln!("prepare_titles failed for large ZIM {}: {}", l.id, e);
+                        }
+                        drop(_guard);
+                        let _ = app.emit("titles-done", TitlesDoneDto { lib: l.id.clone(), error: err });
                         return;
                     }
                     if st.titles.read().unwrap().contains_key(&l.id) {
@@ -6325,13 +6377,20 @@ pub async fn prepare_titles(app: AppHandle) -> Result<(), String> {
                     if !st.titles_building.lock().unwrap().insert(l.id.clone()) {
                         return; // another prepare_titles is building this one
                     }
+                    let _guard = TitlesBuildingGuard {
+                        set: &st.titles_building,
+                        id: l.id.clone(),
+                    };
                     let emit = |done: usize, total: usize| {
                         let _ = app.emit("titles-progress", TitlesProgressDto { lib: l.id.clone(), done, total });
                     };
                     emit(0, 0);
-                    let _ = st.titles_with(l, Some(&emit));
-                    st.titles_building.lock().unwrap().remove(&l.id);
-                    let _ = app.emit("titles-done", TitlesDoneDto { lib: l.id.clone() });
+                    let err = st.titles_with(l, Some(&emit)).err();
+                    if let Some(ref e) = err {
+                        eprintln!("prepare_titles failed for {}: {}", l.id, e);
+                    }
+                    drop(_guard);
+                    let _ = app.emit("titles-done", TitlesDoneDto { lib: l.id.clone(), error: err });
                 });
             }
         });

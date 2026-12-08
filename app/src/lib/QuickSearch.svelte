@@ -48,6 +48,8 @@
   let selected = $state(0);
   let input = $state();
   let list = $state();
+  let titlesProgress = $state({});
+  let titlesError = $state({});
   let seq = 0;
 
   const isCommand = $derived(query.trim().startsWith("#"));
@@ -55,11 +57,60 @@
   const libTitle = $derived(Object.fromEntries(libraries.map((l) => [l.id, l.title])));
   const counts = $derived(Object.fromEntries((result?.libraries ?? []).map((c) => [c.id, c.count])));
   const allCount = $derived((result?.libraries ?? []).reduce((n, c) => n + c.count, 0));
+  const buildingIds = $derived(result?.building ?? []);
+  const relevantBuilding = $derived(
+    buildingIds.filter((id) => !titlesError[id] && (lib === null || lib === id))
+  );
+  const relevantBuildErrors = $derived(
+    Object.entries(titlesError).filter(([id]) => lib === null || lib === id)
+  );
+
+  function formatBuildingNotice(ids) {
+    return ids
+      .map((id) => {
+        const name = libTitle[id] || id;
+        const p = titlesProgress[id];
+        if (p && p.total > 0) {
+          const pct = Math.min(100, Math.floor((p.done * 100) / p.total));
+          return `《${name}》（${pct}%）`;
+        }
+        return `《${name}》`;
+      })
+      .join("、");
+  }
 
   onMount(() => {
     input.focus();
     input.select();
+    let alive = true;
+    const un1 = api.onTitlesProgress((p) => {
+      if (!alive) return;
+      titlesProgress = { ...titlesProgress, [p.lib]: p };
+    });
+    const un2 = api.onTitlesDone((d) => {
+      if (!alive) return;
+      const nextProg = { ...titlesProgress };
+      delete nextProg[d.lib];
+      titlesProgress = nextProg;
+      if (d.error) {
+        titlesError = { ...titlesError, [d.lib]: d.error };
+      } else {
+        if (titlesError[d.lib]) {
+          const nextErr = { ...titlesError };
+          delete nextErr[d.lib];
+          titlesError = nextErr;
+        }
+        if (result?.building?.includes(d.lib)) {
+          run();
+        }
+      }
+    });
     run();
+    return () => {
+      alive = false;
+      un1.then((f) => f()).catch(() => {});
+      un2.then((f) => f()).catch(() => {});
+    };
   });
 
   // `more`: the next batch is added to the list (the same search, a larger limit)
@@ -78,6 +129,9 @@
       if (my !== seq) return;
       result = r;
       error = "";
+      if (r.building?.length) {
+        api.prepareTitles().catch(() => {});
+      }
       if (!more) {
         selected = 0;
         list?.scrollTo(0, 0);
@@ -182,7 +236,7 @@
         <button role="tab" class:active={t.id === lib} aria-selected={t.id === lib} tabindex="-1"
           onclick={() => setLib(t.id)}>
           {t.title}
-          {#if result}<span class="count">{t.id === null ? allCount : (counts[t.id] ?? 0)}</span>{/if}
+          {#if result}<span class="count">{t.id === null ? allCount : buildingIds.includes(t.id) ? "…" : (counts[t.id] ?? 0)}</span>{/if}
         </button>
       {/each}
       <span class="help" title={"输入标题、编号、作者或译者；空格分隔多个关键词，简繁通用。\n输入 # 转到 CBETA 的经、卷或行（如 #T0001_001、#T01n0001_p0001a01），也可以直接粘贴 CBETA 的引用文字。\n↑↓ 选择，Enter 打开，Tab 切换知识库，Esc 关闭。"}>?</span>
@@ -207,9 +261,15 @@
           <tbody>{#each COMMANDS as [c, d]}<tr><td><code>{c}</code></td><td>{d}</td></tr>{/each}</tbody>
         </table>
       </div>
-    {:else if result && !result.items.length}
+    {:else if result && !result.items.length && !relevantBuilding.length && !relevantBuildErrors.length}
       <p class="note">没有找到。</p>
     {/if}
+    {#if relevantBuilding.length}
+      <p class="note">正在为 {formatBuildingNotice(relevantBuilding)} 建立标题索引，完成后将自动刷新结果…</p>
+    {/if}
+    {#each relevantBuildErrors as [id, msg] (id)}
+      <p class="note error">《{libTitle[id] || id}》标题索引建立失败：{msg}</p>
+    {/each}
     <ul class="list" bind:this={list} role="listbox" aria-label="结果" onscroll={onListScroll}>
       {#each result?.items ?? [] as item, i (i)}
         <li data-i={i} role="option" aria-selected={i === selected} class:sel={i === selected}
