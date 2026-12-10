@@ -153,6 +153,7 @@ pub struct AppState {
     /// nav folder -> ancestors, per library, with the stamp it was built for.
     /// Building it walks the whole navigation tree, so it is kept between
     /// property dialogs.
+    #[allow(clippy::type_complexity)]
     nav_ancestors: Mutex<HashMap<String, (String, Arc<HashMap<String, Vec<(String, String)>>>)>>,
     /// monotonically increases whenever `titles` changes (used to invalidate book-ref caches)
     titles_version: AtomicU64,
@@ -1618,6 +1619,7 @@ impl AppState {
             moved_restored_marks: bool,
             moved_lock: bool,
             renamed_repo: bool,
+            moved_cache_entries: Vec<String>,
             wrote_rebuild_marker: bool,
         }
         let mut id_undo: Option<IdMigrationUndo> = None;
@@ -1672,12 +1674,46 @@ impl AppState {
                 let old_repo = self.data_dir.join("repos").join(&old_id);
                 let new_repo = self.data_dir.join("repos").join(&target_id);
                 let mut renamed_repo = false;
+                let mut moved_cache_entries: Vec<String> = Vec::new();
                 if old_repo.exists() && !new_repo.exists() {
-                    if let Some(parent) = new_repo.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::rename(&old_repo, &new_repo).is_ok() {
-                        renamed_repo = true;
+                    let old_repo_key = smart_library_core::instance_lock::canonical_path_key(&old_repo);
+                    let overlaps_source = self.libraries.read().unwrap().iter().any(|l| {
+                        if l.source.trim().is_empty() {
+                            return false;
+                        }
+                        let src_key = smart_library_core::instance_lock::canonical_path_key(Path::new(&l.source));
+                        src_key == old_repo_key
+                            || src_key.starts_with(&format!("{}/", old_repo_key))
+                            || old_repo_key.starts_with(&format!("{}/", src_key))
+                    });
+                    if overlaps_source {
+                        // Never rename a `repos/<old_id>` directory that overlaps a bound user source;
+                        // only move app-owned cache artifacts into `repos/<target_id>`.
+                        if std::fs::create_dir_all(&new_repo).is_ok() {
+                            for name in [
+                                "index",
+                                "titles.bin",
+                                "titles.db",
+                                "zim.bin",
+                                smart_library_core::node_id::VIRTUAL_TREE_FILE,
+                            ] {
+                                let src_item = old_repo.join(name);
+                                let dst_item = new_repo.join(name);
+                                if src_item.exists()
+                                    && !dst_item.exists()
+                                    && std::fs::rename(&src_item, &dst_item).is_ok()
+                                {
+                                    moved_cache_entries.push(name.to_string());
+                                }
+                            }
+                        }
+                    } else {
+                        if let Some(parent) = new_repo.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::rename(&old_repo, &new_repo).is_ok() {
+                            renamed_repo = true;
+                        }
                     }
                 }
                 let new_index_dir = self.index_dir(&target_id);
@@ -1712,6 +1748,7 @@ impl AppState {
                     moved_restored_marks,
                     moved_lock,
                     renamed_repo,
+                    moved_cache_entries,
                     wrote_rebuild_marker,
                 });
             }
@@ -1759,6 +1796,17 @@ impl AppState {
                         if new_repo.exists() && !old_repo.exists() {
                             let _ = std::fs::rename(&new_repo, &old_repo);
                         }
+                    } else if !undo.moved_cache_entries.is_empty() {
+                        let old_repo = self.data_dir.join("repos").join(&undo.old_id);
+                        let new_repo = self.data_dir.join("repos").join(&undo.target_id);
+                        for name in &undo.moved_cache_entries {
+                            let src_item = new_repo.join(name);
+                            let dst_item = old_repo.join(name);
+                            if src_item.exists() && !dst_item.exists() {
+                                let _ = std::fs::rename(&src_item, &dst_item);
+                            }
+                        }
+                        let _ = std::fs::remove_dir(&new_repo);
                     }
                     if undo.moved_lock {
                         let mut locks = self.folder_locks.lock().unwrap();
@@ -2214,22 +2262,18 @@ pub async fn bind_libraries(
     Ok(status_of(&state))
 }
 
-/// Remove a library; its index is derived data and is deleted.
-/// For remote git libraries, `delete_local` can optionally remove the cloned local directory.
-#[tauri::command]
-pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State<'_, AppState>) -> Result<StatusDto, String> {
+fn unbind_library_inner(state: &AppState, id: &str, delete_local: bool) -> Result<StatusDto, String> {
     // Resolve first: `id` may be an old fallback, and an unknown or unsafe id
     // must never reach the `repos/<id>` join (see `repo_dir`). Unbinding an
     // already-gone library stays a no-op, as before.
-    let Ok(removed) = state.library(&id) else { return Ok(status_of(&state)) };
+    let Ok(removed) = state.library(id) else { return Ok(status_of(state)) };
     let canonical = removed.id.clone();
     let repo = repo_dir(&state.data_dir, &canonical)?;
     if state.building.lock().unwrap().contains(&canonical) {
         return Err("正在建立这个知识库的索引，请稍后再解除绑定".into());
     }
-    state.index_queue.lock().unwrap().remove(&canonical);
     let own_lib = removed.kind == "notes";
-    let remote_dir = if delete_local.unwrap_or(false)
+    let remote_dir = if delete_local
         && removed.kind == "folder"
         && !removed.remote.is_empty()
         && removed.cloned_by_app
@@ -2239,7 +2283,21 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
     } else {
         None
     };
-    state.libraries.write().unwrap().retain(|l| l.id != canonical);
+
+    // Persist the updated registry BEFORE any irreversible personal-data or disk deletion.
+    // If writing `libraries.json` fails, restore the in-memory list and leave all DBs intact.
+    let prev_libs = {
+        let mut libs = state.libraries.write().unwrap();
+        let prev = libs.clone();
+        libs.retain(|l| l.id != canonical);
+        prev
+    };
+    if let Err(e) = state.save_registry() {
+        *state.libraries.write().unwrap() = prev_libs;
+        return Err(e);
+    }
+
+    state.index_queue.lock().unwrap().remove(&canonical);
     state.indexes.write().unwrap().remove(&canonical);
     state.html.write().unwrap().remove(&canonical);
     state.folders.write().unwrap().remove(&canonical);
@@ -2256,7 +2314,6 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
         let _ = state.snapshots.remove_lib(&canonical);
     }
     state.titles.write().unwrap().remove(&canonical);
-    state.save_registry()?;
     if repo.exists() {
         let repo_key = smart_library_core::instance_lock::canonical_path_key(&repo);
         let mut protected_sources: Vec<String> = Vec::new();
@@ -2290,7 +2347,14 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
                 .map_err(|e| format!("已解除绑定，但删除本地数据失败：{}", e))?;
         }
     }
-    Ok(status_of(&state))
+    Ok(status_of(state))
+}
+
+/// Remove a library; its index is derived data and is deleted.
+/// For remote git libraries, `delete_local` can optionally remove the cloned local directory.
+#[tauri::command]
+pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State<'_, AppState>) -> Result<StatusDto, String> {
+    unbind_library_inner(&state, &id, delete_local.unwrap_or(false))
 }
 
 /// Check a folder before it is linked.
@@ -2944,7 +3008,7 @@ pub async fn create_note_at(
             l.clone()
         }
         None => default_lib
-            .and_then(|d| libs.iter().find(|l| l.id == d || l.id_fallbacks.iter().any(|fb| *fb == d)))
+            .and_then(|d| libs.iter().find(|l| l.id == d || l.id_fallbacks.contains(&d)))
             .or_else(|| libs.iter().find(|l| l.id != smart_library_core::diary::LIBRARY_ID && l.title != smart_library_core::diary::LIBRARY))
             .unwrap_or(&libs[0])
             .clone(),
@@ -3326,7 +3390,7 @@ fn clean_data(state: &AppState, trash: bool, only_lib: Option<&str>) -> String {
         .read()
         .unwrap()
         .iter()
-        .filter(|l| only_lib.map_or(true, |id| l.id == id))
+        .filter(|l| only_lib.is_none_or(|id| l.id == id))
         .cloned()
         .collect();
     let (mut count, mut bytes) = (0, 0);
@@ -4090,7 +4154,7 @@ fn navigation_nodes(state: &AppState, l: &Library) -> Result<Vec<NodeDto>, Strin
     let nav_ids = html
         .as_deref()
         .map(|h| &h.nav_ids)
-        .or_else(|| cbeta_nav.as_deref());
+        .or(cbeta_nav.as_deref());
     Ok(doc
         .items
         .iter()
@@ -4729,7 +4793,7 @@ fn open_node_inner(
 
     if l.kind == "zim" {
         let path = path.ok_or("没有指定文章")?;
-        let z = state.zim(&l)?;
+        let z = state.zim(l)?;
         let (title, a, ranges, hits, first_hit_lb) = {
             let mut z = z.lock().unwrap();
             let i = z.entry_index(&path).ok_or("ZIM 文章不存在")?;
@@ -4747,12 +4811,12 @@ fn open_node_inner(
     }
 
     if l.kind == "notes" {
-        let store = state.notes(&l)?;
+        let store = state.notes(l)?;
         let path = path.ok_or("没有指定笔记")?;
         let id: i64 = path.parse().map_err(|_| format!("不是笔记：{}", path))?;
         let note = store.get(id)?.ok_or("笔记不存在")?;
         let note_stamp = notes::note_stamp(note.updated, &note.content);
-        let parent_title = state.chapter_parent_title(&l, None, &path);
+        let parent_title = state.chapter_parent_title(l, None, &path);
         if note.content_type == smart_library_core::mindmap::TYPE || note.content_type == smart_library_core::whiteboard::TYPE {
             // a mind map or a whiteboard: the reader shows it with its own component
             return Ok(ReaderDto {
@@ -4823,7 +4887,7 @@ fn open_node_inner(
         });
     }
     if l.kind == "folder" {
-        let f = state.folder(&l)?;
+        let f = state.folder(l)?;
         let path = path.ok_or("没有指定文件")?;
         let name = path.rsplit('/').next().unwrap_or(&path);
         let file_kind = folder::EditKind::of(name);
@@ -4843,7 +4907,7 @@ fn open_node_inner(
                 Some(t) => Some(t),
                 None => Some(f.read_raw(&path)?),
             };
-            let parent_title = state.chapter_parent_title(&l, None, &path);
+            let parent_title = state.chapter_parent_title(l, None, &path);
             return Ok(ReaderDto {
                 lib: l.id.clone(),
                 kind: l.kind.clone(),
@@ -4873,7 +4937,7 @@ fn open_node_inner(
         let (ranges, hits, first_hit_lb) = hits_of(&plain.text, query.as_deref(), phrase);
         let a = f.article(&path, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
         let title = f.display_title(&path);
-        let parent_title = state.chapter_parent_title(&l, None, &path);
+        let parent_title = state.chapter_parent_title(l, None, &path);
         let dir = path.rsplit_once('/').map(|(d, _)| d.replace('/', " / ")).unwrap_or_default();
         return Ok(ReaderDto {
             lib: l.id.clone(),
@@ -4919,17 +4983,17 @@ fn open_node_inner(
             attribution: None,
         });
     }
-    let bc = state.bookcase_of(&l)?;
+    let bc = state.bookcase_of(l)?;
 
     if l.kind == "html" {
-        let t = state.html_tree(&l)?;
+        let t = state.html_tree(l)?;
         let path = path.ok_or("没有指定文章")?;
         let leaf = t.leaf(&path).ok_or_else(|| format!("目录里没有这篇文章：{}", path))?;
         let plain = bc.article(&path, None)?;
         let (ranges, hits, first_hit_lb) = hits_of(&plain.text, query.as_deref(), phrase);
         let a = bc.article(&path, Some(&RenderOptions { highlights: ranges.clone(), asset_prefix }))?;
         let siblings = t.siblings(&path);
-        let parent_title = state.chapter_parent_title(&l, None, &path);
+        let parent_title = state.chapter_parent_title(l, None, &path);
         return Ok(ReaderDto {
             lib: l.id.clone(),
             kind: l.kind.clone(),
@@ -4996,7 +5060,7 @@ fn open_node_inner(
     if let Some(toc) = bc.outline(&book_id) {
         flatten_chapters(&toc.chapters, 0, &mut chapters);
     }
-    let parent_title = state.chapter_parent_title(&l, Some(&book_id), &vol.path);
+    let parent_title = state.chapter_parent_title(l, Some(&book_id), &vol.path);
     Ok(ReaderDto {
         lib: l.id.clone(),
         kind: l.kind.clone(),
@@ -6326,6 +6390,7 @@ pub async fn quick_search(
         DiskZim { path: String, title: String },
     }
     let mut all: Vec<(smart_library_core::titles::Rank, usize, usize, QuickHit)> = Vec::new();
+    let mut extra_total: usize = 0;
     for (n, (l, src)) in indexes.iter().enumerate() {
         match src {
             TitleSource::Mem(t) => {
@@ -6371,6 +6436,9 @@ pub async fn quick_search(
                     count: if within.is_some() { m.len() } else { cnt },
                 });
                 if lib.as_deref().is_none_or(|id| id == l.id) {
+                    if within.is_none() {
+                        extra_total += cnt.saturating_sub(m.len());
+                    }
                     all.extend(
                         m.into_iter()
                             .enumerate()
@@ -6424,14 +6492,15 @@ pub async fn quick_search(
             });
         }
     }
-    let total = all.len();
-    let items = if limit < total {
+    let matched = all.len();
+    let total = matched + extra_total;
+    let items = if limit < matched {
         all.select_nth_unstable_by(limit, |a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
         &mut all[..limit]
     } else {
         &mut all[..]
     };
-    items.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    items.sort_unstable_by_key(|a| (a.0, a.1, a.2));
     let items = items
         .iter()
         .map(|(_, n, _, hit)| {
@@ -8911,8 +8980,10 @@ mod library_id_tests {
 
         // Pre-populate MCP `denied_libs` with `std-rollback` only (not `remote`).
         // Rolling back a failed migration must NOT move `std-rollback` onto `remote`.
-        let mut mcp_cfg = crate::mcp_server::McpConfig::default();
-        mcp_cfg.denied_libs = vec!["std-rollback".into()];
+        let mcp_cfg = crate::mcp_server::McpConfig {
+            denied_libs: vec!["std-rollback".into()],
+            ..Default::default()
+        };
         mcp_cfg.save(&cfg).unwrap();
 
         // Inject a real `save_registry()` write failure by turning `libraries.json.tmp` into a directory.
@@ -9657,6 +9728,155 @@ mod library_id_tests {
         assert!(!state.zim_title_stores.read().unwrap().contains_key("gone-zim"));
         assert!(!data.join("repos").join("gone-zim").exists());
 
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unbind_library_preserves_personal_data_when_registry_save_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-unbind-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = AppState::new(cfg.clone(), data.clone());
+        let lib = Library {
+            id: "notes-keep".into(),
+            kind: "notes".into(),
+            title: "My Notes".into(),
+            source: String::new(),
+            tree: String::new(),
+            exts: Vec::new(),
+            max_mb: 0,
+            writable: true,
+            remote: String::new(),
+            cloned_by_app: false,
+            id_fallbacks: Vec::new(),
+            custom_title: false,
+        };
+        state.libraries.write().unwrap().push(lib);
+        state.save_registry().unwrap();
+
+        let mut dims = props::Dims::new();
+        dims.insert("tags".into(), vec!["个人标签".into()]);
+        state.props.set("notes-keep", None, "1", &dims).unwrap();
+        state.history.touch("notes-keep", "1", None, "笔记一").unwrap();
+        state.snapshots.create("notes-keep", "1", "manual", "v1", "md", "body").unwrap();
+
+        // Force `save_registry()` to fail.
+        let blocker = cfg.join("libraries.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+
+        assert!(unbind_library_inner(&state, "notes-keep", false).is_err());
+        assert!(state.library("notes-keep").is_ok(), "library must stay in memory on save failure");
+        assert!(!state.history.list("", 10).unwrap().is_empty(), "history must not be deleted");
+        assert!(!state.snapshots.list("notes-keep", "1").unwrap().is_empty(), "snapshots must not be deleted");
+        assert!(!state.props.get("notes-keep", None, "1").unwrap().is_empty(), "props must not be deleted");
+
+        let _ = std::fs::remove_dir_all(&blocker);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_folder_library_identity_preserves_source_overlapping_repos_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-id-overlap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = AppState::new(cfg.clone(), data.clone());
+
+        let old_repo = data.join("repos").join("old-overlap");
+        let src_dir = old_repo.join("user-docs");
+        let old_idx = old_repo.join("index");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&old_idx).unwrap();
+        std::fs::write(src_dir.join("a.md"), "# 原文档\n").unwrap();
+        std::fs::write(src_dir.join(".meta.json"), r#"{".": {"id": "new-overlap"}}"#).unwrap();
+        std::fs::write(old_idx.join("smart-library-index.json"), b"{}").unwrap();
+
+        state.libraries.write().unwrap().push(Library {
+            id: "old-overlap".into(),
+            kind: "folder".into(),
+            title: "Overlap".into(),
+            source: src_dir.to_string_lossy().into_owned(),
+            tree: String::new(),
+            exts: Vec::new(),
+            max_mb: 0,
+            writable: false,
+            remote: String::new(),
+            cloned_by_app: false,
+            id_fallbacks: Vec::new(),
+            custom_title: false,
+        });
+        state.save_registry().unwrap();
+
+        let sync = state.sync_folder_library_identity("old-overlap").unwrap();
+        assert!(sync.id_changed);
+        assert_eq!(sync.new_id, "new-overlap");
+        // User source directory inside `repos/old-overlap` MUST stay untouched at its original path.
+        assert!(src_dir.join("a.md").is_file(), "user source inside repos/<old_id> must not be moved");
+        // App-owned index cache was migrated to `repos/new-overlap/index`.
+        assert!(data.join("repos").join("new-overlap").join("index").join("smart-library-index.json").is_file());
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn register_remote_library_rolls_back_memory_when_registry_save_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-git-reg-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        let repo_dir = tmp.join("cloned-repo");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("doc.md"), "# Doc\n").unwrap();
+
+        let state = AppState::new(cfg.clone(), data.clone());
+        let blocker = cfg.join("libraries.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+
+        let res = git_cmds::register_remote_library(
+            &state,
+            repo_dir.to_string_lossy().into_owned(),
+            Some("Remote Repo"),
+            Vec::new(),
+            0,
+            Some("remote-fail"),
+            "https://example.com/repo.git".into(),
+            true,
+        );
+        assert!(res.is_err());
+        assert!(
+            state.libraries.read().unwrap().is_empty(),
+            "failed register_remote_library must not leave stale binding in memory"
+        );
+
+        let _ = std::fs::remove_dir_all(&blocker);
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1066,7 +1066,7 @@ pub async fn add_git_library(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn register_remote_library(
+pub(super) fn register_remote_library(
     state: &AppState,
     canon: String,
     title: Option<&str>,
@@ -1106,6 +1106,7 @@ fn register_remote_library(
         .filter(|s| super::is_valid_library_id(s))
         .unwrap_or("remote");
     let id = super::library_id(preferred_id, id_base, &libs)?;
+    let added_id = id.clone();
     libs.push(Library {
         id,
         kind: "folder".into(),
@@ -1121,7 +1122,10 @@ fn register_remote_library(
         ..Default::default()
     });
     drop(libs);
-    state.save_registry()?;
+    if let Err(e) = state.save_registry() {
+        state.libraries.write().unwrap().retain(|l| l.id != added_id);
+        return Err(e);
+    }
     Ok(status_of(state))
 }
 
