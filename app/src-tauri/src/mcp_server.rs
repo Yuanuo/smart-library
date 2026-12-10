@@ -359,18 +359,22 @@ fn is_loopback_name(name: &str) -> bool {
 
 /// The `Host` header a browser sends. A DNS-rebinding page resolves its own
 /// domain to 127.0.0.1 but keeps `Host: evil.example`, so require a loopback
+fn authority_host(authority: &str) -> &str {
+    if authority.ends_with(']') {
+        authority
+    } else {
+        authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+    }
+}
+
 /// name. Clients without a Host header (HTTP/1.0, tests) are allowed.
 fn host_header_is_local(req: &ParsedHttpRequest) -> bool {
     match req.header("host") {
         None => true,
-        Some(host) => {
-            let authority = host.trim();
-            let name = authority
-                .rsplit_once(':')
-                .map(|(host, _)| host)
-                .unwrap_or(authority);
-            is_loopback_name(name)
-        }
+        Some(host) => is_loopback_name(authority_host(host.trim())),
     }
 }
 
@@ -389,11 +393,7 @@ fn origin_is_local(req: &ParsedHttpRequest) -> bool {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or(rest);
-    let name = authority
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(authority);
-    is_loopback_name(name)
+    is_loopback_name(authority_host(authority))
 }
 
 async fn read_http_request(
@@ -587,6 +587,7 @@ async fn write_response(
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -1034,12 +1035,16 @@ mod tests {
         assert!(host_header_is_local(&req(&[])));
         assert!(host_header_is_local(&req(&[("Host", "127.0.0.1:27123")])));
         assert!(host_header_is_local(&req(&[("Host", "localhost:27123")])));
+        assert!(host_header_is_local(&req(&[("Host", "[::1]")])));
+        assert!(host_header_is_local(&req(&[("Host", "[::1]:27123")])));
         assert!(!host_header_is_local(&req(&[("Host", "evil.example:27123")])));
         assert!(!host_header_is_local(&req(&[("Host", "127.0.0.1.evil.example")])));
 
         assert!(origin_is_local(&req(&[])));
         assert!(origin_is_local(&req(&[("Origin", "http://127.0.0.1:3000")])));
         assert!(origin_is_local(&req(&[("Origin", "https://localhost:8443")])));
+        assert!(origin_is_local(&req(&[("Origin", "http://[::1]")])));
+        assert!(origin_is_local(&req(&[("Origin", "http://[::1]:3000")])));
         assert!(!origin_is_local(&req(&[("Origin", "https://evil.example")])));
         assert!(!origin_is_local(&req(&[("Origin", "null")])));
     }

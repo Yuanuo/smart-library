@@ -652,20 +652,25 @@ pub async fn exec_tool_with_policy(
                             .map(|id| policy.is_lib_denied(id))
                             .unwrap_or(false);
                         if selected_denied {
+                            let mut replaced = false;
                             if let Some(next_lib) = first_allowed {
                                 if let Ok(dto2) = commands::search(query, phrase, Some(next_lib), None, None, Some(1), Some(limit), None, None, app.clone(), state).await {
                                     v = serde_json::to_value(dto2).unwrap_or(json!({}));
                                     if let Some(arr) = v.get_mut("libraries").and_then(|x| x.as_array_mut()) {
                                         filter_json_array_by_lib(arr, "id", &policy.denied_libs);
                                     }
+                                    replaced = true;
                                 }
-                            } else if let Some(obj) = v.as_object_mut() {
-                                obj.insert("lib".into(), Value::Null);
-                                obj.insert("hits".into(), json!([]));
-                                obj.insert("facets".into(), json!([]));
-                                obj.insert("total_volumes".into(), json!(0));
-                                obj.insert("total_books".into(), json!(0));
-                                obj.insert("pages".into(), json!(0));
+                            }
+                            if !replaced {
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert("lib".into(), Value::Null);
+                                    obj.insert("hits".into(), json!([]));
+                                    obj.insert("facets".into(), json!([]));
+                                    obj.insert("total_volumes".into(), json!(0));
+                                    obj.insert("total_books".into(), json!(0));
+                                    obj.insert("pages".into(), json!(0));
+                                }
                             }
                         }
                     }
@@ -1019,7 +1024,7 @@ pub async fn exec_tool_with_policy(
 
             let created = if lib_info.kind == "notes" {
                 commands::create_note_at(
-                    Some(lib_id.clone()),
+                    Some(lib_info.id.clone()),
                     parent,
                     Some(title.clone()),
                     Some(kind.clone()),
@@ -1028,7 +1033,7 @@ pub async fn exec_tool_with_policy(
                 .await
             } else if lib_info.kind == "folder" {
                 commands::create_folder_file(
-                    lib_id.clone(),
+                    lib_info.id.clone(),
                     parent,
                     Some(kind.clone()),
                     Some(title.clone()),

@@ -366,6 +366,20 @@ impl Exporter<'_> {
 /// Reports `export-progress` {lib, done, total}.
 #[tauri::command]
 pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, AppState>) -> Result<ExportDone, String> {
+    let out_trimmed = req.out.trim();
+    if out_trimmed.is_empty() {
+        return Err("请先选择导出文件路径".into());
+    }
+    let out_path = Path::new(out_trimmed);
+    if !out_path.is_absolute() {
+        return Err("导出路径必须是绝对路径".into());
+    }
+    if req.format == "smartdir" {
+        super::check_file_ext(out_trimmed, &["smartdir"], "导出")?;
+    } else {
+        super::check_file_ext(out_trimmed, &["smartlib", "zip"], "导出")?;
+    }
+    super::reject_internal_app_path(out_path, &state, "导出")?;
     let l = state.library(&req.lib)?;
     if req.format == "smartdir" {
         if l.kind != "folder" {

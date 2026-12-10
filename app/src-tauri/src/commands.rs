@@ -2920,7 +2920,7 @@ pub async fn create_note_at(
             l.clone()
         }
         None => default_lib
-            .and_then(|d| libs.iter().find(|l| l.id == d))
+            .and_then(|d| libs.iter().find(|l| l.id == d || l.id_fallbacks.iter().any(|fb| *fb == d)))
             .or_else(|| libs.iter().find(|l| l.id != smart_library_core::diary::LIBRARY_ID && l.title != smart_library_core::diary::LIBRARY))
             .unwrap_or(&libs[0])
             .clone(),
@@ -3226,21 +3226,51 @@ fn check_file_ext(path: &str, allowed: &[&str], what: &str) -> Result<(), String
 }
 
 pub(crate) fn reject_internal_app_path(path: &Path, state: &AppState, what: &str) -> Result<(), String> {
-    let normalize = |p: &Path| -> PathBuf {
-        if let Ok(c) = std::fs::canonicalize(p) {
-            return c;
-        }
-        if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
-            if let Ok(cp) = std::fs::canonicalize(parent) {
-                return cp.join(name);
+    fn normalize_key(p: &Path) -> String {
+        // Walk up to the deepest existing ancestor so non-existent nested
+        // subdirectories still canonicalize consistently (including Windows `\\?\`).
+        let mut cur = p;
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let resolved = loop {
+            if let Ok(c) = std::fs::canonicalize(cur) {
+                break c;
+            }
+            if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
+                tail.push(name.to_os_string());
+                cur = parent;
+            } else {
+                break p.to_path_buf();
+            }
+        };
+        let mut full = resolved;
+        for seg in tail.into_iter().rev() {
+            let s = seg.to_string_lossy();
+            if s == "." {
+                continue;
+            }
+            if s == ".." {
+                full.pop();
+            } else {
+                full.push(seg);
             }
         }
-        p.to_path_buf()
-    };
-    let target = normalize(path);
+        let mut s = full.to_string_lossy().replace('\\', "/");
+        if let Some(stripped) = s.strip_prefix("//?/") {
+            s = stripped.to_string();
+        }
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        #[cfg(windows)]
+        {
+            s = s.to_ascii_lowercase();
+        }
+        s
+    }
+    let target = normalize_key(path);
     for forbidden in [&state.config_dir, &state.data_dir] {
-        let base = normalize(forbidden);
-        if target == base || target.starts_with(&base) {
+        let base = normalize_key(forbidden);
+        if target == base || target.starts_with(&format!("{base}/")) {
             return Err(format!("{what}不允许访问程序内部配置或数据目录"));
         }
     }
@@ -9478,6 +9508,31 @@ mod library_id_tests {
             assert!(!locks.contains_key("remote"));
             assert!(locks.contains_key("longzlib"));
         }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reject_internal_app_path_blocks_nonexistent_nested_dirs_and_traversal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-internal-path-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = AppState::new(cfg.clone(), data.clone());
+
+        assert!(reject_internal_app_path(&data.join("newsub").join("deep").join("out.smartbak"), &state, "备份").is_err());
+        assert!(reject_internal_app_path(&cfg.join("nested").join("mcp.json"), &state, "导出").is_err());
+        assert!(reject_internal_app_path(&tmp.join("outside").join("..").join("data").join("nested").join("x.smartlib"), &state, "导出").is_err());
+        assert!(reject_internal_app_path(&tmp.join("exports").join("ok.smartlib"), &state, "导出").is_ok());
 
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
