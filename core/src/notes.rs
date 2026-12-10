@@ -84,6 +84,13 @@ impl TxConn {
     }
 
     fn rollback(&self) {
+        let me = std::thread::current().id();
+        {
+            let g = self.owner.lock().unwrap();
+            if g.0 != Some(me) {
+                return;
+            }
+        }
         let _ = self.conn.lock().unwrap().execute_batch("ROLLBACK");
         self.release_owner();
     }
@@ -454,7 +461,9 @@ impl NotesStore {
 
     fn init(conn: Connection) -> Result<NotesStore, String> {
         conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS notes (
                  id INTEGER PRIMARY KEY,
                  parent_id INTEGER REFERENCES notes(id) ON DELETE CASCADE,
@@ -1058,10 +1067,7 @@ impl NotesStore {
         self.begin()?;
         match self.restore_deleted_inner(tree) {
             Ok(v) => {
-                if let Err(e) = self.commit() {
-                    self.rollback();
-                    return Err(e);
-                }
+                self.commit()?;
                 Ok(v)
             }
             Err(e) => {

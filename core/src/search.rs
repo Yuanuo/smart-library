@@ -562,9 +562,23 @@ pub fn build_index_with_stage(
     meta["index_version"] = serde_json::json!(INDEX_VERSION);
     meta["documents"] = serde_json::json!(stats.volumes);
     meta["facet_tops"] = serde_json::json!(tops);
-    std::fs::write(dir.join(META_FILE), serde_json::to_string_pretty(&meta).unwrap()).map_err(|e| e.to_string())?;
+    write_meta_atomic(dir, &meta)?;
     stats.seconds = start.elapsed().as_secs_f64();
     Ok(stats)
+}
+
+fn write_meta_atomic(dir: &Path, meta: &serde_json::Value) -> Result<(), String> {
+    let target = dir.join(META_FILE);
+    let tmp = dir.join(format!("{META_FILE}.tmp"));
+    let body = serde_json::to_string_pretty(meta).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, body).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 /// Replace some documents of an existing index (same `path`, new facets: the
@@ -656,7 +670,7 @@ fn write_docs(
     if let Some(v) = data_version {
         meta["data_version"] = serde_json::json!(v);
     }
-    std::fs::write(dir.join(META_FILE), serde_json::to_string_pretty(&meta).unwrap()).map_err(|e| e.to_string())?;
+    write_meta_atomic(dir, &meta)?;
     Ok(n)
 }
 

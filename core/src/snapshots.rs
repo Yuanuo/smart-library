@@ -80,7 +80,8 @@ impl SnapshotStore {
 
     fn init(conn: Connection) -> Result<Self, String> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS snapshots (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  lib TEXT NOT NULL,
