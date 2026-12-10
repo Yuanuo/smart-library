@@ -1926,8 +1926,51 @@ impl FolderLibrary {
         self.clean_pictures_excluding(&empty)
     }
 
+    /// The pictures referenced by editable documents currently sitting in this
+    /// folder library's trash (`.smart-library/trash`), so cleaning unused
+    /// pictures never breaks images that a trashed note still needs on restore.
+    fn trashed_referenced_pictures(&self) -> Result<std::collections::HashSet<String>, String> {
+        fn walk_trash(
+            dir: &Path,
+            depth: usize,
+            out: &mut std::collections::HashSet<String>,
+        ) -> Result<(), String> {
+            if depth > MAX_DIR_DEPTH {
+                return Err(format!("回收站目录层级超过 {} 层：{}", MAX_DIR_DEPTH, dir.display()));
+            }
+            let rd = match std::fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(format!("{}: {}", dir.display(), e)),
+            };
+            for e in rd {
+                let e = e.map_err(|err| format!("{}: {}", dir.display(), err))?;
+                let p = e.path();
+                let ft = e.file_type().map_err(|err| format!("{}: {}", p.display(), err))?;
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    walk_trash(&p, depth + 1, out)?;
+                } else if ft.is_file() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if EditKind::of(&name).is_some() {
+                        let bytes = std::fs::read(&p)
+                            .map_err(|err| format!("{}: {}", p.display(), err))?;
+                        out.extend(crate::attach::refs(&to_editor(&decode_auto(&bytes))));
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut out = std::collections::HashSet::new();
+        walk_trash(&self.trash_dir(), 0, &mut out)?;
+        Ok(out)
+    }
+
     /// Same as [`FolderLibrary::clean_pictures`], but spares any picture in
-    /// `protected_pics` (such as pictures still referenced by document snapshots).
+    /// `protected_pics` (such as pictures still referenced by document snapshots)
+    /// as well as pictures referenced by notes currently in the folder trash.
     pub fn clean_pictures_excluding(
         &self,
         protected_pics: &std::collections::HashSet<String>,
@@ -1935,6 +1978,7 @@ impl FolderLibrary {
         self.need_writable()?;
         let mut removed = (0, 0);
         let mut still = self.referenced_pictures("")?;
+        still.extend(self.trashed_referenced_pictures()?);
         still.extend(protected_pics.iter().cloned());
         let recent = std::time::Duration::from_secs(60);
         fn walk(dir: &Path, still: &std::collections::HashSet<String>, recent: std::time::Duration, removed: &mut (usize, u64)) -> Result<(), String> {
@@ -1963,6 +2007,25 @@ impl FolderLibrary {
         }
         walk(&self.attach_dir(), &still, recent, &mut removed)?;
         Ok(removed)
+    }
+
+    /// Count all files currently sitting in `.smart-library/trash` (including
+    /// hidden trashed pictures) so the UI knows whether emptying trash will free space.
+    pub fn trash_file_count(&self) -> usize {
+        let trash = self.root.join(SIDECAR_DIR).join("trash");
+        fn count(dir: &Path, total: &mut usize) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    count(&e.path(), total);
+                } else {
+                    *total += 1;
+                }
+            }
+        }
+        let mut total = 0usize;
+        count(&trash, &mut total);
+        total
     }
 
     pub fn empty_trash(&self) -> Result<(usize, u64), String> {
@@ -4917,6 +4980,49 @@ mod tests {
         lib.restore(&entry).unwrap();
         assert!(root.join("脑图 1 2.map.json").is_file(), "restored mindmap must keep .map.json suffix");
         assert!(!root.join("脑图 1.map 2.json").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clean_pictures_spares_images_referenced_by_trashed_notes() {
+        let base = std::env::temp_dir().join(format!(
+            "sl-folder-trash-pic-protect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root = base.join("docs");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut lib = FolderLibrary::open(&root, FolderFilter::default()).unwrap();
+        lib.writable = true;
+        let a = lib.create("", Some("A"), EditKind::Markdown).unwrap();
+        let b = lib.create("", Some("B"), EditKind::Markdown).unwrap();
+        let pic = lib.store_picture(&a, b"\x89PNG\r\n\x1a\nshared", "image/png").unwrap();
+        let body = format!("# Note\n\n![img](attach:{pic})\n");
+        let st_a = lib.stamp(&a).unwrap();
+        lib.write_edit(&a, &body, Some(&st_a)).unwrap();
+        let st_b = lib.stamp(&b).unwrap();
+        lib.write_edit(&b, &body, Some(&st_b)).unwrap();
+
+        // Move A to trash (shared image stays in attachments because B still references it).
+        lib.delete(&a).unwrap();
+        // Now remove the image reference from B outside the trash flow.
+        let st_b2 = lib.stamp(&b).unwrap();
+        lib.write_edit(&b, "# B without image\n", Some(&st_b2)).unwrap();
+
+        // `trashed_referenced_pictures` must still find `pic` in the trashed A.md.
+        let trashed_refs = lib.trashed_referenced_pictures().unwrap();
+        assert!(trashed_refs.contains(&pic), "trashed note's picture must be detected and spared");
+
+        // Restore A: image must still exist in attachments.
+        let entry = lib.trash().unwrap()[0].entry.clone();
+        lib.restore(&entry).unwrap();
+        assert!(lib.find_picture(&pic).is_some(), "shared picture must survive cleanup while A is in trash");
 
         let _ = std::fs::remove_dir_all(&base);
     }
