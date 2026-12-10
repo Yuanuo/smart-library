@@ -10,6 +10,7 @@
 
   let { lib, libTitle = "", onclose, onrestored = null } = $props();
   let items = $state([]);
+  let cleanableCount = $state(0);
   let loading = $state(true);
   let busy = $state(""); // the entry being restored, or "*" for all
   let error = $state("");
@@ -19,7 +20,9 @@
     loading = true;
     error = "";
     try {
-      items = await api.trashList(lib);
+      const [list, count] = await Promise.all([api.trashList(lib), api.trashCleanableCount(lib)]);
+      items = list;
+      cleanableCount = count || 0;
     } catch (e) {
       error = String(e);
     } finally {
@@ -95,8 +98,11 @@
   }
 
   async function clearAll() {
-    if (busy || !items.length) return;
-    if (!(await ask(`永久清空「${libTitle}」的回收站？\n回收站中的 ${items.length} 项文件、文件夹和随它们删除的附件将永久删除，无法恢复。`, {
+    if (busy || (!items.length && !cleanableCount)) return;
+    const summary = items.length
+      ? `回收站中的 ${items.length} 项文件、文件夹和随它们删除的附件将永久删除，无法恢复。`
+      : `回收站中仍有 ${cleanableCount} 个已删除的附件文件将永久删除，无法恢复。`;
+    if (!(await ask(`永久清空「${libTitle}」的回收站？\n${summary}`, {
       title: "清空回收站", kind: "warning", okLabel: "永久清空", cancelLabel: "取消",
     }))) return;
     busy = "clear";
@@ -105,7 +111,9 @@
     try {
       notice = await api.emptyFolderTrash(lib);
       try {
-        items = await api.trashList(lib);
+        const [list, count] = await Promise.all([api.trashList(lib), api.trashCleanableCount(lib)]);
+        items = list;
+        cleanableCount = count || 0;
       } catch {
         // Keep the operation notice intact if reloading the list fails.
       }
@@ -124,21 +132,30 @@
     <div class="dialog-content">
       <p class="muted hint">删除的文件和文件夹可以恢复到原来的位置，也可以在此清理本库未引用的图片或永久清空回收站。</p>
       <div class="bar">
-        <span class="muted">{loading ? "载入中…" : `${items.length} 项`}</span>
+        <span class="muted">
+          {#if loading}载入中…
+          {:else if items.length}{items.length} 项{#if cleanableCount > items.length}（含附件共 {cleanableCount} 个文件）{/if}
+          {:else if cleanableCount}0 项文档，{cleanableCount} 个可清理附件
+          {:else}0 项{/if}
+        </span>
         <span class="grow"></span>
         <button type="button" onclick={load} disabled={!!busy || loading}>刷新</button>
         <button type="button" onclick={cleanPictures} disabled={!!busy || loading}>
           {busy === "pictures" ? "正在清理图片…" : "清理未引用图片…"}
         </button>
         <button type="button" onclick={restoreAll} disabled={!!busy || loading || !items.length}>全部恢复</button>
-        <button type="button" class="danger" onclick={clearAll} disabled={!!busy || loading || !items.length}>
+        <button type="button" class="danger" onclick={clearAll} disabled={!!busy || loading || (!items.length && !cleanableCount)}>
           {busy === "clear" ? "正在清空…" : "清空回收站"}
         </button>
       </div>
       {#if error}<p class="error">{error}</p>{/if}
       {#if notice}<p class="notice">{notice}</p>{/if}
       {#if !loading && !items.length}
-        <p class="muted empty">回收站是空的。</p>
+        <p class="muted empty">
+          {cleanableCount
+            ? `没有可单独恢复的文档，回收站中仍有 ${cleanableCount} 个已删除附件文件，可点击「清空回收站」释放空间。`
+            : "回收站是空的。"}
+        </p>
       {:else if items.length}
         <ul class="items">
           {#each items as it (it.entry)}

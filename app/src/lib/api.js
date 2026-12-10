@@ -32,6 +32,7 @@ export const folderDirs = (lib) => invoke("folder_dirs", { lib });
 export const deleteFolderDir = (lib, rel) => invoke("delete_folder_dir", { lib, rel });
 /** Deleted files and folders of a read-write folder library: `{ entry, rel, kind, time }`, newest first. */
 export const trashList = (lib) => invoke("trash_list", { lib });
+export const trashCleanableCount = (lib) => invoke("trash_cleanable_count", { lib });
 /** Put a trashed file or folder back at its old place; resolves to `{ rel, pictures }`. */
 export const trashRestore = (lib, entry) => invoke("trash_restore", { lib, entry });
 /** Rejects with the reason when a path of folders (`a/b`) has a bad name in it. */

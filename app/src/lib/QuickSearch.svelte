@@ -163,9 +163,13 @@
     input.focus();
   }
 
+  const hitCap = $derived(
+    !!result && result.total > result.items.length && result.items.length >= (result.max_limit || 5000)
+  );
+
   /** The end of the list is near: add the next batch. */
   function loadMore() {
-    if (!result || loading || result.items.length >= result.total) return;
+    if (!result || loading || hitCap || result.items.length >= result.total) return;
     run(true);
   }
 
@@ -246,7 +250,7 @@
         placeholder="标题、编号、作者或译者（空格分隔关键词）" aria-label="快搜" spellcheck="false" />
       <span class="stat">
         {#if loading && !result}准备标题…
-        {:else if result}{result.total > result.items.length ? `显示 ${result.items.length} / ${result.total} 项` : `${result.total} 项`}，{result.millis.toFixed(0)} ms
+        {:else if result}{result.total > result.items.length ? `显示 ${result.items.length} / ${result.total} 项${hitCap ? "（已达浏览上限）" : ""}` : `${result.total} 项`}，{result.millis.toFixed(0)} ms
         {/if}
       </span>
     </div>
@@ -286,6 +290,11 @@
           {#if lib === null && libraries.length > 1}<span class="lib">{libTitle[item.lib]}</span>{/if}
         </li>
       {/each}
+      {#if hitCap}
+        <li class="cap-note" role="presentation">
+          已显示前 {result.items.length} 项（共 {result.total} 项），请输入更多关键词缩小范围。
+        </li>
+      {/if}
     </ul>
   </div>
 </div>
@@ -352,4 +361,6 @@
   .ctx { color: var(--muted); font-size: 13px; }
   .ctx::before { content: " / "; }
   .lib { flex: none; font-size: 12px; color: var(--muted); max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cap-note { justify-content: center; color: var(--muted); font-size: 12.5px; cursor: default; padding: 10px 14px; }
+  .cap-note:hover { background: none; }
 </style>
