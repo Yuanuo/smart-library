@@ -295,10 +295,15 @@
     position: fixed; inset: 0; z-index: 1000; background: rgba(0, 0, 0, 0.18);
     display: flex; justify-content: center; align-items: flex-start; padding-top: 8vh;
   }
+  @keyframes qs-in {
+    from { opacity: 0; transform: translateY(-8px) scale(0.99); }
+    to { opacity: 1; transform: none; }
+  }
   .dialog {
     width: min(920px, calc(100vw - 32px)); max-height: 78vh; display: flex; flex-direction: column;
     background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25); overflow: hidden;
+    animation: qs-in var(--dur-mid, 170ms) var(--ease-out, ease-out);
   }
   .tabs, .field { flex: none; }
   .tabs {
@@ -308,6 +313,8 @@
   .tabs button {
     border: none; background: none; padding: 6px 10px; border-radius: 6px 6px 0 0; white-space: nowrap;
     font-size: 13px; color: var(--muted); border-bottom: 2px solid transparent;
+    transition: color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      border-color var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
   .tabs button:hover { color: var(--ink); }
   .scopechip { padding: 6px 4px; color: var(--muted); }
@@ -330,6 +337,7 @@
   .list { list-style: none; margin: 0; padding: 4px 0; overflow-y: auto; flex: 1; min-height: 0; }
   .list li {
     display: flex; align-items: center; gap: 8px; padding: 4px 12px; cursor: pointer; min-height: 28px;
+    transition: background-color 80ms var(--ease-out, ease-out);
   }
   .list li.sel { background: var(--accent-soft); }
   .kind {

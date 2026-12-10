@@ -1,5 +1,7 @@
 <script>
   import { onMount } from "svelte";
+  import { fly } from "svelte/transition";
+  import { cubicOut } from "svelte/easing";
   import { ask } from "@tauri-apps/plugin-dialog";
   import * as api from "./lib/api.js";
   import * as workspace from "./lib/workspace.svelte.js";
@@ -43,6 +45,9 @@
   let error = $state("");
   let pinyinDlg = $state("");
   let notice = $state("");
+
+  const motionDur = (ms) =>
+    typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? 0 : ms;
 
   // Messages appear as a toast over the window (the layout never moves) and
   // are kept in a list for the rest of the run. A toast stays visible until
@@ -1518,71 +1523,70 @@
   </div>
 </div>
 
-{#if (dailyShown && daily.item) || (showTasks && activeTasks.length) || showLog}
-  <div class="dock-popups">
-    {#if dailyShown && daily.item}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="daily" role="status" onmouseenter={() => (dailyHover = true)} onmouseleave={() => (dailyHover = false)}>
-        <div class="log-head">
-          <strong>每日一句</strong>
-          <span class="grow"></span>
-          <button class="link" onclick={openDailySource}>打开原文</button>
-          <button class="link" onclick={anotherDaily}>换一句</button>
-          <button class="link" onclick={() => (dailyShown = false)}>关闭</button>
-        </div>
-        <p class="sentence">{daily.item.sentence}</p>
-        <div class="src muted">
-          《{daily.item.title}》{daily.item.subtitle}{daily.item.lb ? ` · ${daily.item.lb}` : ""}
-        </div>
+<div class="dock-popups">
+  {#if dailyShown && daily.item}
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="daily" role="status" transition:fly={{ y: 10, duration: motionDur(170), easing: cubicOut }} onmouseenter={() => (dailyHover = true)} onmouseleave={() => (dailyHover = false)}>
+      <div class="log-head">
+        <strong>每日一句</strong>
+        <span class="grow"></span>
+        <button class="link" onclick={openDailySource}>打开原文</button>
+        <button class="link" onclick={anotherDaily}>换一句</button>
+        <button class="link" onclick={() => (dailyShown = false)}>关闭</button>
       </div>
-    {/if}
+      <p class="sentence">{daily.item.sentence}</p>
+      <div class="src muted">
+        《{daily.item.title}》{daily.item.subtitle}{daily.item.lb ? ` · ${daily.item.lb}` : ""}
+      </div>
+    </div>
+  {/if}
 
-    {#if showTasks && activeTasks.length}
-      <div class="task-pop" role="status" aria-label="后台任务进度">
-        <div class="log-head">
-          <strong>后台任务（{activeTasks.length}）</strong>
-          <span class="grow"></span>
-          <button class="link" onclick={() => { showTasks = false; tasksDismissed = true; }}>收起</button>
-        </div>
-        <div class="task-list">
-          {#each activeTasks as t (t.id)}
-            <div class="task-item">
-              <div class="task-row">
-                <span class="task-title">{t.title}</span>
-                <span class="muted task-meta">{t.pct != null ? `${t.pct}%（${t.detail}）` : t.detail}</span>
-              </div>
-              {#if t.pct != null}
-                <progress value={t.pct} max="100"></progress>
-              {:else if !t.queued}
-                <progress></progress>
-              {/if}
+  {#if showTasks && activeTasks.length}
+    <div class="task-pop" role="status" aria-label="后台任务进度" transition:fly={{ y: 10, duration: motionDur(170), easing: cubicOut }}>
+      <div class="log-head">
+        <strong>后台任务（{activeTasks.length}）</strong>
+        <span class="grow"></span>
+        <button class="link" onclick={() => { showTasks = false; tasksDismissed = true; }}>收起</button>
+      </div>
+      <div class="task-list">
+        {#each activeTasks as t (t.id)}
+          <div class="task-item">
+            <div class="task-row">
+              <span class="task-title">{t.title}</span>
+              <span class="muted task-meta">{t.pct != null ? `${t.pct}%（${t.detail}）` : t.detail}</span>
             </div>
-          {/each}
-        </div>
-      </div>
-    {/if}
-
-    {#if showLog}
-      <div class="log" role="dialog" aria-label="消息列表">
-        <div class="log-head">
-          <strong>消息</strong>
-          <span class="grow"></span>
-          <button class="link" onclick={() => { log = []; }}>清空</button>
-          <button class="link" onclick={() => (showLog = false)}>关闭</button>
-        </div>
-        {#each log as m (m.id)}
-          <div class="log-item" class:error={m.kind === "error"}><time>{m.time}</time> {m.text}</div>
-        {:else}
-          <p class="muted">还没有消息。</p>
+            {#if t.pct != null}
+              <progress value={t.pct} max="100"></progress>
+            {:else if !t.queued}
+              <progress></progress>
+            {/if}
+          </div>
         {/each}
       </div>
-    {/if}
-  </div>
-{/if}
+    </div>
+  {/if}
+
+  {#if showLog}
+    <div class="log" role="dialog" aria-label="消息列表" transition:fly={{ y: 10, duration: motionDur(170), easing: cubicOut }}>
+      <div class="log-head">
+        <strong>消息</strong>
+        <span class="grow"></span>
+        <button class="link" onclick={() => { log = []; }}>清空</button>
+        <button class="link" onclick={() => (showLog = false)}>关闭</button>
+      </div>
+      {#each log as m (m.id)}
+        <div class="log-item" class:error={m.kind === "error"}><time>{m.time}</time> {m.text}</div>
+      {:else}
+        <p class="muted">还没有消息。</p>
+      {/each}
+    </div>
+  {/if}
+</div>
 
 {#if toast}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="toast" class:error={toast.kind === "error"} role={toast.kind === "error" ? "alert" : "status"}
+    transition:fly={{ y: 12, duration: motionDur(170), easing: cubicOut }}
     onmouseenter={onToastEnter} onmouseleave={onToastLeave}>
     <div class="toast-body">
       <span>{toast.text}</span>
@@ -1819,17 +1823,22 @@
   .rail-nav-btn {
     display: inline-flex; align-items: center; justify-content: center; width: 46px; height: 30px;
     border: none; border-radius: 7px; background: transparent; color: var(--accent); padding: 0;
-    opacity: 0.55; transition: opacity 0.15s ease, background 0.15s ease;
+    opacity: 0.55; transition: opacity 0.15s ease, background 0.15s ease, transform 90ms var(--ease-out, ease-out);
   }
   .rail-nav-btn:hover { opacity: 1; background: var(--accent-soft); }
+  .rail-nav-btn:active:not(.off) { transform: scale(0.92); }
   .rail-nav-btn.off, .rail-nav-btn.off:hover { color: var(--muted); opacity: 0.22; cursor: default; background: transparent; }
   .rail-btn {
     position: relative; width: 46px; padding: 5px 2px 4px;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
     border: none; border-radius: 7px; background: transparent; color: var(--muted);
     font-size: 10.5px; line-height: 1.15; white-space: nowrap;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      transform 90ms var(--ease-out, ease-out);
   }
   .rail-btn:hover { background: var(--accent-soft); color: var(--accent); }
+  .rail-btn:active:not(:disabled) { transform: scale(0.94); }
   .rail-btn.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
   .rail-btn.ai-rail { color: var(--accent); }
   .rail-btn.ai-rail.on { background: var(--accent); color: var(--paper); }
@@ -1855,6 +1864,8 @@
   .rail-dot {
     position: absolute; top: 5px; right: 7px; width: 6px; height: 6px; border-radius: 50%;
     background: var(--muted); opacity: 0.45;
+    transition: background-color var(--dur-mid, 170ms) var(--ease-out, ease-out),
+      opacity var(--dur-mid, 170ms) var(--ease-out, ease-out);
   }
   .rail-dot.ok { background: var(--note); opacity: 1; }
   .rail-dot.warn { background: var(--accent); opacity: 0.85; }
@@ -1867,11 +1878,13 @@
   .splitter {
     flex: none; width: 5px; cursor: col-resize; background: var(--panel);
     border-right: 1px solid var(--line); touch-action: none;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
   .splitter:hover, .splitter.dragging, .splitter:focus-visible { background: var(--accent-soft); outline: none; }
   .import-mask {
     position: fixed; inset: 0; z-index: 960; background: rgba(0, 0, 0, 0.35);
     display: flex; align-items: center; justify-content: center;
+    animation: sl-fade-in var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
   .import-busy { width: min(380px, calc(100vw - 32px)); }
   .body:has(.splitter.dragging) { user-select: none; cursor: col-resize; }
@@ -1885,15 +1898,24 @@
   .icon {
     display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 24px;
     border: none; background: none; padding: 0; color: var(--accent); border-radius: 6px;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      opacity var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      transform 90ms var(--ease-out, ease-out);
   }
   .icon:hover { background: var(--accent-soft); }
+  .icon:active:not(.off):not(:disabled) { transform: scale(0.93); }
   .icon.off, .icon:disabled { color: var(--muted); opacity: 0.4; cursor: default; background: none; }
   .add-btn {
     display: inline-flex; align-items: center; gap: 3px; padding: 2px 8px;
     border: 1px solid var(--line); border-radius: 6px; background: var(--paper);
     color: var(--accent); font-size: 12px; line-height: 1.3; white-space: nowrap;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      border-color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      transform 90ms var(--ease-out, ease-out);
   }
   .add-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .add-btn:active:not(:disabled) { transform: scale(0.97); }
   .tree { flex: 1; overflow: auto; font-size: 15px; padding: 6px 8px; }
   .content { flex: 1; min-width: 0; min-height: 0; position: relative; }
   .ai-splitter { border-right: none; border-left: 1px solid var(--line); }

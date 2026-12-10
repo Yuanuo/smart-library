@@ -254,8 +254,13 @@
     height: 100%; overflow: auto; background: var(--bg); color: var(--ink);
     padding: 32px 28px 24px;
   }
+  @keyframes start-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
   .start-inner {
     max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px;
+    animation: start-in var(--dur-mid, 170ms) var(--ease-out, ease-out);
   }
   .hero {
     display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap;
@@ -282,8 +287,10 @@
     width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; align-items: baseline;
     text-align: left; border: none; background: transparent; border-radius: 6px; padding: 7px 8px;
     color: var(--ink); font-size: 13.5px;
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      transform var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
-  .recent-row:hover { background: var(--accent-soft); }
+  .recent-row:hover { background: var(--accent-soft); transform: translateX(2px); }
   .r-title { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
   .r-title-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .r-title-sub {
@@ -298,6 +305,14 @@
   .card {
     background: var(--paper); border: 1px solid var(--line); border-radius: 10px;
     padding: 16px 18px; display: flex; flex-direction: column; gap: 10px;
+    transition: transform var(--dur-mid, 170ms) var(--ease-out, ease-out),
+      box-shadow var(--dur-mid, 170ms) var(--ease-out, ease-out),
+      border-color var(--dur-fast, 120ms) var(--ease-out, ease-out);
+  }
+  .card:hover {
+    transform: translateY(-2px);
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.08);
   }
   .card.accent-card {
     border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
@@ -307,7 +322,9 @@
     display: inline-flex; align-items: center; justify-content: center;
     width: 30px; height: 30px; border-radius: 8px;
     background: var(--accent-soft); color: var(--accent); flex: none;
+    transition: transform var(--dur-mid, 170ms) var(--ease-out, ease-out);
   }
+  .card:hover .card-icon { transform: scale(1.06); }
   .card-head h2 { margin: 0; font-size: 15.5px; font-weight: 600; flex: 1; min-width: 0; }
   .badge {
     font-size: 11.5px; padding: 2px 8px; border-radius: 999px; white-space: nowrap;
@@ -345,6 +362,9 @@
     display: inline-flex; align-items: center; justify-content: center;
     font-size: 11px; font-weight: 600;
     background: var(--panel); color: var(--muted); border: 1px solid var(--line);
+    transition: background-color var(--dur-mid, 170ms) var(--ease-out, ease-out),
+      color var(--dur-mid, 170ms) var(--ease-out, ease-out),
+      border-color var(--dur-mid, 170ms) var(--ease-out, ease-out);
   }
   .steps li.done .check { background: var(--note); color: var(--paper); border-color: var(--note); }
   .step-text { flex: 1; min-width: 180px; }

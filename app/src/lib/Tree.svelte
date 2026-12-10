@@ -31,8 +31,8 @@
       <div class="row" class:current={current === key} class:active={active === key} class:row-current={active === key} class:marked={marked === key} class:picked={picked?.has(key)} data-key={key} data-rel={node.rel ?? undefined} data-isdir={node.rel != null && node.path == null ? "1" : undefined} style="padding-left: {depth * 14 + 4}px"
         role="presentation" oncontextmenu={(e) => oncontext?.(node, key, e)} onpointerdown={(e) => ondrag?.(node, key, e)}>
         {#if hasChildren}
-          <button class="twisty" onclick={() => ontoggle(key)} aria-label={open ? "收起" : "展开"}>
-            <Icon name={open ? "chevron-down" : "chevron-right"} size={14} />
+          <button class="twisty" class:open onclick={() => ontoggle(key)} aria-label={open ? "收起" : "展开"}>
+            <Icon name="chevron-right" size={14} />
           </button>
         {:else}
           <span class="gap"></span>
@@ -71,6 +71,7 @@
   .row {
     display: flex; align-items: center; gap: 3px; min-height: 30px; border-radius: 4px;
     border-bottom: 1px dashed var(--line);
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
   .kind { display: inline-flex; flex: none; color: #4f9de8; }
   .kind.file { color: #6aa7e8; }
@@ -88,6 +89,12 @@
     width: 22px; height: 22px; flex: none; border: none; background: none; padding: 0;
     color: var(--muted); display: inline-flex; align-items: center; justify-content: center;
     border-radius: 4px;
+  }
+  .twisty :global(svg) {
+    transition: transform var(--dur-fast, 120ms) var(--ease-out, ease-out);
+  }
+  .twisty.open :global(svg) {
+    transform: rotate(90deg);
   }
   .leaf, .folder {
     border: none; background: none; padding: 2px 4px; text-align: left;
@@ -113,6 +120,8 @@
     color: var(--hl);
     opacity: 0.78;
     cursor: pointer;
+    transition: opacity var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      background-color var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
   .issue-mark:hover {
     opacity: 1;

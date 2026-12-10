@@ -11,6 +11,9 @@
   --hl-bg: #fde3c8;
   --focus: #fff1a8;
   --note: #2f8f5b;
+  --dur-fast: 120ms;
+  --dur-mid: 170ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
   /* Interface: the platform's own UI face for Latin and its CJK sans next to
      it (Segoe UI + Microsoft YaHei, SF + PingFang, Cantarell + Noto Sans CJK).
      Small text in a hinted serif (SimSun) looks poor, so the chrome stays sans. */
@@ -105,9 +108,18 @@ button {
   background: var(--paper);
   border-radius: 6px;
   padding: 4px 12px;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
 }
 button:hover { border-color: var(--accent); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--paper); }
+button.primary:active:not(:disabled),
+.dialog-shell > .actions button:active:not(:disabled),
+.dialog-shell > form > .actions button:active:not(:disabled) {
+  transform: scale(0.975);
+}
 button.link {
   border: none;
   background: none;
@@ -119,6 +131,7 @@ input[type="text"], input[type="search"], select {
   background: var(--paper);
   border-radius: 6px;
   padding: 5px 8px;
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
 }
 input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -196,12 +209,14 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
   border-radius: 8px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
   color: var(--ink);
+  animation: sl-pop-in var(--dur-fast) var(--ease-out);
 }
 .dv-context-menu-item {
   height: auto;
   padding: 6px 12px;
   border-radius: 4px;
   font-size: 14px;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .dv-context-menu-item:hover { background: var(--accent-soft); }
 .dv-context-menu-separator { background: var(--line); margin: 4px 6px; }
@@ -215,6 +230,7 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
   color: var(--ink);
   font-size: 14px;
+  animation: sl-pop-in var(--dur-fast) var(--ease-out);
 }
 .dv-tabs-overflow-container .dv-tab,
 .dv-tabs-overflow-container .dv-tab:not(:last-child) {
@@ -224,6 +240,7 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
   border-radius: 4px;
   background: none;
   color: var(--ink);
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 .dv-tabs-overflow-container .dv-tab:hover { background: var(--accent-soft); }
 .dv-tabs-overflow-container .dv-tab.dv-active-tab { background: var(--accent-soft); color: var(--accent); }
@@ -274,17 +291,40 @@ body.move-blocked, body.move-blocked * { cursor: not-allowed !important; }
   padding: 3px 8px; line-height: 1; font-size: 13px;
   border: 1px solid var(--line); border-radius: 5px;
   background: var(--paper); color: var(--accent); cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform 90ms var(--ease-out);
 }
 .view-bar .tool-btn:hover,
 .view-bar .ai-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
+.view-bar .tool-btn:active:not(:disabled),
+.view-bar .ai-btn:active:not(:disabled) { transform: scale(0.97); }
 .view-bar .seg { display: inline-flex; }
 .view-bar .seg button { border-radius: 0; padding: 4px 10px; margin-left: -1px; }
 .view-bar .seg button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
 .view-bar .seg button:last-child { border-radius: 0 6px 6px 0; }
 .view-bar .seg button.on { background: var(--accent); border-color: var(--accent); color: var(--paper); }
 
+/* Shared motion keyframes for dialogs, backdrops, and popups. */
+@keyframes sl-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes sl-dialog-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes sl-pop-in {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: none; }
+}
+.backdrop {
+  animation: sl-fade-in var(--dur-fast) var(--ease-out);
+}
+
 /* Shared structure for title, scrollable content, and dialog actions. */
-.dialog-shell { display: flex; flex-direction: column; max-height: calc(100vh - 48px); overflow: hidden; background: var(--paper); border-radius: 10px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.25); outline: none; }
+.dialog-shell { display: flex; flex-direction: column; max-height: calc(100vh - 48px); overflow: hidden; background: var(--paper); border-radius: 10px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.25); outline: none; animation: sl-dialog-in var(--dur-mid) var(--ease-out); }
 .dialog-shell > .dialog-header,
 .dialog-shell > form > .dialog-header { flex: none; padding: 16px 22px 12px; border-bottom: 1px solid var(--line); }
 .dialog-shell > .dialog-header h2,
@@ -293,3 +333,12 @@ body.move-blocked, body.move-blocked * { cursor: not-allowed !important; }
 .dialog-shell > form > .dialog-content { min-height: 0; overflow-y: auto; padding: 14px 22px; overscroll-behavior: contain; }
 .dialog-shell > .actions,
 .dialog-shell > form > .actions { flex: none; display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin: 0; padding: 12px 22px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

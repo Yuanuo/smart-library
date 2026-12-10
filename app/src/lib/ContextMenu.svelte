@@ -137,17 +137,24 @@
 {/if}
 
 <style>
+  @keyframes sub-pop-in {
+    from { opacity: 0; transform: translateX(-4px); }
+    to { opacity: 1; transform: none; }
+  }
   .menu {
     position: fixed; z-index: 1000; min-width: 176px; max-width: min(340px, calc(100vw - 16px));
     max-height: calc(100vh - 16px); overflow-y: auto; padding: 4px;
     background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16); display: flex; flex-direction: column;
+    animation: sl-pop-in var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
-  .submenu { z-index: 1001; }
+  .submenu { z-index: 1001; animation: sub-pop-in var(--dur-fast, 120ms) var(--ease-out, ease-out); }
   button {
     flex-shrink: 0; border: none; background: none; text-align: left;
     padding: 5px 10px; border-radius: 5px; font-size: 13px; line-height: 1.35;
     display: flex; flex-direction: column; gap: 2px; color: var(--ink);
+    transition: background-color var(--dur-fast, 120ms) var(--ease-out, ease-out),
+      color var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
   button.has-sub { padding: 6px 10px; }
   button:hover:not([disabled]), button:focus-visible, button.sub-open { background: var(--accent-soft); outline: none; }
