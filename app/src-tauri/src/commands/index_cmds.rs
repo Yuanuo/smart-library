@@ -1633,8 +1633,10 @@ fn execute_index_build(app: &AppHandle, lib_id: &str, incremental: bool) {
             let mut issues = Vec::new();
             let build_res = (|| -> Result<smart_library_core::search::BuildStats, String> {
                 let stats = match &source {
-                    IndexSource::Zim(archive) => {
-                        let mut z = archive.lock().unwrap();
+                    IndexSource::Zim(_) => {
+                        // Open a dedicated lazy ZIM handle so full-text indexing never holds
+                        // the shared `state.zims` mutex and blocks reading/navigation.
+                        let mut z = smart_library_core::zim::Zim::open_lazy(Path::new(&lib_meta.source))?;
                         let jobs = z.article_jobs();
                         let total = jobs.len();
                         let docs = jobs.into_iter().map(|i| z.index_doc(i));

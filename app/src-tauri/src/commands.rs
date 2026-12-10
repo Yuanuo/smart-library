@@ -564,10 +564,15 @@ impl AppState {
             return None;
         }
         let stamp = self.zim_title_stamp(lib)?;
+        let mut stale = false;
         if let Some((old, s)) = self.zim_title_stores.read().unwrap().get(&lib.id) {
             if *old == stamp {
                 return Some(s.clone());
             }
+            stale = true;
+        }
+        if stale {
+            self.zim_title_stores.write().unwrap().remove(&lib.id);
         }
         let db_path = self.zim_titles_db_path(&lib.id);
         let store = smart_library_core::zim_titles::ZimTitleStore::open_if_valid(&db_path, &stamp)?;
@@ -588,10 +593,16 @@ impl AppState {
         let stamp = self
             .zim_title_stamp(lib)
             .ok_or_else(|| format!("无法读取 ZIM 版本：{}", lib.source))?;
+        let mut stale = false;
         if let Some((old, s)) = self.zim_title_stores.read().unwrap().get(&lib.id) {
             if *old == stamp {
                 return Ok(s.clone());
             }
+            stale = true;
+        }
+        if stale {
+            // Release the open SQLite handle before `build_from_zim` replaces `titles.db` on Windows.
+            self.zim_title_stores.write().unwrap().remove(&lib.id);
         }
         let db_path = self.zim_titles_db_path(&lib.id);
         let store = match smart_library_core::zim_titles::ZimTitleStore::open_if_valid(&db_path, &stamp) {
@@ -2191,6 +2202,7 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
     state.release_folder_lock(&canonical);
     state.checked_folder_indexes.lock().unwrap().remove(&canonical);
     state.zims.write().unwrap().remove(&canonical);
+    state.zim_title_stores.write().unwrap().remove(&canonical);
     state.notes.write().unwrap().remove(&canonical);
     let _ = state.history.remove_lib(&canonical);
     if own_lib {
@@ -2221,6 +2233,7 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
             // Never delete a bound source directory during unbind; only remove app-owned cache artifacts.
             let _ = std::fs::remove_dir_all(repo.join("index"));
             let _ = std::fs::remove_file(repo.join("titles.bin"));
+            let _ = std::fs::remove_file(repo.join("titles.db"));
             let _ = std::fs::remove_file(repo.join("zim.bin"));
             let _ = std::fs::remove_file(repo.join(smart_library_core::node_id::VIRTUAL_TREE_FILE));
         } else {
