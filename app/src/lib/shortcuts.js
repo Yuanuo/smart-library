@@ -3,31 +3,63 @@
 import { settings } from "./settings.svelte.js";
 import { IS_MAC } from "./platform.js";
 
+export const SHORTCUT_GROUPS = [
+  { id: "nav", label: "全局与导航" },
+  { id: "doc", label: "标签与当前文档" },
+  { id: "selection", label: "选中文字操作（阅读器 / 编辑器有选区时生效）" },
+];
+
 export const SHORTCUT_DEFS = [
-  { id: "quick", label: "标题快搜", defaultKey: "Ctrl+G", note: "也可双击 Shift" },
-  { id: "search", label: "全文搜索", defaultKey: "Ctrl+H" },
-  { id: "dict", label: "查词典", defaultKey: "Ctrl+K", note: "有选中文字时查这个词" },
-  { id: "recent", label: "最近访问", defaultKey: "Ctrl+E" },
-  { id: "marks", label: "收藏与标签", defaultKey: "Ctrl+B" },
-  { id: "settings", label: "打开设置", defaultKey: "Ctrl+," },
-  { id: "diary", label: "今日日记", defaultKey: "Ctrl+J" },
-  { id: "ai", label: "AI 助手", defaultKey: "F1" },
-  { id: "tag", label: "当前文档标签", defaultKey: "Ctrl+T", docOnly: true, inEditor: true },
-  { id: "bookmark", label: "当前文档书签", defaultKey: "Ctrl+D", docOnly: true, inEditor: true },
-  { id: "props", label: "当前文档属性", defaultKey: "Ctrl+P", docOnly: true, inEditor: true },
-  { id: "locate", label: "在目录树中定位", defaultKey: "Ctrl+L", docOnly: true, inEditor: true },
-  { id: "new", label: "新建笔记", defaultKey: "Ctrl+N", docOnly: true },
-  { id: "new-mindmap", label: "新建脑图", defaultKey: "Ctrl+Shift+2" },
-  { id: "new-whiteboard", label: "新建白板", defaultKey: "Ctrl+Shift+3" },
-  { id: "close", label: "关闭当前标签", defaultKey: "Ctrl+W", docOnly: true },
-  { id: "next-tab", label: "下一个标签", defaultKey: "Ctrl+Tab" },
-  { id: "prev-tab", label: "上一个标签", defaultKey: "Ctrl+Shift+Tab" },
-  { id: "nav-back", label: "上一个视图（后退）", defaultKey: "Ctrl+Shift+ArrowLeft" },
-  { id: "nav-forward", label: "下一个视图（前进）", defaultKey: "Ctrl+Shift+ArrowRight" },
-  { id: "script", label: "简体 / 原文切换", defaultKey: "Ctrl+Shift+S" },
-  { id: "rename", label: "重命名（目录树）", defaultKey: "F2", local: true },
-  { id: "save", label: "保存（笔记 / 脑图 / 白板）", defaultKey: "Ctrl+S", local: true },
-  { id: "preview", label: "预览切换（Markdown 编辑）", defaultKey: "Ctrl+Shift+P", local: true },
+  // 全局与导航
+  { id: "quick", group: "nav", label: "标题快搜", defaultKey: "Ctrl+G", note: "也可双击 Shift" },
+  { id: "search", group: "nav", label: "全文搜索", defaultKey: "Ctrl+H" },
+  { id: "dict", group: "nav", label: "查词典", defaultKey: "Ctrl+K", note: "有选中文字时查这个词" },
+  { id: "recent", group: "nav", label: "最近访问", defaultKey: "Ctrl+E" },
+  { id: "view-history", group: "nav", label: "访问历史", defaultKey: "" },
+  { id: "marks", group: "nav", label: "收藏与标签", defaultKey: "Ctrl+B" },
+  { id: "diary", group: "nav", label: "今日日记", defaultKey: "Ctrl+J" },
+  { id: "ai", group: "nav", label: "AI 助手", defaultKey: "F1" },
+  { id: "toggle-sidebar", group: "nav", label: "显示 / 隐藏左侧目录栏", defaultKey: "" },
+  { id: "toggle-theme", group: "nav", label: "切换浅色 / 深色主题", defaultKey: "" },
+  { id: "settings", group: "nav", label: "打开设置", defaultKey: "Ctrl+," },
+  { id: "new", group: "nav", label: "新建笔记", defaultKey: "Ctrl+N", docOnly: true },
+  { id: "new-mindmap", group: "nav", label: "新建脑图", defaultKey: "Ctrl+Shift+2" },
+  { id: "new-whiteboard", group: "nav", label: "新建白板", defaultKey: "Ctrl+Shift+3" },
+
+  // 标签与当前文档
+  { id: "close", group: "doc", label: "关闭当前标签", defaultKey: "Ctrl+W", docOnly: true },
+  { id: "next-tab", group: "doc", label: "下一个标签", defaultKey: "Ctrl+Tab" },
+  { id: "prev-tab", group: "doc", label: "上一个标签", defaultKey: "Ctrl+Shift+Tab" },
+  { id: "split-right", group: "doc", label: "当前标签向右分栏", defaultKey: "" },
+  { id: "split-below", group: "doc", label: "当前标签向下分栏", defaultKey: "" },
+  { id: "popout", group: "doc", label: "在新窗口打开当前标签", defaultKey: "", docOnly: true },
+  { id: "nav-back", group: "doc", label: "上一个视图（后退）", defaultKey: "Ctrl+Shift+ArrowLeft" },
+  { id: "nav-forward", group: "doc", label: "下一个视图（前进）", defaultKey: "Ctrl+Shift+ArrowRight" },
+  { id: "tag", group: "doc", label: "当前文档标签", defaultKey: "Ctrl+T", docOnly: true, inEditor: true },
+  { id: "bookmark", group: "doc", label: "当前文档书签", defaultKey: "Ctrl+D", docOnly: true, inEditor: true },
+  { id: "props", group: "doc", label: "当前文档属性", defaultKey: "Ctrl+P", docOnly: true, inEditor: true },
+  { id: "locate", group: "doc", label: "在目录树中定位", defaultKey: "Ctrl+L", docOnly: true, inEditor: true },
+  { id: "snapshot", group: "doc", label: "当前文档快照", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "find-in-page", group: "doc", label: "页内查找", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "script", group: "doc", label: "简体 / 原文切换", defaultKey: "Ctrl+Shift+S" },
+  { id: "font-up", group: "doc", label: "放大阅读字号", defaultKey: "" },
+  { id: "font-down", group: "doc", label: "缩小阅读字号", defaultKey: "" },
+  { id: "rename", group: "doc", label: "重命名（目录树）", defaultKey: "F2", local: true },
+  { id: "save", group: "doc", label: "保存（笔记 / 脑图 / 白板）", defaultKey: "Ctrl+S", local: true },
+  { id: "preview", group: "doc", label: "预览切换（Markdown 编辑）", defaultKey: "Ctrl+Shift+P", local: true },
+
+  // 选中文字操作（阅读器 / 编辑器选区作用域）
+  { id: "sel-note", group: "selection", scope: "selection", label: "加入笔记…", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-diary", group: "selection", scope: "selection", label: "追加到今日日记", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-note-last", group: "selection", scope: "selection", label: "追加到最近的笔记", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-clip", group: "selection", scope: "selection", label: "添加收藏…", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-pinyin", group: "selection", scope: "selection", label: "查看拼音 / 注音", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-phrase", group: "selection", scope: "selection", label: "全文精确匹配检索", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-book", group: "selection", scope: "selection", label: "篇内检索", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-parent", group: "selection", scope: "selection", label: "父目录检索", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-ai-send", group: "selection", scope: "selection", label: "发给 AI 助手", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-ai-append", group: "selection", scope: "selection", label: "追加到 AI 会话", defaultKey: "", docOnly: true, inEditor: true },
+  { id: "sel-ai-explain", group: "selection", scope: "selection", label: "AI 解释选中文字", defaultKey: "", docOnly: true, inEditor: true },
 ];
 
 const DEF_MAP = new Map(SHORTCUT_DEFS.map((d) => [d.id, d]));
@@ -160,13 +192,13 @@ function isTypingTarget(e) {
   return t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT";
 }
 
-/** The text selected in a reader (not in an input), else "". */
+/** The text selected in a reader or note editor (not in a plain input), else "". */
 export function readerSelection() {
   const s = window.getSelection();
   if (!s || s.isCollapsed || !s.rangeCount) return "";
   const n = s.anchorNode;
   const el = n?.nodeType === 1 ? n : n?.parentElement;
-  if (!el?.closest?.(".reader")) return "";
+  if (!el?.closest?.(".reader, .note-editor")) return "";
   return s.toString().trim();
 }
 
@@ -187,6 +219,7 @@ export function installShortcuts(fire) {
 
     for (const def of globalDefs) {
       if (typing && !(inNoteEditor && def.inEditor)) continue;
+      if (def.scope === "selection" && inNoteEditor && !readerSelection()) continue;
       const combo = getShortcut(def.id);
       if (!combo || !matchesCombo(e, combo)) continue;
       if (def.docOnly && e.target?.closest?.(ownKeys)) continue;

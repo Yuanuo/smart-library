@@ -73,7 +73,8 @@
       if (type === "tag" || type === "bookmark") return forward({ type, lb: lastLb, vol: { lib: p.lib, node_id: p.nodeId, path: p.path, book_id: p.bookId, title, author: "" } });
       if (type === "close") return win.close();
       if (type === "props" || type === "locate" || type === "next-tab" || type === "prev-tab" || type === "nav-back" || type === "nav-forward") return;
-      emit("popout-shortcut", { type, text: readerSelection().slice(0, 200) });
+      const sel = readerSelection();
+      emit("popout-shortcut", { type, text: type.startsWith("sel-") ? sel : sel.slice(0, 200) });
     });
     return () => {
       un1.then((f) => f());

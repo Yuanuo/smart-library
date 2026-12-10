@@ -5,7 +5,7 @@
   import * as api from "./api.js";
   import { ask, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import { settings, update, reset, UI_FONTS, READER_FONTS, WEIGHT_LEVELS, SELECT_LOOKUP_MODES, FACET_SOLO_SCOPES, DEFAULT_AI_PRESET, READER_CUSTOM_CSS_TEMPLATE, activeAiPreset, toBackendAiConfig } from "./settings.svelte.js";
-  import { SHORTCUT_DEFS, getShortcut, comboParts, eventToCombo, setShortcutRecording } from "./shortcuts.js";
+  import { SHORTCUT_GROUPS, SHORTCUT_DEFS, getShortcut, comboParts, eventToCombo, setShortcutRecording } from "./shortcuts.js";
   import { MOD_KEY } from "./platform.js";
   import DialogHeader from "./DialogHeader.svelte";
   import * as workspace from "./workspace.svelte.js";
@@ -1343,52 +1343,55 @@
         {:else if activeTab === "shortcuts"}
           <div class="sec-head">
             <h3>快捷键</h3>
-            <p class="muted">点击右侧按键即可录制新快捷键；按 Esc 取消录制。</p>
+            <p class="muted">点击右侧按键即可录制新快捷键；未默认绑定的功能也可自由指定按键。按 Esc 取消录制。</p>
           </div>
-          <div class="card shortcut-list">
-            {#each SHORTCUT_DEFS as d (d.id)}
-              {@const combo = getShortcut(d.id, settings.shortcuts)}
-              {@const parts = comboParts(combo)}
-              {@const isCustom = Object.prototype.hasOwnProperty.call(settings.shortcuts || {}, d.id)}
-              <div class="shortcut-row">
-                <div class="shortcut-meta">
-                  <span class="shortcut-label">{d.label}</span>
-                  {#if d.note}<span class="shortcut-note muted">{d.note}</span>{/if}
-                  {#if shortcutConflicts[d.id]}
-                    <span class="shortcut-conflict">与「{shortcutConflicts[d.id]}」冲突</span>
-                  {/if}
+          {#each SHORTCUT_GROUPS as g (g.id)}
+            <div class="shortcut-group-title">{g.label}</div>
+            <div class="card shortcut-list">
+              {#each SHORTCUT_DEFS.filter((d) => d.group === g.id) as d (d.id)}
+                {@const combo = getShortcut(d.id, settings.shortcuts)}
+                {@const parts = comboParts(combo)}
+                {@const isCustom = Object.prototype.hasOwnProperty.call(settings.shortcuts || {}, d.id)}
+                <div class="shortcut-row">
+                  <div class="shortcut-meta">
+                    <span class="shortcut-label">{d.label}</span>
+                    {#if d.note}<span class="shortcut-note muted">{d.note}</span>{/if}
+                    {#if shortcutConflicts[d.id]}
+                      <span class="shortcut-conflict">与「{shortcutConflicts[d.id]}」冲突</span>
+                    {/if}
+                  </div>
+                  <div class="shortcut-ctrl">
+                    {#if recordingId === d.id}
+                      <button type="button" class="shortcut-recording" bind:this={recorderEl}
+                        data-shortcut-recorder
+                        onkeydown={(e) => onRecorderKey(e, d.id)}
+                        onblur={stopRecording}>
+                        请按下快捷键… (Esc 取消)
+                      </button>
+                    {:else}
+                      <button type="button" class="shortcut-keys" onclick={() => startRecording(d.id)} title="点击修改快捷键">
+                        {#if parts.length}
+                          {#each parts as k, i (i)}
+                            <kbd class="kbd">{k}</kbd>
+                          {/each}
+                        {:else}
+                          <span class="shortcut-empty muted">未设置</span>
+                        {/if}
+                      </button>
+                      <div class="shortcut-ops">
+                        {#if combo}
+                          <button type="button" class="icon-op" onclick={() => setShortcutValue(d.id, "")} title="清空此快捷键" aria-label="清空此快捷键">×</button>
+                        {/if}
+                        {#if isCustom}
+                          <button type="button" class="icon-op" onclick={() => setShortcutValue(d.id, d.defaultKey)} title={d.defaultKey ? `恢复默认（${d.defaultKey}）` : "恢复默认（未设置）"} aria-label="恢复默认">↺</button>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
                 </div>
-                <div class="shortcut-ctrl">
-                  {#if recordingId === d.id}
-                    <button type="button" class="shortcut-recording" bind:this={recorderEl}
-                      data-shortcut-recorder
-                      onkeydown={(e) => onRecorderKey(e, d.id)}
-                      onblur={stopRecording}>
-                      请按下快捷键… (Esc 取消)
-                    </button>
-                  {:else}
-                    <button type="button" class="shortcut-keys" onclick={() => startRecording(d.id)} title="点击修改快捷键">
-                      {#if parts.length}
-                        {#each parts as k, i (i)}
-                          <kbd class="kbd">{k}</kbd>
-                        {/each}
-                      {:else}
-                        <span class="shortcut-empty muted">未设置</span>
-                      {/if}
-                    </button>
-                    <div class="shortcut-ops">
-                      {#if combo}
-                        <button type="button" class="icon-op" onclick={() => setShortcutValue(d.id, "")} title="清空此快捷键" aria-label="清空此快捷键">×</button>
-                      {/if}
-                      {#if isCustom}
-                        <button type="button" class="icon-op" onclick={() => setShortcutValue(d.id, d.defaultKey)} title="恢复默认（{d.defaultKey}）" aria-label="恢复默认">↺</button>
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
-              </div>
-            {/each}
-          </div>
+              {/each}
+            </div>
+          {/each}
           <div class="shortcut-foot">
             <button type="button" onclick={restoreDefaultShortcuts} disabled={!hasCustomShortcuts}>恢复默认快捷键</button>
           </div>
@@ -1593,6 +1596,8 @@
   .dict-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dict-badge { font-size: 11px; padding: 0 4px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); flex: none; }
   .dict-count { font-size: 12px; flex: none; }
+  .shortcut-group-title { font-size: 12.5px; font-weight: 600; color: var(--muted); margin: 12px 2px 6px; }
+  .shortcut-group-title:first-of-type { margin-top: 2px; }
   .shortcut-list { margin-bottom: 12px; }
   .shortcut-row {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;

@@ -1,12 +1,12 @@
 <script>
-  import { updateState as state, checkUpdates, downloadUpdate, installUpdate } from "./updater.svelte.js";
+  import { updateState as state, checkUpdates, downloadUpdate, installUpdate, dismissUpdate } from "./updater.svelte.js";
   const mb = (n) => (n / 1048576).toFixed(1);
 </script>
 
 {#if state.visible}
   <div class="backdrop" role="presentation">
     <div class="dialog dialog-shell" role="dialog" aria-modal="true" aria-label="软件更新" tabindex="-1"
-      onkeydown={(e) => { if (e.key === "Escape" && !["downloading", "installing"].includes(state.phase)) state.visible = false; }}>
+      onkeydown={(e) => { if (e.key === "Escape" && !["downloading", "installing"].includes(state.phase)) dismissUpdate(); }}>
       <header class="dialog-header"><h2>软件更新</h2></header>
       <div class="dialog-content">
         {#if state.phase === "checking"}<p>正在检查更新…</p>
@@ -20,8 +20,8 @@
         {:else}<p>更新失败，请重试。</p><p class="error">{state.error}</p>{/if}
       </div>
       <div class="actions">
-        {#if !["downloading", "installing"].includes(state.phase)}<button onclick={() => (state.visible = false)}>稍后</button>{/if}
-        {#if state.phase === "available"}<button class="primary" onclick={downloadUpdate}>下载更新</button>
+        {#if !["downloading", "installing"].includes(state.phase)}<button onclick={dismissUpdate}>稍后</button>{/if}
+        {#if state.phase === "available"}<button class="primary" onclick={() => downloadUpdate(false)}>下载更新</button>
         {:else if state.phase === "ready"}<button class="primary" onclick={installUpdate}>安装并重启</button>
         {:else if ["error", "download-error", "install-error"].includes(state.phase)}<button class="primary" onclick={() => checkUpdates(true)}>重新检查</button>{/if}
       </div>

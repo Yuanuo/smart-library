@@ -21,7 +21,7 @@
   import AboutDialog from "./lib/AboutDialog.svelte";
   import UpdateDialog from "./lib/UpdateDialog.svelte";
   import PinyinDialog from "./lib/PinyinDialog.svelte";
-  import { checkUpdates, updateState, hasPendingUpdate } from "./lib/updater.svelte.js";
+  import { checkUpdates, startPeriodicUpdateChecks, updateState, hasPendingUpdate } from "./lib/updater.svelte.js";
   import { installShortcuts, readerSelection, formatShortcut } from "./lib/shortcuts.js";
   import { localDate, localTime } from "./lib/diary.js";
   import { settings, update as updateSettings, activeAiPreset, isAiConfigured } from "./lib/settings.svelte.js";
@@ -229,13 +229,19 @@
    */
   function shortcut(type, text = "") {
     if (binding) return;
-    text = text.slice(0, 200);
-    if (type === "quick") text ? readerAction({ type: "quick", text }) : openQuickSearch();
-    else if (type === "search") text ? readerAction({ type: "search", text }) : openSearch();
-    else if (type === "dict") openDictWindow(text);
+    const query = text.slice(0, 200);
+    if (type === "quick") query ? readerAction({ type: "quick", text: query }) : openQuickSearch();
+    else if (type === "search") query ? readerAction({ type: "search", text: query }) : openSearch();
+    else if (type === "dict") openDictWindow(query);
     else if (type === "recent") openRecent();
+    else if (type === "view-history") viewHistoryBox = true;
     else if (type === "marks") openMarks();
     else if (type === "settings") openSettings("appearance");
+    else if (type === "toggle-sidebar") setSideOpen(!sideOpen);
+    else if (type === "toggle-theme") {
+      const dark = settings.theme === "dark" || (settings.theme === "auto" && window.matchMedia?.("(prefers-color-scheme: dark)").matches);
+      updateSettings({ theme: dark ? "light" : "dark" });
+    }
     else if (type === "ai") {
       if (!settings.aiOn) updateSettings({ aiOn: true });
       setAiOpen(!aiOpen);
@@ -247,10 +253,65 @@
     else if (type === "close") workspace.closeActive();
     else if (type === "next-tab") workspace.cycleTab(1);
     else if (type === "prev-tab") workspace.cycleTab(-1);
+    else if (type === "split-right") {
+      if (!workspace.splitActive("right")) notice = "当前分组至少需要两个标签页才能分栏。";
+    }
+    else if (type === "split-below") {
+      if (!workspace.splitActive("below")) notice = "当前分组至少需要两个标签页才能分栏。";
+    }
+    else if (type === "popout") {
+      if (!workspace.popOutActive()) notice = "当前标签不支持独立窗口打开。";
+    }
     else if (type === "nav-back") workspace.navigateHistory(-1);
     else if (type === "nav-forward") workspace.navigateHistory(1);
     else if (type === "script") updateSettings({ readerScript: settings.readerScript === "simp" ? "orig" : "simp" });
+    else if (type === "font-up") updateSettings({ readerSize: Math.min(72, (settings.readerSize || 19) + 1) });
+    else if (type === "font-down") updateSettings({ readerSize: Math.max(14, (settings.readerSize || 19) - 1) });
+    else if (type === "find-in-page") api.findInPage().catch(() => {});
+    else if (type.startsWith("sel-")) selectionShortcut(type, text);
     else docShortcut(type);
+  }
+
+  /** Shortcuts that operate on the current text selection in reader or editor. */
+  function selectionShortcut(type, text) {
+    if (!text) {
+      notice = "先选中一段文字。";
+      return;
+    }
+    const c = workspace.ws.current;
+    const libInfo = c ? libraries.find((l) => l.id === c.lib) : null;
+    const vol = c
+      ? { lib: c.lib, kind: libInfo?.kind, book_id: c.bookId ?? null, path: c.path, title: c.title, author: c.author ?? "" }
+      : {};
+    const lb = workspace.currentLine();
+    if (type === "sel-note") readerAction({ type: "note", text, vol, lb });
+    else if (type === "sel-diary") readerAction({ type: "diary", text, vol, lb });
+    else if (type === "sel-note-last") readerAction({ type: "note-last", text, vol, lb });
+    else if (type === "sel-clip") {
+      if (!c) { notice = "先打开一篇文档。"; return; }
+      markAction({ type: "clip", text, vol, lb });
+    }
+    else if (type === "sel-pinyin") readerAction({ type: "pinyin", text });
+    else if (type === "sel-phrase") readerAction({ type: "phrase", text: text.slice(0, 200), vol });
+    else if (type === "sel-book") {
+      if (!c) { notice = "先打开一篇文档。"; return; }
+      readerAction({ type: "book", text: text.slice(0, 200), vol });
+    }
+    else if (type === "sel-parent") {
+      if (!c) { notice = "先打开一篇文档。"; return; }
+      readerAction({ type: "parent", text: text.slice(0, 200), vol });
+    }
+    else if (type === "sel-ai-send" || type === "sel-ai-append" || type === "sel-ai-explain") {
+      if (!settings.aiOn) updateSettings({ aiOn: true });
+      handleAiRequest({
+        text,
+        title: vol.title || "",
+        lb,
+        append: type === "sel-ai-append",
+        autoSend: type === "sel-ai-explain",
+        prompt: type === "sel-ai-explain" ? "请用通俗准确的现代汉语解释以上引文，并说明其核心义理与背景。" : "",
+      });
+    }
   }
 
   /** The shortcuts about the document of the active tab. */
@@ -265,6 +326,9 @@
     else if (type === "bookmark") markAction({ type: "bookmark", vol, lb: workspace.currentLine() });
     else if (type === "locate") locate({ lib: c.lib, bookId: c.bookId ?? null, path: c.path });
     else if (type === "props") openPropsOf(c);
+    else if (type === "snapshot") {
+      if (!workspace.openActiveSnapshot()) notice = "当前文档不支持快照。";
+    }
   }
 
   let quickQuery = $state(null); // text to start the quick search with
@@ -910,7 +974,7 @@
     };
   });
   onMount(() => {
-    checkUpdates();
+    const stopUpdateChecks = startPeriodicUpdateChecks();
     refresh().then(() => {
       if (!st?.libraries.length) return;
       api.prepareTitles().catch(() => {});
@@ -1002,6 +1066,7 @@
       un2.then((f) => f());
       offClose.then((f) => f());
       window.removeEventListener("beforeunload", flush);
+      stopUpdateChecks();
       offKeys();
       offs.forEach((p) => p.then((f) => f()));
     };

@@ -907,8 +907,8 @@ function tabMenu({ panel, group }) {
     "separator",
   ];
   if (where === "grid" && group.panels.length > 1) {
-    items.push({ label: "向右分栏", action: () => split(panel, "right") });
-    items.push({ label: "向下分栏", action: () => split(panel, "below") });
+    items.push({ label: formatShortcut("split-right") ? `向右分栏（${formatShortcut("split-right")}）` : "向右分栏", action: () => split(panel, "right") });
+    items.push({ label: formatShortcut("split-below") ? `向下分栏（${formatShortcut("split-below")}）` : "向下分栏", action: () => split(panel, "below") });
   }
   if (where === "floating") {
     items.push({ label: "停靠回主区", action: () => dockBack(panel) });
@@ -1657,6 +1657,39 @@ export function refreshFolderTabs(lib) {
 /** Close the tab being read. */
 export function closeActive() {
   dv?.activePanel?.api.close();
+}
+
+/** Move the active tab into a new split group ("right" or "below"). */
+export function splitActive(direction) {
+  const panel = dv?.activePanel;
+  if (!panel) return false;
+  const group = panel.group;
+  if (!group || group.api.location.type !== "grid" || group.panels.length <= 1) return false;
+  split(panel, direction);
+  return true;
+}
+
+/** Pop the active tab out into its own window, when supported. */
+export function popOutActive() {
+  const panel = dv?.activePanel;
+  if (!panel) return false;
+  if (isSearchTab(panel.id)) { popOutSearch(panel.id); return true; }
+  if (isAiChatTab(panel.id)) { popOutAiChat(panel.id); return true; }
+  if (isFolderTab(panel.id) || panel.id === "search") return false;
+  popOut(panel);
+  return true;
+}
+
+let snapshotSeq = 0;
+
+/** Open the snapshot dialog for the currently active document tab, if writable. */
+export function openActiveSnapshot() {
+  const panel = dv?.activePanel;
+  if (!panel) return false;
+  const st = states[panel.id];
+  if (!st) return false;
+  st.snapshotSeq = ++snapshotSeq;
+  return true;
 }
 
 /** The next (1) or previous (-1) tab, round the list. */

@@ -2,6 +2,7 @@
   // A short note about the program: version (YY.MM.DD) and what it does,
   // in words a reader (not a developer) understands.
   import * as api from "./api.js";
+  import { updateState, hasPendingUpdate, openUpdateDialog, downloadUpdate, installUpdate } from "./updater.svelte.js";
 
   let { info, onclose, oncheckupdate } = $props();
 
@@ -9,6 +10,21 @@
 
   function openRepo() {
     api.openExternalUrl(REPO_URL).catch(() => {});
+  }
+
+  function handleUpdateAction() {
+    onclose();
+    openUpdateDialog();
+    if (updateState.phase === "available" || updateState.phase === "download-error") {
+      downloadUpdate(true);
+    } else if (updateState.phase === "ready" || updateState.phase === "install-error") {
+      installUpdate();
+    }
+  }
+
+  function viewUpdateNotes() {
+    onclose();
+    openUpdateDialog();
   }
 </script>
 
@@ -24,6 +40,29 @@
         <li><b>阅读</b>：接近纸书的排版，注释、词典、跨书链接都在手边。</li>
         <li><b>保管</b>：内容存放在你自己的电脑上，随时可以备份或删除。</li>
       </ul>
+      {#if hasPendingUpdate()}
+        <div class="update-banner">
+          <div class="update-info">
+            {#if updateState.phase === "downloading"}
+              <span>正在下载新版本 <strong>{updateState.version}</strong>…</span>
+            {:else if updateState.phase === "ready"}
+              <span>新版本 <strong>{updateState.version}</strong> 已就绪</span>
+            {:else}
+              <span>检测到新版本 <strong>{updateState.version}</strong></span>
+            {/if}
+          </div>
+          <div class="update-ops">
+            {#if updateState.phase === "available" && updateState.notes}
+              <button type="button" class="link" onclick={viewUpdateNotes}>更新说明</button>
+            {/if}
+            <button type="button" class="primary" onclick={handleUpdateAction}>
+              {#if updateState.phase === "downloading"}查看进度
+              {:else if updateState.phase === "ready" || updateState.phase === "install-error"}安装并重启
+              {:else}下载并安装{/if}
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
     <div class="actions">
       <button type="button" class="repo-btn" onclick={openRepo} title={REPO_URL}>
@@ -50,6 +89,14 @@
   .points { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
   .points li { line-height: 1.7; padding-left: 2px; }
   .points b { color: var(--accent); font-weight: 600; margin-right: 2px; }
+  .update-banner {
+    margin-top: 14px; padding: 10px 12px; border-radius: 8px;
+    background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line));
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    font-size: 13.5px;
+  }
+  .update-info strong { color: var(--accent); }
+  .update-ops { display: flex; align-items: center; gap: 10px; }
   .actions { display: flex; align-items: center; gap: 8px; }
   .repo-btn { display: inline-flex; align-items: center; gap: 6px; }
   .grow { flex: 1; }
