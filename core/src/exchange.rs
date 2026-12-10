@@ -477,7 +477,7 @@ impl PackageWriter {
         })
     }
 
-    fn check_write_limits(&mut self, name: &str, len: u64) -> Result<(), String> {
+    fn peek_write_limits(&self, name: &str, len: u64) -> Result<(), String> {
         if len > self.max_entry_bytes {
             return Err(format!(
                 "条目 {} 超过单文件大小上限（{} MB），无法生成可导入的数据包",
@@ -492,7 +492,12 @@ impl PackageWriter {
                 self.max_package_bytes / (1024 * 1024 * 1024)
             ));
         }
-        self.total_bytes = next;
+        Ok(())
+    }
+
+    fn check_write_limits(&mut self, name: &str, len: u64) -> Result<(), String> {
+        self.peek_write_limits(name, len)?;
+        self.total_bytes = self.total_bytes.saturating_add(len);
         Ok(())
     }
 
@@ -898,9 +903,11 @@ pub fn import_into_with_meta(
     props: &mut dyn FnMut(i64, &Dims),
     aliases: &mut dyn FnMut(i64, &[String]),
 ) -> Result<usize, String> {
+    let mut total_bytes: u64 = 0;
     for name in pkg.names() {
         if let Some(file) = name.strip_prefix("attachments/").filter(|f| crate::attach::is_name(f)) {
             let bytes = pkg.read_bytes(&name)?;
+            track_import_bytes(&mut total_bytes, bytes.len())?;
             attach(file, bytes)?;
         }
     }
@@ -923,6 +930,7 @@ pub fn import_into_with_meta(
             parent,
             &nodes,
             &mut n,
+            &mut total_bytes,
             attach,
             props,
             aliases,
@@ -968,6 +976,17 @@ pub fn props_of(node: &Value) -> Dims {
     crate::props::clean(&out)
 }
 
+fn track_import_bytes(total: &mut u64, added: usize) -> Result<(), String> {
+    *total = total.saturating_add(added as u64);
+    if *total > MAX_PACKAGE_BYTES {
+        return Err(format!(
+            "数据包解压后超过大小上限（{} GB）",
+            MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_nodes(
     store: &NotesStore,
@@ -975,6 +994,7 @@ fn import_nodes(
     parent: Option<i64>,
     nodes: &[Value],
     n: &mut usize,
+    total_bytes: &mut u64,
     attach: &mut AttachFn<'_>,
     props: &mut dyn FnMut(i64, &Dims),
     aliases: &mut dyn FnMut(i64, &[String]),
@@ -985,36 +1005,49 @@ fn import_nodes(
         let title = node["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("（无标题）");
         let mut own = props_of(node);
         let mut legacy_map: Option<String> = None;
-        let mut content = match (node["legacy"].as_str(), node["file"].as_str()) {
-            (Some("html"), Some(f)) => {
-                let html = String::from_utf8_lossy(&pkg.read_bytes(f)?).into_owned();
-                let (md, pictures, metas) = convert(&html, true);
-                for (name, bytes) in pictures {
-                    attach(&name, bytes)?;
-                }
-                for (dim, value) in legacy_dims(&metas) {
-                    own.entry(dim).or_default().push(value);
-                }
-                md
-            }
-            (Some("kmind"), Some(f)) => {
-                let text = String::from_utf8_lossy(&pkg.read_bytes(f)?).into_owned();
-                match kmind_to_mindmap(&text) {
-                    Ok((data, pictures, metas)) => {
-                        for (name, bytes) in pictures {
-                            attach(&name, bytes)?;
-                        }
-                        for (dim, value) in legacy_dims(&metas) {
-                            own.entry(dim).or_default().push(value);
-                        }
-                        legacy_map = Some(data);
-                        String::new()
+        let has_structured = node["mindmap"].is_string() || node["whiteboard"].is_string();
+        let mut content = if has_structured {
+            String::new()
+        } else {
+            match (node["legacy"].as_str(), node["file"].as_str()) {
+                (Some("html"), Some(f)) => {
+                    let raw = pkg.read_bytes(f)?;
+                    track_import_bytes(total_bytes, raw.len())?;
+                    let html = String::from_utf8_lossy(&raw).into_owned();
+                    let (md, pictures, metas) = convert(&html, true);
+                    for (name, bytes) in pictures {
+                        attach(&name, bytes)?;
                     }
-                    Err(e) => format!("（这个脑图文件读不了：{}）", e),
+                    for (dim, value) in legacy_dims(&metas) {
+                        own.entry(dim).or_default().push(value);
+                    }
+                    md
                 }
+                (Some("kmind"), Some(f)) => {
+                    let raw = pkg.read_bytes(f)?;
+                    track_import_bytes(total_bytes, raw.len())?;
+                    let text = String::from_utf8_lossy(&raw).into_owned();
+                    match kmind_to_mindmap(&text) {
+                        Ok((data, pictures, metas)) => {
+                            for (name, bytes) in pictures {
+                                attach(&name, bytes)?;
+                            }
+                            for (dim, value) in legacy_dims(&metas) {
+                                own.entry(dim).or_default().push(value);
+                            }
+                            legacy_map = Some(data);
+                            String::new()
+                        }
+                        Err(e) => format!("（这个脑图文件读不了：{}）", e),
+                    }
+                }
+                (_, Some(f)) => {
+                    let text = pkg.read_text(f)?;
+                    track_import_bytes(total_bytes, text.len())?;
+                    text
+                }
+                _ => String::new(),
             }
-            (_, Some(f)) => pkg.read_text(f)?,
-            _ => String::new(),
         };
         // the heading with the title that the export put first is the note's title
         let first = format!("# {}", title);
@@ -1026,8 +1059,16 @@ fn import_nodes(
         // a mind map comes with its data (the Markdown file is only its outline)
         let id = match (node["mindmap"].as_str(), node["whiteboard"].as_str()) {
             _ if legacy_map.is_some() => store.create_typed(parent, title, legacy_map.as_deref().unwrap_or(""), crate::mindmap::TYPE)?,
-            (Some(f), _) => store.create_typed(parent, title, &pkg.read_text(f)?, crate::mindmap::TYPE)?,
-            (_, Some(f)) => store.create_typed(parent, title, &pkg.read_text(f)?, crate::whiteboard::TYPE)?,
+            (Some(f), _) => {
+                let text = pkg.read_text(f)?;
+                track_import_bytes(total_bytes, text.len())?;
+                store.create_typed(parent, title, &text, crate::mindmap::TYPE)?
+            }
+            (_, Some(f)) => {
+                let text = pkg.read_text(f)?;
+                track_import_bytes(total_bytes, text.len())?;
+                store.create_typed(parent, title, &text, crate::whiteboard::TYPE)?
+            }
             _ => store.create(parent, title, &content)?,
         };
         *n += 1;
@@ -1056,6 +1097,7 @@ fn import_nodes(
             Some(id),
             &children,
             n,
+            total_bytes,
             attach,
             props,
             aliases,
@@ -1312,6 +1354,10 @@ pub fn export_folder_dir(
     for (idx, (abs, src_rel, dst_rel)) in entries.iter().enumerate() {
         let name = dst_rel.rsplit('/').next().unwrap_or(dst_rel);
         let zip_path = format!("data/{}", dst_rel);
+        let disk_len = std::fs::metadata(abs)
+            .map_err(|e| format!("{}: {}", src_rel, e))?
+            .len();
+        w.peek_write_limits(&zip_path, disk_len)?;
         match crate::folder::EditKind::of(name) {
             Some(crate::folder::EditKind::Markdown) => {
                 let raw = std::fs::read(abs).map_err(|e| format!("{}: {}", src_rel, e))?;
@@ -1369,11 +1415,14 @@ pub fn export_folder_dir(
             .or_else(|| crate::attach::path_of(&attach_root, att).filter(|p| p.is_file()))
             .or_else(|| folder.find_picture(att));
         if let Some(p) = disk {
-            if let Ok(bytes) = std::fs::read(p) {
+            if let Ok(meta) = std::fs::metadata(&p) {
                 let shard = crate::attach::shard_of(att).unwrap_or_default();
                 let zip_path = format!("data/{}/attachments/{}{}", crate::folder::SIDECAR_DIR, shard, att);
-                w.add_file(&zip_path, &bytes)?;
-                files += 1;
+                w.peek_write_limits(&zip_path, meta.len())?;
+                if let Ok(bytes) = std::fs::read(&p) {
+                    w.add_file(&zip_path, &bytes)?;
+                    files += 1;
+                }
             }
         }
     }
@@ -1428,7 +1477,12 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
             if clean_rel.is_empty() {
                 continue;
             }
-            if clean_rel.starts_with('/') || clean_rel.contains('\\') || clean_rel.split('/').any(|s| s == ".." || s.contains(':')) {
+            if clean_rel.starts_with('/')
+                || clean_rel.contains('\\')
+                || clean_rel
+                    .split('/')
+                    .any(|s| s == ".." || s.contains(':') || is_forbidden_dir_segment(s))
+            {
                 return Err(format!("数据包里有不安全的路径：{}", rel));
             }
             let target = clean_rel.split('/').filter(|s| !s.is_empty()).fold(dest.to_path_buf(), |p, s| p.join(s));
@@ -1460,7 +1514,7 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
+                    let _ = crate::git_package::remove_dir_all_force(&p);
                 } else {
                     let _ = std::fs::remove_file(&p);
                 }
@@ -1468,6 +1522,19 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
         }
     }
     res
+}
+
+fn is_forbidden_dir_segment(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    if trimmed == ".git" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("git~") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Import a `.smartdir` package into an internal notes library (SQLite).
@@ -2002,5 +2069,33 @@ mod real {
             rewritten.contains("smartlib://open?lib=src&node=999"),
             "unexported note link outside id_map must keep original lib=src: {rewritten}"
         );
+    }
+
+    #[test]
+    fn extract_dir_package_rejects_git_directory_injection() {
+        let base = std::env::temp_dir().join(format!(
+            "smart-library-smartdir-git-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        for bad_entry in ["data/.git/config", "data/.git./config", "data/sub/GIT~1/config"] {
+            let pkg_path = base.join("evil.smartdir");
+            let dest = base.join("out");
+            let _ = std::fs::remove_dir_all(&dest);
+            std::fs::create_dir_all(&dest).unwrap();
+            let mut w = PackageWriter::create(&pkg_path).unwrap();
+            w.add_file(bad_entry, b"[core]\n\tfsmonitor = calc\n").unwrap();
+            w.finish(&serde_json::json!({
+                "format": "smart-library-dir",
+                "version": 1,
+                "title": "Evil",
+            }))
+            .unwrap();
+            let mut pkg = Package::open(&pkg_path).unwrap();
+            let err = extract_dir_package(&mut pkg, &dest).unwrap_err();
+            assert!(err.contains("不安全的路径"), "expected rejection for {bad_entry}, got {err}");
+            assert!(!dest.join(".git").exists());
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
