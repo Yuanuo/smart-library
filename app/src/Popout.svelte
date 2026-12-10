@@ -6,6 +6,7 @@
   import { onMount } from "svelte";
   import { emit } from "@tauri-apps/api/event";
   import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+  import * as api from "./lib/api.js";
   import ReaderPanel from "./lib/ReaderPanel.svelte";
   import PinyinDialog from "./lib/PinyinDialog.svelte";
   import { installShortcuts, readerSelection } from "./lib/shortcuts.js";
