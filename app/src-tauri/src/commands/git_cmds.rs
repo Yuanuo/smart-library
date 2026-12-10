@@ -700,17 +700,17 @@ impl CommittedDest {
     fn rollback(&self) {
         match self {
             Self::CreatedDir(p) => {
-                let _ = std::fs::remove_dir_all(p);
+                let _ = smart_library_core::git_package::remove_dir_all_force(p);
             }
             Self::ReplacedEmptyDir(p) => {
-                let _ = std::fs::remove_dir_all(p);
+                let _ = smart_library_core::git_package::remove_dir_all_force(p);
                 let _ = std::fs::create_dir(p);
             }
             Self::MovedEntries { dir, entries } => {
                 for name in entries {
                     let p = dir.join(name);
                     if p.is_dir() {
-                        let _ = std::fs::remove_dir_all(&p);
+                        let _ = smart_library_core::git_package::remove_dir_all_force(&p);
                     } else {
                         let _ = std::fs::remove_file(&p);
                     }
@@ -723,7 +723,7 @@ impl CommittedDest {
 impl Drop for StagingDir {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = smart_library_core::git_package::remove_dir_all_force(&self.path);
         }
     }
 }
@@ -1537,10 +1537,11 @@ fn pull_remote_repo(git_bin: &str, source: &str) -> Result<bool, String> {
 #[tauri::command]
 pub async fn git_pull_library(id: String, state: State<'_, AppState>) -> Result<GitPullResult, String> {
     let lib = state.library(&id)?;
+    let lib_id = lib.id.clone();
     if lib.kind != "folder" || lib.remote.is_empty() {
         return Err("这不是远程 Git 知识库".into());
     }
-    if state.building.lock().unwrap().contains(&id) {
+    if state.building.lock().unwrap().contains(&lib_id) {
         return Err("正在建立这个知识库的索引，请稍后再更新".into());
     }
     let config_dir = state.config_dir.clone();
@@ -1554,10 +1555,10 @@ pub async fn git_pull_library(id: String, state: State<'_, AppState>) -> Result<
     .map_err(|e| e.to_string())??;
 
     if updated {
-        state.folders.write().unwrap().remove(&id);
-        state.titles.write().unwrap().remove(&id);
+        state.folders.write().unwrap().remove(&lib_id);
+        state.titles.write().unwrap().remove(&lib_id);
     }
-    let sync = state.sync_folder_library_identity(&id)?;
+    let sync = state.sync_folder_library_identity(&lib_id)?;
     let display_title = sync.new_title;
     Ok(GitPullResult {
         updated,
@@ -1843,7 +1844,8 @@ fn pull_local_repo(git_bin: &str, source: &str) -> Result<bool, String> {
 #[tauri::command]
 pub async fn git_local_pull(id: String, state: State<'_, AppState>) -> Result<GitPullResult, String> {
     let lib = require_local_git_lib(&state, &id, true)?;
-    if state.building.lock().unwrap().contains(&id) {
+    let lib_id = lib.id.clone();
+    if state.building.lock().unwrap().contains(&lib_id) {
         return Err("正在建立这个知识库的索引，请稍后再拉取".into());
     }
     let config_dir = state.config_dir.clone();
@@ -1857,10 +1859,10 @@ pub async fn git_local_pull(id: String, state: State<'_, AppState>) -> Result<Gi
     .map_err(|e| e.to_string())??;
 
     if updated {
-        state.folders.write().unwrap().remove(&id);
-        state.titles.write().unwrap().remove(&id);
+        state.folders.write().unwrap().remove(&lib_id);
+        state.titles.write().unwrap().remove(&lib_id);
     }
-    let sync = state.sync_folder_library_identity(&id)?;
+    let sync = state.sync_folder_library_identity(&lib_id)?;
     let display_title = sync.new_title;
     Ok(GitPullResult {
         updated,

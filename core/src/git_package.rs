@@ -849,16 +849,43 @@ pub fn extract(
             for top in created_top {
                 let p = dest.join(top);
                 if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
+                    let _ = remove_dir_all_force(&p);
                 } else {
                     let _ = fs::remove_file(&p);
                 }
             }
         } else {
-            let _ = fs::remove_dir_all(dest);
+            let _ = remove_dir_all_force(dest);
         }
     }
     result
+}
+
+/// Remove a directory tree, clearing Windows `READONLY` attributes (such as
+/// Git `.git/objects/pack/*.pack` / `*.idx` files) without following symlinks.
+pub fn remove_dir_all_force(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    clear_readonly_recursive(path);
+    fs::remove_dir_all(path)
+}
+
+#[cfg(windows)]
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1269,5 +1296,20 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn remove_dir_all_force_deletes_readonly_git_packfiles() {
+        let d = temp_dir("readonly_pack");
+        let pack_dir = d.join(".git").join("objects").join("pack");
+        fs::create_dir_all(&pack_dir).unwrap();
+        let pack = pack_dir.join("pack-test.pack");
+        fs::write(&pack, b"PACK").unwrap();
+        let mut perms = fs::metadata(&pack).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&pack, perms).unwrap();
+
+        remove_dir_all_force(&d).unwrap();
+        assert!(!d.exists());
     }
 }

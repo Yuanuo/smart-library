@@ -2242,7 +2242,8 @@ pub async fn unbind_library(id: String, delete_local: Option<bool>, state: State
     }
     if let Some(local_dir) = remote_dir {
         if local_dir.is_dir() {
-            std::fs::remove_dir_all(&local_dir).map_err(|e| format!("已解除绑定，但删除本地数据失败：{}", e))?;
+            smart_library_core::git_package::remove_dir_all_force(&local_dir)
+                .map_err(|e| format!("已解除绑定，但删除本地数据失败：{}", e))?;
         }
     }
     Ok(status_of(&state))
