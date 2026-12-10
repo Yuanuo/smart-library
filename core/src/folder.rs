@@ -1299,9 +1299,11 @@ impl FolderLibrary {
         preferred: Option<&std::collections::HashMap<String, String>>,
         dry_run: bool,
     ) -> Result<NodeIdReport, String> {
-        let mut report = NodeIdReport::default();
-        report.dirs = dirs.len();
-        report.failed = failed;
+        let mut report = NodeIdReport {
+            dirs: dirs.len(),
+            failed,
+            ..Default::default()
+        };
 
         // 1. every ID already in use: stored in the live tree, the trash, or
         //    inside folders that are in the trash

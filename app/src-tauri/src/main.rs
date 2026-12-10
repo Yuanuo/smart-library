@@ -89,14 +89,13 @@ fn main() {
             };
             let _ = std::fs::create_dir_all(&data_dir);
             let data_lock = smart_library_core::instance_lock::acquire_path_lock("data", &data_dir, "数据目录")
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                .map_err(std::io::Error::other)?;
             if let Err(e) = smart_library_core::backup::apply_pending_restore(&config_dir, &data_dir) {
                 eprintln!("failed to apply pending restore: {e}");
                 if smart_library_core::backup::is_rollback_failed_error(&e) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::Other,
-                        format!("还原失败且自动回滚未完成，已中止启动以避免加载混合版本数据：{e}"),
-                    )
+                    return Err(std::io::Error::other(format!(
+                        "还原失败且自动回滚未完成，已中止启动以避免加载混合版本数据：{e}"
+                    ))
                     .into());
                 }
                 smart_library_core::backup::disarm_failed_restore(&data_dir, &e);

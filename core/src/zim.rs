@@ -355,7 +355,7 @@ impl Zim {
             read_at(&mut file, head.paths_pos + (i as u64) * 8, &mut ptr_buf[..byte_len])?;
             for (k, chunk) in ptr_buf[..byte_len].as_chunks::<8>().0.iter().enumerate() {
                 let idx = i + k;
-                if idx % 4096 == 0 && !progress(idx, head.count) {
+                if idx.is_multiple_of(4096) && !progress(idx, head.count) {
                     return Err("已取消".into());
                 }
                 let pos = u64::from_le_bytes(*chunk);

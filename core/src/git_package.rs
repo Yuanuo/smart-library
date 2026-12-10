@@ -879,6 +879,8 @@ fn clear_readonly_recursive(path: &Path) {
     }
     let mut perms = meta.permissions();
     if perms.readonly() {
+        // Windows-only helper (`#[cfg(windows)]`) clearing the DOS read-only attribute before deletion.
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
     }

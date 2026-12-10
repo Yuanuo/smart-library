@@ -1607,6 +1607,7 @@ pub fn import_dir_into_notes_with_meta(
     }
     walk_attachments(&tmp.join(crate::folder::SIDECAR_DIR).join("attachments"), attach, 0)?;
 
+    #[allow(clippy::too_many_arguments)]
     fn import_folder_children(
         folder: &crate::folder::FolderLibrary,
         rel: &str,

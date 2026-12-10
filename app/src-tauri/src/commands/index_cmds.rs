@@ -516,11 +516,12 @@ impl AppState {
                     if indexed.is_none() && paths.is_empty() && pending_meta.is_none() {
                         return Ok(()); // no baseline to compare; startup/manual check handles this
                     }
-                    if indexed.is_none() && (pending_meta.is_some() || paths.len() > INCREMENTAL_INDEX_MAX_CHANGES) {
-                        if app.is_some() {
-                            needs_bg_rebuild = true;
-                            return Ok(());
-                        }
+                    if indexed.is_none()
+                        && (pending_meta.is_some() || paths.len() > INCREMENTAL_INDEX_MAX_CHANGES)
+                        && app.is_some()
+                    {
+                        needs_bg_rebuild = true;
+                        return Ok(());
                     }
                     let overlay = index_overlay(self, l)?;
                     let all = f.files();
