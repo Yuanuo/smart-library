@@ -267,22 +267,65 @@ impl ZimTitleStore {
         let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut hits: Vec<(Rank, i64, String, String)> = Vec::new();
 
-        // 1. Fast B-tree prefix scan on `folded` for the first keyword.
-        let prefix_cap = (limit.max(50) * 8) as i64;
-        if let Some(upper) = next_prefix(first) {
-            if let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT id, path, title, folded FROM titles WHERE folded >= ?1 AND folded < ?2 LIMIT ?3",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![first, upper, prefix_cap], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                }) {
-                    for (id, path, title, folded) in rows.flatten() {
-                        if rest.iter().all(|w| folded.contains(w.as_str())) {
+        // Build a parameterized SQL predicate applying ALL keywords before any LIMIT
+        // so multi-word queries never miss matches regardless of keyword order, and
+        // count the exact total match count across the entire table.
+        let mut all_cond_parts: Vec<String> = Vec::with_capacity(words.len());
+        for idx in 0..words.len() {
+            all_cond_parts.push(format!("instr(folded, ?{}) > 0", idx + 1));
+        }
+        let all_cond = all_cond_parts.join(" AND ");
+        let word_params: Vec<&dyn rusqlite::ToSql> =
+            words.iter().map(|w| w as &dyn rusqlite::ToSql).collect();
+
+        let count_sql = format!("SELECT COUNT(*) FROM titles WHERE {all_cond}");
+        let db_total: usize = conn
+            .prepare(&count_sql)
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_row(word_params.as_slice(), |r| r.get::<_, i64>(0))
+                    .ok()
+            })
+            .unwrap_or(0)
+            .max(0) as usize;
+
+        if db_total > 0 && limit > 0 {
+            let upper = next_prefix(first);
+
+            // 1. Fast B-tree prefix scan on `folded` for the first keyword, with ALL
+            // remaining keywords filtered inside SQL before LIMIT.
+            if let Some(ref upper) = upper {
+                let mut cond = String::from("folded >= ?1 AND folded < ?2");
+                for i in 0..rest.len() {
+                    cond.push_str(&format!(" AND instr(folded, ?{}) > 0", i + 3));
+                }
+                let limit_idx = rest.len() + 3;
+                let order_sql = if rest.is_empty() {
+                    "CASE WHEN folded = ?1 THEN 0 ELSE 1 END, length(folded), id"
+                } else {
+                    "length(folded), id"
+                };
+                let sql = format!(
+                    "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY {order_sql} LIMIT ?{limit_idx}"
+                );
+                let lim_i64 = limit as i64;
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(rest.len() + 3);
+                params_vec.push(first);
+                params_vec.push(upper);
+                for w in rest {
+                    params_vec.push(w);
+                }
+                params_vec.push(&lim_i64);
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map(params_vec.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    }) {
+                        for (id, path, title, folded) in rows.flatten() {
                             seen_ids.insert(id);
                             let inexact = u8::from(!(rest.is_empty() && folded == *first));
                             let rank = Rank {
@@ -297,27 +340,43 @@ impl ZimTitleStore {
                     }
                 }
             }
-        }
 
-        // 2. If prefix matches are fewer than `limit`, fall back to a bounded substring scan.
-        if hits.len() < limit {
-            let need = ((limit - hits.len()).max(50) * 4) as i64;
-            if let Ok(mut stmt) = conn.prepare_cached(
-                "SELECT id, path, title, folded FROM titles WHERE instr(folded, ?1) > 0 LIMIT ?2",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![first, need], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                }) {
-                    for (id, path, title, folded) in rows.flatten() {
-                        if seen_ids.contains(&id) {
-                            continue;
-                        }
-                        if rest.iter().all(|w| folded.contains(w.as_str())) {
+            // 2. If prefix matches are fewer than `limit`, fetch remaining non-prefix matches
+            // with ALL keywords applied inside SQL before LIMIT.
+            if hits.len() < limit {
+                let need = (limit - hits.len()) as i64;
+                let (cond, limit_idx) = if upper.is_some() {
+                    (
+                        format!("{all_cond} AND NOT (folded >= ?1 AND folded < ?{})", words.len() + 1),
+                        words.len() + 2,
+                    )
+                } else {
+                    (all_cond.clone(), words.len() + 1)
+                };
+                let sql = format!(
+                    "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY length(folded), id LIMIT ?{limit_idx}"
+                );
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(words.len() + 2);
+                for w in words {
+                    params_vec.push(w);
+                }
+                if let Some(ref u) = upper {
+                    params_vec.push(u);
+                }
+                params_vec.push(&need);
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map(params_vec.as_slice(), |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    }) {
+                        for (id, path, title, folded) in rows.flatten() {
+                            if seen_ids.contains(&id) {
+                                continue;
+                            }
                             seen_ids.insert(id);
                             let tier = u8::from(!folded.starts_with(first.as_str()));
                             let inexact = u8::from(!(rest.is_empty() && folded == *first));
@@ -336,8 +395,13 @@ impl ZimTitleStore {
         }
 
         // 3. Also check user-defined aliases (tiny in-memory map).
+        let mut alias_extra = 0usize;
         if !aliases.is_empty() {
             let seen_paths: HashSet<String> = hits.iter().map(|(_, _, p, _)| p.clone()).collect();
+            let path_check_sql = format!(
+                "SELECT 1 FROM titles WHERE path = ?{} AND {all_cond} LIMIT 1",
+                words.len() + 1
+            );
             for ((_, path), names) in aliases {
                 if path.is_empty() || seen_paths.contains(path) {
                     continue;
@@ -345,23 +409,39 @@ impl ZimTitleStore {
                 for name in names {
                     let f = fold(name);
                     if words.iter().all(|w| f.contains(w.as_str())) {
-                        let tier = u8::from(!f.starts_with(first.as_str()));
-                        let inexact = u8::from(!(rest.is_empty() && f == *first));
-                        let rank = Rank {
-                            pinyin: 0,
-                            tier,
-                            kind: 0,
-                            inexact,
-                            len: f.chars().count() as u32,
-                        };
-                        let title = conn
-                            .query_row(
-                                "SELECT title FROM titles WHERE path = ?1 LIMIT 1",
-                                params![path],
-                                |r| r.get::<_, String>(0),
-                            )
-                            .unwrap_or_else(|_| name.clone());
-                        hits.push((rank, i64::MAX, path.clone(), title));
+                        let already_in_db = conn
+                            .prepare(&path_check_sql)
+                            .ok()
+                            .and_then(|mut stmt| {
+                                let mut p: Vec<&dyn rusqlite::ToSql> =
+                                    Vec::with_capacity(words.len() + 1);
+                                for w in words {
+                                    p.push(w);
+                                }
+                                p.push(path);
+                                stmt.query_row(p.as_slice(), |r| r.get::<_, i64>(0)).ok()
+                            })
+                            .is_some();
+                        if !already_in_db {
+                            alias_extra += 1;
+                            let tier = u8::from(!f.starts_with(first.as_str()));
+                            let inexact = u8::from(!(rest.is_empty() && f == *first));
+                            let rank = Rank {
+                                pinyin: 0,
+                                tier,
+                                kind: 0,
+                                inexact,
+                                len: f.chars().count() as u32,
+                            };
+                            let title = conn
+                                .query_row(
+                                    "SELECT title FROM titles WHERE path = ?1 LIMIT 1",
+                                    params![path],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .unwrap_or_else(|_| name.clone());
+                            hits.push((rank, i64::MAX, path.clone(), title));
+                        }
                         break;
                     }
                 }
@@ -369,7 +449,7 @@ impl ZimTitleStore {
         }
 
         hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let total = hits.len();
+        let total = db_total + alias_extra;
         hits.truncate(limit);
         let out = hits.into_iter().map(|(r, _, p, t)| (r, p, t)).collect();
         (total, out)
@@ -468,5 +548,81 @@ mod tests {
         );
         assert!(res.is_err());
         assert!(!tmp.join("repo").exists());
+    }
+
+    #[test]
+    fn multi_word_search_and_full_total_never_drop_matches() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sl-zim-titles-multiword-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = tmp.join("titles.db");
+        {
+            let mut conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE titles (
+                     id INTEGER PRIMARY KEY,
+                     path TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     folded TEXT NOT NULL,
+                     node_id TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO titles (path, title, folded, node_id) VALUES (?1, ?2, ?3, ?4)")
+                    .unwrap();
+                for i in 0..3000usize {
+                    let title = format!("如何完成测试条目{i:04}");
+                    let path = format!("A/item_{i:04}");
+                    stmt.execute(params![path, title, fold(&title), format!("n{i}")])
+                        .unwrap();
+                }
+                let target = "如何齐步行军";
+                stmt.execute(params!["A/march", target, fold(target), "nmarch"])
+                    .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1), ('stamp', 's1'), ('count', '3001')",
+                params![SCHEMA_VERSION],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            conn.execute_batch(
+                "CREATE INDEX idx_titles_folded ON titles(folded);
+                 CREATE INDEX idx_titles_node_id ON titles(node_id);",
+            )
+            .unwrap();
+        }
+
+        let store = ZimTitleStore::open_if_valid(&db, "s1").unwrap();
+        let aliases = HashMap::new();
+
+        // Multi-word search must find the unique match in both keyword orders, even past 3,000 prefix rows.
+        let (t1, h1) = store.search(&[fold("如何"), fold("齐步行军")], &aliases, 50);
+        assert_eq!(t1, 1);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].1, "A/march");
+
+        let (t2, h2) = store.search(&[fold("齐步行军"), fold("如何")], &aliases, 50);
+        assert_eq!(t2, 1);
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].1, "A/march");
+
+        // Single-word search must report the full 3,001 match count, not a truncated cap.
+        let (t3, h3) = store.search(&[fold("如何")], &aliases, 50);
+        assert_eq!(t3, 3001);
+        assert_eq!(h3.len(), 50);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
