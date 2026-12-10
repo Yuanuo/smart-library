@@ -3,6 +3,7 @@
   // place they came from, ready to be put back. The pictures a restored note
   // uses come back with it.
   import { onMount } from "svelte";
+  import { ask } from "@tauri-apps/plugin-dialog";
   import * as api from "./api.js";
   import DialogHeader from "./DialogHeader.svelte";
   import Icon from "./Icon.svelte";
@@ -75,6 +76,41 @@
       onrestored?.();
     }
   }
+
+  async function cleanPictures() {
+    if (busy) return;
+    if (!(await ask("清理当前知识库中未被笔记引用的图片？\n回收站中的资料及其可恢复的附件会保留。", {
+      title: "清理未引用图片", kind: "warning", okLabel: "清理图片", cancelLabel: "取消",
+    }))) return;
+    busy = "pictures";
+    error = "";
+    notice = "";
+    try {
+      notice = await api.cleanUnusedPictures(lib);
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = "";
+    }
+  }
+
+  async function clearAll() {
+    if (busy || !items.length) return;
+    if (!(await ask(`永久清空「${libTitle}」的回收站？\n回收站中的 ${items.length} 项文件、文件夹和随它们删除的附件将永久删除，无法恢复。`, {
+      title: "清空回收站", kind: "warning", okLabel: "永久清空", cancelLabel: "取消",
+    }))) return;
+    busy = "clear";
+    error = "";
+    notice = "";
+    try {
+      notice = await api.emptyFolderTrash(lib);
+      items = [];
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = "";
+    }
+  }
 </script>
 
 <div class="backdrop" role="presentation" onmousedown={(e) => e.target === e.currentTarget && onclose()}>
@@ -82,12 +118,18 @@
     onkeydown={(e) => e.key === "Escape" && onclose()}>
     <DialogHeader title={`回收站：${libTitle}`} />
     <div class="dialog-content">
-      <p class="muted hint">删除的文件和文件夹可以恢复到原来的位置。「设置 → 数据与备份」可以永久清空文件夹库的回收站。</p>
+      <p class="muted hint">删除的文件和文件夹可以恢复到原来的位置，也可以在此清理本库未引用的图片或永久清空回收站。</p>
       <div class="bar">
         <span class="muted">{loading ? "载入中…" : `${items.length} 项`}</span>
         <span class="grow"></span>
         <button type="button" onclick={load} disabled={!!busy || loading}>刷新</button>
+        <button type="button" onclick={cleanPictures} disabled={!!busy || loading}>
+          {busy === "pictures" ? "正在清理图片…" : "清理未引用图片…"}
+        </button>
         <button type="button" onclick={restoreAll} disabled={!!busy || loading || !items.length}>全部恢复</button>
+        <button type="button" class="danger" onclick={clearAll} disabled={!!busy || loading || !items.length}>
+          {busy === "clear" ? "正在清空…" : "清空回收站"}
+        </button>
       </div>
       {#if error}<p class="error">{error}</p>{/if}
       {#if notice}<p class="notice">{notice}</p>{/if}
@@ -122,13 +164,14 @@
 
 <style>
   .backdrop { position: fixed; inset: 0; z-index: 950; background: rgba(0, 0, 0, 0.3); display: flex; align-items: center; justify-content: center; }
-  .dialog { width: min(600px, calc(100vw - 32px)); }
+  .dialog { width: min(760px, calc(100vw - 48px)); height: min(640px, calc(100vh - 64px)); }
+  .dialog :global(.dialog-content) { flex: 1; }
   .hint { margin: 0 0 10px; font-size: 13px; line-height: 1.6; }
-  .bar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+  .bar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; flex-wrap: wrap; }
   .grow { flex: 1; }
-  .error { color: var(--hl); font-size: 13px; margin: 4px 0; }
-  .notice { color: var(--accent); font-size: 13px; margin: 4px 0; }
-  .empty { padding: 26px 0; text-align: center; }
+  .error { color: var(--hl); font-size: 13px; margin: 4px 0; white-space: pre-line; }
+  .notice { color: var(--accent); font-size: 13px; margin: 4px 0; white-space: pre-line; }
+  .empty { padding: 48px 0; text-align: center; }
   .items { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 6px; }
   .items li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
   .items li:last-child { border-bottom: none; }
@@ -137,4 +180,5 @@
   .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .sub { font-size: 12px; margin-top: 1px; }
   .items button { flex: none; }
+  .danger { color: var(--hl); }
 </style>

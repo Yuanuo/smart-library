@@ -123,6 +123,23 @@
       busy = "";
     }
   }
+
+  async function cleanPictures() {
+    if (busy) return;
+    if (!(await ask("清理当前知识库中未被笔记引用的图片？\n回收站中的笔记及其可恢复的附件会保留。", {
+      title: "清理未引用图片", kind: "warning", okLabel: "清理图片", cancelLabel: "取消",
+    }))) return;
+    busy = "pictures";
+    error = "";
+    notice = "";
+    try {
+      notice = await api.cleanUnusedPictures(lib);
+    } catch (e) {
+      error = String(e);
+    } finally {
+      busy = "";
+    }
+  }
 </script>
 
 <div class="backdrop" role="presentation" onmousedown={(e) => e.target === e.currentTarget && onclose()}>
@@ -135,8 +152,11 @@
         <span class="muted">{loading ? "载入中…" : `${items.length} 项`}</span>
         <span class="grow"></span>
         <button type="button" onclick={load} disabled={!!busy || loading}>刷新</button>
+        <button type="button" onclick={cleanPictures} disabled={!!busy || loading}>
+          {busy === "pictures" ? "正在清理图片…" : "清理未引用图片…"}
+        </button>
         <button type="button" onclick={restoreAll} disabled={!!busy || loading || !items.length}>全部恢复</button>
-        <button type="button" onclick={clearAll} disabled={!!busy || loading || !items.length}>清空回收站</button>
+        <button type="button" class="danger" onclick={clearAll} disabled={!!busy || loading || !items.length}>清空回收站</button>
       </div>
       {#if error}<p class="error">{error}</p>{/if}
       {#if notice}<p class="notice">{notice}</p>{/if}
@@ -168,13 +188,14 @@
 
 <style>
   .backdrop { position: fixed; inset: 0; z-index: 950; background: rgba(0, 0, 0, 0.3); display: flex; align-items: center; justify-content: center; }
-  .dialog { width: min(600px, calc(100vw - 32px)); }
+  .dialog { width: min(760px, calc(100vw - 48px)); height: min(640px, calc(100vh - 64px)); }
+  .dialog :global(.dialog-content) { flex: 1; }
   .hint { margin: 0 0 10px; font-size: 13px; line-height: 1.6; }
   .bar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; flex-wrap: wrap; }
   .grow { flex: 1; }
-  .error { color: var(--hl); font-size: 13px; margin: 4px 0; }
-  .notice { color: var(--accent); font-size: 13px; margin: 4px 0; }
-  .empty { padding: 26px 0; text-align: center; }
+  .error { color: var(--hl); font-size: 13px; margin: 4px 0; white-space: pre-line; }
+  .notice { color: var(--accent); font-size: 13px; margin: 4px 0; white-space: pre-line; }
+  .empty { padding: 48px 0; text-align: center; }
   .items { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 6px; }
   .items li { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
   .items li:last-child { border-bottom: none; }

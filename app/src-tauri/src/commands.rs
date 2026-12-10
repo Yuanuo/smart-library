@@ -3300,8 +3300,15 @@ pub async fn read_text_file(path: String, state: State<'_, AppState>) -> Result<
     Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
 }
 
-fn clean_data(state: &AppState, trash: bool) -> String {
-    let libs: Vec<Library> = state.libraries.read().unwrap().clone();
+fn clean_data(state: &AppState, trash: bool, only_lib: Option<&str>) -> String {
+    let libs: Vec<Library> = state
+        .libraries
+        .read()
+        .unwrap()
+        .iter()
+        .filter(|l| only_lib.map_or(true, |id| l.id == id))
+        .cloned()
+        .collect();
     let (mut count, mut bytes) = (0, 0);
     let mut failed = Vec::new();
     for l in libs {
@@ -3334,13 +3341,13 @@ fn clean_data(state: &AppState, trash: bool) -> String {
 }
 
 #[tauri::command]
-pub async fn clean_unused_pictures(state: State<'_, AppState>) -> Result<String, String> {
-    Ok(clean_data(&state, false))
+pub async fn clean_unused_pictures(lib: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+    Ok(clean_data(&state, false, lib.as_deref()))
 }
 
 #[tauri::command]
-pub async fn empty_folder_trash(state: State<'_, AppState>) -> Result<String, String> {
-    Ok(clean_data(&state, true))
+pub async fn empty_folder_trash(lib: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+    Ok(clean_data(&state, true, lib.as_deref()))
 }
 
 /// The file that travels with a read-write folder was changed outside (git pull, a

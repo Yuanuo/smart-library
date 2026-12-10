@@ -528,10 +528,6 @@
     }
   }
 
-  // clearing what the program leaves behind (trash of local folders, pictures nothing refers to)
-  let cleaning = $state("");
-  let cleanMsg = $state("");
-
   // full application backup & staged restore (.smartbak)
   let backupIncludeSecrets = $state(true);
   let backupIncludeDicts = $state(false);
@@ -621,24 +617,6 @@
       backupBusy = "";
     }
   }
-  async function clean(kind) {
-    const trash = kind === "trash";
-    const title = trash ? "清空文件夹库回收站" : "清理未引用图片";
-    const text = trash
-      ? "这会永久删除所有读写文件夹库回收站中的文件、文件夹和随它们删除的附件。需要恢复的资料，请先去该库的回收站恢复。"
-      : "这会删除笔记不再引用的图片。回收站中的资料及其可恢复的附件会保留。";
-    if (!(await ask(text, { title, kind: "warning", okLabel: trash ? "永久清空" : "清理图片", cancelLabel: "取消" }))) return;
-    cleaning = kind;
-    cleanMsg = "";
-    try {
-      cleanMsg = await (trash ? api.emptyFolderTrash() : api.cleanUnusedPictures());
-    } catch (e) {
-      cleanMsg = String(e);
-    } finally {
-      cleaning = "";
-    }
-  }
-
   // the table of periods (时域): the user's rows on top of the preset ones
   let dyn = $state(null); // null: closed; otherwise { text, preset, msg }
   let pyDict = $state(null); // null: closed; otherwise { text, msg }
@@ -1473,19 +1451,6 @@
               {/if}
             </div>
           </div>
-          <div class="card">
-            <div class="card-block">
-              <div class="row-plain">
-                <button type="button" onclick={() => clean("pictures")} disabled={!!cleaning}>{cleaning === "pictures" ? "正在清理图片…" : "清理未引用图片…"}</button>
-              </div>
-              <p class="muted hint">释放未引用图片占用的空间，保留回收站及其附件。</p>
-              <div class="row-plain">
-                <button type="button" onclick={() => clean("trash")} disabled={!!cleaning}>{cleaning === "trash" ? "正在清空回收站…" : "清空文件夹库回收站…"}</button>
-              </div>
-              <p class="muted hint">永久清空所有读写文件夹库的回收站。内部知识库的回收站可在各库菜单中管理。</p>
-              {#if cleanMsg}<p class="hint" role="status" style="white-space: pre-line">{cleanMsg}</p>{/if}
-            </div>
-          </div>
         {/if}
       </div>
     </div>
@@ -1511,7 +1476,7 @@
   .restore-preview-head { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
   .restore-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--ink); }
   .restore-preview p { margin: 0; }
-  .dyn { width: 100%; height: 160px; font-family: monospace; font-size: 12px; box-sizing: border-box; margin: 6px 0; }
+  .dyn { width: 100%; height: 160px; font-family: var(--font-mono); font-size: 12px; box-sizing: border-box; margin: 6px 0; }
   .ai-sys { flex: 1; min-width: 200px; height: 68px; font-family: inherit; font-size: 13px; box-sizing: border-box; resize: vertical; }
   .err-text { color: var(--hl); }
   .backdrop {

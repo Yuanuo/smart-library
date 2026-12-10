@@ -817,7 +817,7 @@
   .external-dialog h2 { margin: 0 0 8px; font-size: 18px; color: var(--accent); }
   .external-dialog p { margin: 6px 0; font-size: 14px; }
   .external-url {
-    padding: 8px 10px; background: var(--bg); border-radius: 6px; font-family: monospace;
+    padding: 8px 10px; background: var(--bg); border-radius: 6px; font-family: var(--font-mono);
     font-size: 12px; word-break: break-all; max-height: 84px; overflow-y: auto;
   }
   .external-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 12px; }

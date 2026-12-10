@@ -23,6 +23,10 @@
      a book serif for Latin, the platform's CJK serif behind it. */
   --font-serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Songti TC", "Songti SC",
     "Noto Serif TC", "Noto Serif CJK TC", "Source Han Serif TC", "PMingLiU", "MingLiU", "SimSun", serif;
+  /* Crisp cross-platform monospace stack placed before generic `monospace`
+     so Chromium on Chinese Windows does not fall back to NSimSun (新宋体). */
+  --font-mono: "Cascadia Mono", "SFMono-Regular", Consolas, Menlo, "Liberation Mono",
+    "Segoe UI", "Microsoft YaHei UI", "PingFang SC", ui-monospace, monospace;
   font-family: var(--ui-font, var(--font-ui));
   color: var(--ink);
   background: var(--bg);
@@ -101,6 +105,9 @@ body { overflow: hidden; }
 button, input, select {
   font: inherit;
   color: inherit;
+}
+code, pre, kbd, samp {
+  font-family: var(--font-mono);
 }
 button {
   cursor: pointer;

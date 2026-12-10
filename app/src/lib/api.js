@@ -38,8 +38,8 @@ export const trashRestore = (lib, entry) => invoke("trash_restore", { lib, entry
 export const checkFilePath = (path) => invoke("check_file_path", { path });
 /** Read again the file that travels with a read-write folder when it was changed outside; resolves to true when it was. */
 export const sidecarRefresh = () => invoke("sidecar_refresh");
-export const cleanUnusedPictures = () => invoke("clean_unused_pictures");
-export const emptyFolderTrash = () => invoke("empty_folder_trash");
+export const cleanUnusedPictures = (lib = null) => invoke("clean_unused_pictures", { lib });
+export const emptyFolderTrash = (lib = null) => invoke("empty_folder_trash", { lib });
 export const t2sPairs = () => invoke("t2s_pairs");
 export const readTextFile = (path) => invoke("read_text_file", { path });
 export const dynastyTable = () => invoke("dynasty_table");
