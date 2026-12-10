@@ -148,7 +148,7 @@ pub fn build_words(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dictionary.words".to_string());
     let tmp_path = path.with_file_name(format!(".{file_name}.tmp"));
-    {
+    let write_res = (|| -> Result<(), String> {
         let file = File::create(&tmp_path)
             .map_err(|e| format!("创建词典文件失败 {}: {e}", tmp_path.display()))?;
         let mut out = BufWriter::new(file);
@@ -168,9 +168,11 @@ pub fn build_words(
         out.write_all(&title_part).map_err(write_err)?;
         out.write_all(&content_part).map_err(write_err)?;
         out.flush().map_err(write_err)?;
-    }
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("替换词典文件失败 {}: {e}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);

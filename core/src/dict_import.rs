@@ -274,8 +274,8 @@ fn import_file_with_name(
     })
     .to_string();
 
-    let stats: BuildStats = build_words(&words_path, &metadata, entries)?;
     write_extra(&extra_path, resources)?;
+    let stats: BuildStats = build_words(&words_path, &metadata, entries)?;
     Ok(ImportOutcome {
         source: actual.to_string_lossy().into_owned(),
         name,
@@ -381,7 +381,7 @@ fn write_extra(path: &Path, resources: Vec<(String, Vec<u8>)>) -> Result<(), Str
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "extra".to_string());
     let tmp = path.with_file_name(format!(".{file_name}.tmp"));
-    {
+    let write_res = (|| -> Result<(), String> {
         let file =
             File::create(&tmp).map_err(|e| format!("创建图片资源失败 {}: {e}", tmp.display()))?;
         let mut zip = ZipWriter::new(file);
@@ -402,9 +402,11 @@ fn write_extra(path: &Path, resources: Vec<(String, Vec<u8>)>) -> Result<(), Str
                 .map_err(|e| format!("写入图片资源失败: {e}"))?;
         }
         zip.finish().map_err(|e| format!("写入图片资源失败: {e}"))?;
-    }
-    if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("替换图片资源失败 {}: {e}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
@@ -1250,7 +1252,7 @@ fn read_mdx(path: &Path) -> Result<MdxDict, String> {
     let mut warnings = Vec::new();
     let name = file_stem(path).unwrap_or_else(|| "未命名词典".to_string());
     let mdd = companion_path(path, "mdd");
-    let resources = if let Some(mdd_path) = &mdd {
+    let mut resources = if let Some(mdd_path) = &mdd {
         match ResourceIndex::open(mdd_path) {
             Ok(r) => Some(r),
             Err(e) => {
@@ -1283,15 +1285,17 @@ fn read_mdx(path: &Path) -> Result<MdxDict, String> {
         out_entries.push((title, content));
     }
     let mut files = Vec::new();
-    if let Some(res) = &resources {
-        let mut picked: Vec<usize> = referenced.into_iter().collect();
-        picked.sort_unstable();
-        for idx in picked {
-            let item = &res.items[idx];
-            match reader.read_range(item.offset, item.next) {
-                Ok(bytes) if !bytes.is_empty() => files.push((item.zip_name.clone(), bytes)),
-                Ok(_) => {}
-                Err(e) => warnings.push(format!("读取图片失败 {}: {e}", item.zip_name)),
+    if let Some(res) = &mut resources {
+        if let Some(mdd_reader) = res.reader.as_mut() {
+            let mut picked: Vec<usize> = referenced.into_iter().collect();
+            picked.sort_unstable();
+            for idx in picked {
+                let item = &res.items[idx];
+                match mdd_reader.read_range(item.offset, item.next) {
+                    Ok(bytes) if !bytes.is_empty() => files.push((item.zip_name.clone(), bytes)),
+                    Ok(_) => {}
+                    Err(e) => warnings.push(format!("读取图片失败 {}: {e}", item.zip_name)),
+                }
             }
         }
     }
@@ -1336,6 +1340,7 @@ fn trim_nuls(mut bytes: &[u8]) -> &[u8] {
 }
 
 struct ResourceIndex {
+    reader: Option<MdxFile>,
     items: Vec<ResourceItem>,
     by_name: HashMap<String, usize>,
     by_base: HashMap<String, usize>,
@@ -1376,6 +1381,7 @@ impl ResourceIndex {
             });
         }
         Ok(Self {
+            reader: Some(reader),
             items,
             by_name,
             by_base: by_base
@@ -1928,6 +1934,7 @@ mod tests {
     #[test]
     fn rewrites_image_tags_to_pic_markers() {
         let resources = ResourceIndex {
+            reader: None,
             items: vec![
                 ResourceItem {
                     zip_name: "images/lotus.png".to_string(),
@@ -2125,6 +2132,18 @@ mod tests {
         assert_eq!(hits.len(), 1);
         let detail = dict.read_entry_detail(hits[0].entry_id).unwrap();
         assert!(detail.html.contains("data:image/png;base64,"));
+        // Verify the extracted image bytes in .words_extra actually come from the .mdd
+        // (valid PNG header) rather than from the .mdx text database.
+        let extra_path = Path::new(&outcomes[0].output).with_extension("words_extra");
+        let mut archive = zip::ZipArchive::new(File::open(&extra_path).unwrap()).unwrap();
+        assert_eq!(archive.len(), 1);
+        let mut img_bytes = Vec::new();
+        archive.by_index(0).unwrap().read_to_end(&mut img_bytes).unwrap();
+        assert!(
+            img_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "extracted MDD resource should be a valid PNG, got {:?}",
+            &img_bytes[..img_bytes.len().min(16)]
+        );
         // 智慧 is an @@@LINK= redirect, so its body is 般若's
         let redirect = dict.search("智慧", MatchType::TitleEquals, 10);
         assert_eq!(redirect.len(), 1);
