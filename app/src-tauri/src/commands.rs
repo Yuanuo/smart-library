@@ -1676,35 +1676,42 @@ impl AppState {
                 let mut renamed_repo = false;
                 let mut moved_cache_entries: Vec<String> = Vec::new();
                 if old_repo.exists() && !new_repo.exists() {
-                    let old_repo_key = smart_library_core::instance_lock::canonical_path_key(&old_repo);
-                    let overlaps_source = self.libraries.read().unwrap().iter().any(|l| {
-                        if l.source.trim().is_empty() {
-                            return false;
-                        }
-                        let src_key = smart_library_core::instance_lock::canonical_path_key(Path::new(&l.source));
-                        src_key == old_repo_key
-                            || src_key.starts_with(&format!("{}/", old_repo_key))
-                            || old_repo_key.starts_with(&format!("{}/", src_key))
-                    });
-                    if overlaps_source {
-                        // Never rename a `repos/<old_id>` directory that overlaps a bound user source;
-                        // only move app-owned cache artifacts into `repos/<target_id>`.
-                        if std::fs::create_dir_all(&new_repo).is_ok() {
-                            for name in [
-                                "index",
-                                "titles.bin",
-                                "titles.db",
-                                "zim.bin",
-                                smart_library_core::node_id::VIRTUAL_TREE_FILE,
-                            ] {
-                                let src_item = old_repo.join(name);
-                                let dst_item = new_repo.join(name);
-                                if src_item.exists()
-                                    && !dst_item.exists()
-                                    && std::fs::rename(&src_item, &dst_item).is_ok()
-                                {
-                                    moved_cache_entries.push(name.to_string());
-                                }
+                    let protected_sources: Vec<String> = self
+                        .libraries
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .filter(|l| !l.source.trim().is_empty())
+                        .map(|l| smart_library_core::instance_lock::canonical_path_key(Path::new(&l.source)))
+                        .collect();
+                    let overlaps_any = |candidate: &Path| {
+                        let key = smart_library_core::instance_lock::canonical_path_key(candidate);
+                        protected_sources.iter().any(|src_key| {
+                            src_key == &key
+                                || src_key.starts_with(&format!("{}/", key))
+                                || key.starts_with(&format!("{}/", src_key))
+                        })
+                    };
+                    if overlaps_any(&old_repo) {
+                        // Never rename a `repos/<old_id>` directory (or any child entry such as
+                        // `index`) that overlaps a bound user source; only move non-overlapping
+                        // app-owned cache artifacts into `repos/<target_id>`.
+                        for name in [
+                            "index",
+                            "titles.bin",
+                            "titles.db",
+                            "zim.bin",
+                            smart_library_core::node_id::VIRTUAL_TREE_FILE,
+                        ] {
+                            let src_item = old_repo.join(name);
+                            let dst_item = new_repo.join(name);
+                            if src_item.exists()
+                                && !overlaps_any(&src_item)
+                                && !dst_item.exists()
+                                && std::fs::create_dir_all(&new_repo).is_ok()
+                                && std::fs::rename(&src_item, &dst_item).is_ok()
+                            {
+                                moved_cache_entries.push(name.to_string());
                             }
                         }
                     } else {
@@ -2284,17 +2291,18 @@ fn unbind_library_inner(state: &AppState, id: &str, delete_local: bool) -> Resul
         None
     };
 
-    // Persist the updated registry BEFORE any irreversible personal-data or disk deletion.
-    // If writing `libraries.json` fails, restore the in-memory list and leave all DBs intact.
-    let prev_libs = {
+    // Hold the registry write lock while persisting the candidate list so a failed
+    // `libraries.json` write never mutates memory or overwrites a concurrent bind.
+    {
         let mut libs = state.libraries.write().unwrap();
-        let prev = libs.clone();
-        libs.retain(|l| l.id != canonical);
-        prev
-    };
-    if let Err(e) = state.save_registry() {
-        *state.libraries.write().unwrap() = prev_libs;
-        return Err(e);
+        if !libs.iter().any(|l| l.id == canonical) {
+            drop(libs);
+            return Ok(status_of(state));
+        }
+        let mut candidate = libs.clone();
+        candidate.retain(|l| l.id != canonical);
+        state.write_registry(&candidate)?;
+        *libs = candidate;
     }
 
     state.index_queue.lock().unwrap().remove(&canonical);
@@ -2315,7 +2323,6 @@ fn unbind_library_inner(state: &AppState, id: &str, delete_local: bool) -> Resul
     }
     state.titles.write().unwrap().remove(&canonical);
     if repo.exists() {
-        let repo_key = smart_library_core::instance_lock::canonical_path_key(&repo);
         let mut protected_sources: Vec<String> = Vec::new();
         if !own_lib && !removed.source.trim().is_empty() {
             protected_sources.push(smart_library_core::instance_lock::canonical_path_key(Path::new(&removed.source)));
@@ -2325,18 +2332,33 @@ fn unbind_library_inner(state: &AppState, id: &str, delete_local: bool) -> Resul
                 protected_sources.push(smart_library_core::instance_lock::canonical_path_key(Path::new(&other.source)));
             }
         }
-        let overlaps_source = protected_sources.iter().any(|src_key| {
-            src_key == &repo_key
-                || src_key.starts_with(&format!("{}/", repo_key))
-                || repo_key.starts_with(&format!("{}/", src_key))
-        });
-        if overlaps_source {
-            // Never delete a bound source directory during unbind; only remove app-owned cache artifacts.
-            let _ = std::fs::remove_dir_all(repo.join("index"));
-            let _ = std::fs::remove_file(repo.join("titles.bin"));
-            let _ = std::fs::remove_file(repo.join("titles.db"));
-            let _ = std::fs::remove_file(repo.join("zim.bin"));
-            let _ = std::fs::remove_file(repo.join(smart_library_core::node_id::VIRTUAL_TREE_FILE));
+        let overlaps_any = |candidate: &Path| {
+            let key = smart_library_core::instance_lock::canonical_path_key(candidate);
+            protected_sources.iter().any(|src_key| {
+                src_key == &key
+                    || src_key.starts_with(&format!("{}/", key))
+                    || key.starts_with(&format!("{}/", src_key))
+            })
+        };
+        if overlaps_any(&repo) {
+            // Never delete a bound source directory (or a child entry such as `index`
+            // that overlaps a bound source) during unbind; only remove non-overlapping
+            // app-owned cache artifacts.
+            let idx_dir = repo.join("index");
+            if idx_dir.exists() && !overlaps_any(&idx_dir) {
+                let _ = std::fs::remove_dir_all(&idx_dir);
+            }
+            for name in [
+                "titles.bin",
+                "titles.db",
+                "zim.bin",
+                smart_library_core::node_id::VIRTUAL_TREE_FILE,
+            ] {
+                let item = repo.join(name);
+                if item.exists() && !overlaps_any(&item) {
+                    let _ = std::fs::remove_file(&item);
+                }
+            }
         } else {
             let _ = std::fs::remove_dir_all(&repo);
         }
@@ -9877,6 +9899,59 @@ mod library_id_tests {
         );
 
         let _ = std::fs::remove_dir_all(&blocker);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sync_and_unbind_preserve_source_named_index_inside_repos_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-index-source-overlap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = AppState::new(cfg.clone(), data.clone());
+
+        // Bind a folder library whose source directory is literally `data/repos/old-idx/index`.
+        let src_dir = data.join("repos").join("old-idx").join("index");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("a.md"), "# 用户原文档\n").unwrap();
+        std::fs::write(src_dir.join(".meta.json"), r#"{".": {"id": "new-idx"}}"#).unwrap();
+
+        state.libraries.write().unwrap().push(Library {
+            id: "old-idx".into(),
+            kind: "folder".into(),
+            title: "Index Source".into(),
+            source: src_dir.to_string_lossy().into_owned(),
+            tree: String::new(),
+            exts: Vec::new(),
+            max_mb: 0,
+            writable: false,
+            remote: String::new(),
+            cloned_by_app: false,
+            id_fallbacks: Vec::new(),
+            custom_title: false,
+        });
+        state.save_registry().unwrap();
+
+        // 1. ID migration must NOT move `repos/old-idx/index` as a cache directory.
+        let sync = state.sync_folder_library_identity("old-idx").unwrap();
+        assert!(sync.id_changed);
+        assert_eq!(sync.new_id, "new-idx");
+        assert!(src_dir.join("a.md").is_file(), "source named `index` must remain at original path");
+        assert!(!data.join("repos").join("new-idx").join("index").exists());
+
+        // 2. Normal unbind (`delete_local = false`) must also never delete `repos/old-idx/index`.
+        unbind_library_inner(&state, "new-idx", false).unwrap();
+        assert!(src_dir.join("a.md").is_file(), "normal unbind must never delete user source named `index`");
+
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);
     }

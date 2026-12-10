@@ -1106,8 +1106,8 @@ pub(super) fn register_remote_library(
         .filter(|s| super::is_valid_library_id(s))
         .unwrap_or("remote");
     let id = super::library_id(preferred_id, id_base, &libs)?;
-    let added_id = id.clone();
-    libs.push(Library {
+    let mut candidate = libs.clone();
+    candidate.push(Library {
         id,
         kind: "folder".into(),
         title: lib_title,
@@ -1121,11 +1121,11 @@ pub(super) fn register_remote_library(
         custom_title,
         ..Default::default()
     });
+    // Persist the candidate list while still holding the registry write lock so
+    // a failed write never publishes a stale binding into memory.
+    state.write_registry(&candidate)?;
+    *libs = candidate;
     drop(libs);
-    if let Err(e) = state.save_registry() {
-        state.libraries.write().unwrap().retain(|l| l.id != added_id);
-        return Err(e);
-    }
     Ok(status_of(state))
 }
 
