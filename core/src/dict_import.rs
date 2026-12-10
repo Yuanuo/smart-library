@@ -274,8 +274,20 @@ fn import_file_with_name(
     })
     .to_string();
 
-    write_extra(&extra_path, resources)?;
-    let stats: BuildStats = build_words(&words_path, &metadata, entries)?;
+    // Stage `.words_extra` to a temp file before writing `.words`, then commit
+    // `.words_extra` only after `build_words` succeeds so a failed import never
+    // leaves a working `.words` paired with a deleted/mismatched `.words_extra`.
+    let staged_extra = stage_extra(&extra_path, resources)?;
+    let stats: BuildStats = match build_words(&words_path, &metadata, entries) {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(tmp) = staged_extra {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(e);
+        }
+    };
+    commit_extra(&extra_path, staged_extra)?;
     Ok(ImportOutcome {
         source: actual.to_string_lossy().into_owned(),
         name,
@@ -368,13 +380,9 @@ fn sanitize_file_name(name: &str) -> String {
     out.chars().take(100).collect()
 }
 
-fn write_extra(path: &Path, resources: Vec<(String, Vec<u8>)>) -> Result<(), String> {
+fn stage_extra(path: &Path, resources: Vec<(String, Vec<u8>)>) -> Result<Option<PathBuf>, String> {
     if resources.is_empty() {
-        if path.exists() {
-            fs::remove_file(path)
-                .map_err(|e| format!("清理旧图片资源失败 {}: {e}", path.display()))?;
-        }
-        return Ok(());
+        return Ok(None);
     }
     let file_name = path
         .file_name()
@@ -408,10 +416,23 @@ fn write_extra(path: &Path, resources: Vec<(String, Vec<u8>)>) -> Result<(), Str
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    fs::rename(&tmp, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("保存图片资源失败 {}: {e}", path.display())
-    })
+    Ok(Some(tmp))
+}
+
+fn commit_extra(path: &Path, staged: Option<PathBuf>) -> Result<(), String> {
+    match staged {
+        None => {
+            if path.exists() {
+                fs::remove_file(path)
+                    .map_err(|e| format!("清理旧图片资源失败 {}: {e}", path.display()))?;
+            }
+            Ok(())
+        }
+        Some(tmp) => fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("保存图片资源失败 {}: {e}", path.display())
+        }),
+    }
 }
 
 fn already_compressed(name: &str) -> bool {

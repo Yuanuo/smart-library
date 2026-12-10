@@ -395,7 +395,7 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
         let lib_id = l.id.clone();
         let rels = req.rels;
         let whole = req.whole;
-        let out = req.out;
+        let out = out_trimmed.to_string();
         let app2 = app.clone();
         let rep = tauri::async_runtime::spawn_blocking(move || {
             let state = app2.state::<AppState>();
@@ -501,7 +501,7 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
     }
     let whole = req.whole || (req.keys.is_empty() && req.rels.is_empty());
     let with_files = req.with_files;
-    let out = req.out;
+    let out = out_trimmed.to_string();
     let app2 = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app2.state::<AppState>();

@@ -3226,10 +3226,27 @@ fn check_file_ext(path: &str, allowed: &[&str], what: &str) -> Result<(), String
 }
 
 pub(crate) fn reject_internal_app_path(path: &Path, state: &AppState, what: &str) -> Result<(), String> {
+    fn lexically_normalize(p: &Path) -> PathBuf {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !out.pop() {
+                        out.push(c.as_os_str());
+                    }
+                }
+                _ => out.push(c.as_os_str()),
+            }
+        }
+        out
+    }
     fn normalize_key(p: &Path) -> String {
-        // Walk up to the deepest existing ancestor so non-existent nested
-        // subdirectories still canonicalize consistently (including Windows `\\?\`).
-        let mut cur = p;
+        // Lexically collapse `.` / `..` first so POSIX `realpath` does not fail
+        // on non-existent segments before `..` (where `Path::file_name()` is `None`).
+        let clean = lexically_normalize(p);
+        let mut cur = clean.as_path();
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let resolved = loop {
             if let Ok(c) = std::fs::canonicalize(cur) {
@@ -3239,20 +3256,13 @@ pub(crate) fn reject_internal_app_path(path: &Path, state: &AppState, what: &str
                 tail.push(name.to_os_string());
                 cur = parent;
             } else {
-                break p.to_path_buf();
+                tail.clear();
+                break clean.clone();
             }
         };
         let mut full = resolved;
         for seg in tail.into_iter().rev() {
-            let s = seg.to_string_lossy();
-            if s == "." {
-                continue;
-            }
-            if s == ".." {
-                full.pop();
-            } else {
-                full.push(seg);
-            }
+            full.push(seg);
         }
         let mut s = full.to_string_lossy().replace('\\', "/");
         if let Some(stripped) = s.strip_prefix("//?/") {

@@ -874,12 +874,15 @@ fn clear_readonly_recursive(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
+    if meta.file_type().is_symlink() {
+        return;
+    }
     let mut perms = meta.permissions();
     if perms.readonly() {
         perms.set_readonly(false);
         let _ = fs::set_permissions(path, perms);
     }
-    if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+    if meta.file_type().is_dir() {
         if let Ok(entries) = fs::read_dir(path) {
             for entry in entries.flatten() {
                 clear_readonly_recursive(&entry.path());
