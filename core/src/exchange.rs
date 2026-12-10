@@ -1123,6 +1123,7 @@ pub fn document(title: &str, body: &str, source: &str) -> String {
 pub struct DirExportReport {
     pub docs: usize,
     pub files: usize,
+    pub missing_attachments: Vec<String>,
 }
 
 fn is_ignored_dir_export_name(name: &str) -> bool {
@@ -1217,16 +1218,25 @@ pub fn export_folder_dir(
     out: &Path,
     on_progress: &mut dyn FnMut(usize, usize, &str),
 ) -> Result<DirExportReport, String> {
-    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::collections::{BTreeMap, HashSet};
+
+    let out_key = crate::instance_lock::canonical_path_key(out);
+    let out_tmp_key = crate::instance_lock::canonical_path_key(&out.with_extension("smartdir.tmp"));
+    let is_export_output = |p: &Path| -> bool {
+        let k = crate::instance_lock::canonical_path_key(p);
+        k == out_key || k == out_tmp_key
+    };
 
     // (abs_path, src_rel, dst_rel)
     let mut entries: Vec<(std::path::PathBuf, String, String)> = Vec::new();
     let mut seen_dst: HashSet<String> = HashSet::new();
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_dir(
         dir: &Path,
         src_prefix: &str,
         strip: &str,
+        is_output: &dyn Fn(&Path) -> bool,
         entries: &mut Vec<(std::path::PathBuf, String, String)>,
         seen_dst: &mut HashSet<String>,
         empty_dirs: &mut Vec<String>,
@@ -1251,14 +1261,18 @@ pub fn export_folder_dir(
                 continue;
             }
             let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            if ft.is_file() && is_output(&p) {
+                continue;
+            }
             has_any = true;
             let src_rel = if src_prefix.is_empty() { name.clone() } else { format!("{}/{}", src_prefix, name) };
             if ft.is_dir() {
-                walk_dir(&e.path(), &src_rel, strip, entries, seen_dst, empty_dirs, depth + 1)?;
+                walk_dir(&p, &src_rel, strip, is_output, entries, seen_dst, empty_dirs, depth + 1)?;
             } else if ft.is_file() {
                 let dst_rel = strip_rel_prefix(&src_rel, strip);
                 if seen_dst.insert(dst_rel.clone()) {
-                    entries.push((e.path(), src_rel, dst_rel));
+                    entries.push((p, src_rel, dst_rel));
                 }
             }
         }
@@ -1276,7 +1290,7 @@ pub fn export_folder_dir(
     let mut empty_dirs: Vec<String> = Vec::new();
 
     if is_whole {
-        walk_dir(&folder.root, "", "", &mut entries, &mut seen_dst, &mut empty_dirs, 0)?;
+        walk_dir(&folder.root, "", "", &is_export_output, &mut entries, &mut seen_dst, &mut empty_dirs, 0)?;
     } else {
         let picked = drop_nested_rels(rels);
         if picked.is_empty() {
@@ -1291,8 +1305,8 @@ pub fn export_folder_dir(
         for rel in &picked {
             let abs = folder.abs(rel)?;
             if abs.is_dir() {
-                walk_dir(&abs, rel, &strip, &mut entries, &mut seen_dst, &mut empty_dirs, 0)?;
-            } else if abs.is_file() {
+                walk_dir(&abs, rel, &strip, &is_export_output, &mut entries, &mut seen_dst, &mut empty_dirs, 0)?;
+            } else if abs.is_file() && !is_export_output(&abs) {
                 let dst_rel = strip_rel_prefix(rel, &strip);
                 if seen_dst.insert(dst_rel.clone()) {
                     entries.push((abs, rel.clone(), dst_rel));
@@ -1348,7 +1362,7 @@ pub fn export_folder_dir(
 
     let total = entries.len();
     let mut w = PackageWriter::create(out)?;
-    let mut used_attachments: BTreeSet<String> = BTreeSet::new();
+    let mut used_attachments: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut docs = 0usize;
 
     for (idx, (abs, src_rel, dst_rel)) in entries.iter().enumerate() {
@@ -1364,7 +1378,10 @@ pub fn export_folder_dir(
                 let text = folder.read_raw(src_rel)?;
                 let editor = crate::folder::to_editor(&text);
                 for att in crate::attach::refs(&editor) {
-                    used_attachments.insert(att);
+                    let refs = used_attachments.entry(att).or_default();
+                    if !refs.iter().any(|r| r == src_rel) {
+                        refs.push(src_rel.clone());
+                    }
                 }
                 let depth_changed = src_rel.matches('/').count() != dst_rel.matches('/').count();
                 let has_legacy_assets = text.contains(".assets/");
@@ -1380,7 +1397,10 @@ pub fn export_folder_dir(
                 let raw = std::fs::read(abs).map_err(|e| format!("{}: {}", src_rel, e))?;
                 let text = String::from_utf8_lossy(&raw);
                 for att in crate::attach::refs(&text) {
-                    used_attachments.insert(att);
+                    let refs = used_attachments.entry(att).or_default();
+                    if !refs.iter().any(|r| r == src_rel) {
+                        refs.push(src_rel.clone());
+                    }
                 }
                 w.add_file(&zip_path, &raw)?;
                 docs += 1;
@@ -1405,8 +1425,9 @@ pub fn export_folder_dir(
 
     let attach_root = folder.root.join(crate::folder::SIDECAR_DIR).join("attachments");
     let mut files = 0usize;
+    let mut missing_attachments: Vec<String> = Vec::new();
     let total_att = used_attachments.len();
-    for (att_idx, att) in used_attachments.iter().enumerate() {
+    for (att_idx, (att, ref_docs)) in used_attachments.iter().enumerate() {
         if att_idx == 0 || (att_idx + 1) % 20 == 0 || att_idx + 1 == total_att {
             on_progress(att_idx + 1, total_att, "正在打包附件…");
         }
@@ -1414,16 +1435,29 @@ pub fn export_folder_dir(
             .filter(|p| p.is_file())
             .or_else(|| crate::attach::path_of(&attach_root, att).filter(|p| p.is_file()))
             .or_else(|| folder.find_picture(att));
+        let docs_label = ref_docs.join("、");
         if let Some(p) = disk {
-            if let Ok(meta) = std::fs::metadata(&p) {
-                let shard = crate::attach::shard_of(att).unwrap_or_default();
-                let zip_path = format!("data/{}/attachments/{}{}", crate::folder::SIDECAR_DIR, shard, att);
-                w.peek_write_limits(&zip_path, meta.len())?;
-                if let Ok(bytes) = std::fs::read(&p) {
-                    w.add_file(&zip_path, &bytes)?;
-                    files += 1;
+            match std::fs::metadata(&p) {
+                Ok(meta) => {
+                    let shard = crate::attach::shard_of(att).unwrap_or_default();
+                    let zip_path = format!("data/{}/attachments/{}{}", crate::folder::SIDECAR_DIR, shard, att);
+                    w.peek_write_limits(&zip_path, meta.len())?;
+                    match std::fs::read(&p) {
+                        Ok(bytes) => {
+                            w.add_file(&zip_path, &bytes)?;
+                            files += 1;
+                        }
+                        Err(e) => {
+                            missing_attachments.push(format!("{att}（引用文档：{docs_label}）：读取失败（{e}）"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    missing_attachments.push(format!("{att}（引用文档：{docs_label}）：无法读取元数据（{e}）"));
                 }
             }
+        } else {
+            missing_attachments.push(format!("{att}（引用文档：{docs_label}）：附件文件不存在"));
         }
     }
 
@@ -1448,7 +1482,7 @@ pub fn export_folder_dir(
         "scope": if is_whole { "library" } else { "nodes" },
     });
     w.finish(&manifest)?;
-    Ok(DirExportReport { docs, files })
+    Ok(DirExportReport { docs, files, missing_attachments })
 }
 
 /// Extract a `.smartdir` package into `dest`. `dest` must exist and be completely empty.
@@ -2097,6 +2131,48 @@ mod real {
             assert!(err.contains("不安全的路径"), "expected rejection for {bad_entry}, got {err}");
             assert!(!dest.join(".git").exists());
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn export_folder_dir_excludes_output_and_reports_missing_attachments() {
+        let base = std::env::temp_dir().join(format!(
+            "sl-export-self-and-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let src = base.join("src");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src).unwrap();
+
+        let mut lib = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default()).unwrap();
+        lib.writable = true;
+        let doc = lib.create("", Some("带图"), crate::folder::EditKind::Markdown).unwrap();
+        let pic = lib.store_picture(&doc, b"\x89PNG\r\n\x1a\n123", "image/png").unwrap();
+        let st = lib.stamp(&doc).unwrap();
+        lib.write_edit(&doc, &format!("# 带图\n\n![x](attach:{pic})\n"), Some(&st)).unwrap();
+        // Remove the attachment from disk to simulate a missing image.
+        let pic_disk = lib.find_picture(&pic).unwrap();
+        std::fs::remove_file(&pic_disk).unwrap();
+
+        // Export twice into the source folder itself (`src/daily.smartdir`).
+        let out_inside = src.join("daily.smartdir");
+        let rep1 = export_folder_dir(&lib, "每日", &[], true, &out_inside, &mut |_, _, _| {}).unwrap();
+        assert_eq!(rep1.missing_attachments.len(), 1);
+        assert!(rep1.missing_attachments[0].contains(&pic));
+        assert!(rep1.missing_attachments[0].contains(&doc));
+
+        let rep2 = export_folder_dir(&lib, "每日", &[], true, &out_inside, &mut |_, _, _| {}).unwrap();
+        assert_eq!(rep2.missing_attachments.len(), 1);
+        let pkg = Package::open(&out_inside).unwrap();
+        assert!(
+            !pkg.names().iter().any(|n| n.ends_with("daily.smartdir")),
+            "re-exporting into source dir must not pack previous daily.smartdir: {:?}",
+            pkg.names()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

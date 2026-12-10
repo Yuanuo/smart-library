@@ -30,6 +30,8 @@ pub struct ExportDone {
     path: String,
     docs: usize,
     files: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    missing_attachments: Vec<String>,
 }
 
 /// What one node of the export stands for.
@@ -422,7 +424,12 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
         })
         .await
         .map_err(|e| e.to_string())??;
-        return Ok(ExportDone { path: rep.0, docs: rep.1.docs, files: rep.1.files });
+        return Ok(ExportDone {
+            path: rep.0,
+            docs: rep.1.docs,
+            files: rep.1.files,
+            missing_attachments: rep.1.missing_attachments,
+        });
     }
     let mut plans: Vec<Plan> = Vec::new();
     match l.kind.as_str() {
@@ -527,7 +534,7 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
             },
         );
         ex.w.finish(&manifest)?;
-        Ok(ExportDone { path: out, docs, files })
+        Ok(ExportDone { path: out, docs, files, missing_attachments: Vec::new() })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -684,6 +691,8 @@ pub async fn import_package(
             for (id, list) in pending_aliases {
                 state.props.set_aliases(&lib_id, None, &id.to_string(), &list)?;
             }
+            state.titles.write().unwrap().remove(&lib_id);
+            state.titles_version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(ImportDone { status: status_of(&state), title: state.library(&lib_id)?.title, notes })
         })
         .await

@@ -124,6 +124,16 @@
     {/if}
     {#if result}
       <p class="ok">已导出 {result.docs} {format === "smartdir" ? "个文件" : "篇"}{result.files ? `、${result.files} 个${format === "smartdir" ? "附件" : "原文件"}` : ""}：<span class="path">{result.path}</span></p>
+      {#if result.missing_attachments?.length}
+        <div class="error" role="alert">
+          <p style="margin: 6px 0 4px;">以下 {result.missing_attachments.length} 个引用附件缺失或无法读取，未打包进导出文件：</p>
+          <ul style="margin: 0; padding-left: 18px; max-height: 120px; overflow-y: auto; font-size: 12px;">
+            {#each result.missing_attachments as item, i (i)}
+              <li>{item}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
     {/if}
     {#if error}<p class="error">{error}</p>{/if}
     </div>
