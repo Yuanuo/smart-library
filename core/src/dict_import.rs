@@ -274,20 +274,55 @@ fn import_file_with_name(
     })
     .to_string();
 
-    // Stage `.words_extra` to a temp file before writing `.words`, then commit
-    // `.words_extra` only after `build_words` succeeds so a failed import never
-    // leaves a working `.words` paired with a deleted/mismatched `.words_extra`.
+    // Stage both `.words_extra` and `.words` to temp files before touching the
+    // existing pair, and back up any existing `.words` so that if committing
+    // `.words_extra` fails (e.g. locked on Windows), the previous `.words` is
+    // restored intact.
     let staged_extra = stage_extra(&extra_path, resources)?;
-    let stats: BuildStats = match build_words(&words_path, &metadata, entries) {
+    let staged_words = words_path.with_file_name(format!(".{base}.words.tmp"));
+    let backup_words = words_path.with_file_name(format!(".{base}.words.bak"));
+    let _ = fs::remove_file(&staged_words);
+    let stats: BuildStats = match build_words(&staged_words, &metadata, entries) {
         Ok(s) => s,
         Err(e) => {
+            let _ = fs::remove_file(&staged_words);
             if let Some(tmp) = staged_extra {
                 let _ = fs::remove_file(tmp);
             }
             return Err(e);
         }
     };
-    commit_extra(&extra_path, staged_extra)?;
+    let had_prev_words = words_path.exists();
+    if had_prev_words {
+        let _ = fs::remove_file(&backup_words);
+        if let Err(e) = fs::rename(&words_path, &backup_words) {
+            let _ = fs::remove_file(&staged_words);
+            if let Some(tmp) = staged_extra {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(format!("无法替换旧词典文件 {}: {e}", words_path.display()));
+        }
+    }
+    if let Err(e) = fs::rename(&staged_words, &words_path) {
+        let _ = fs::remove_file(&staged_words);
+        if had_prev_words {
+            let _ = fs::rename(&backup_words, &words_path);
+        }
+        if let Some(tmp) = staged_extra {
+            let _ = fs::remove_file(tmp);
+        }
+        return Err(format!("保存词典文件失败 {}: {e}", words_path.display()));
+    }
+    if let Err(e) = commit_extra(&extra_path, staged_extra) {
+        let _ = fs::remove_file(&words_path);
+        if had_prev_words {
+            let _ = fs::rename(&backup_words, &words_path);
+        }
+        return Err(e);
+    }
+    if had_prev_words {
+        let _ = fs::remove_file(&backup_words);
+    }
     Ok(ImportOutcome {
         source: actual.to_string_lossy().into_owned(),
         name,
@@ -2183,6 +2218,33 @@ mod tests {
         assert!(names.contains(&"测试词典"));
         assert!(names.contains(&"测试星译词典"));
         assert!(names.contains(&"佛学小词典"));
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn failed_extra_commit_restores_previous_words_intact() {
+        let out_dir = temp_out("atomic-words");
+        let first = import_path(&sample("mdx/测试词典.mdx"), &out_dir).unwrap();
+        let words_path = PathBuf::from(&first[0].output);
+        let extra_path = words_path.with_extension("words_extra");
+        assert!(words_path.is_file());
+        assert!(extra_path.is_file());
+        let orig_bytes = fs::read(&words_path).unwrap();
+
+        // Replace `.words_extra` with a directory so `fs::remove_file(&extra_path)` fails
+        // deterministically on Windows, Linux, and macOS during the second import.
+        fs::remove_file(&extra_path).unwrap();
+        fs::create_dir_all(extra_path.join("blocker")).unwrap();
+
+        let txt = out_dir.join(format!("{}.txt", first[0].name));
+        fs::write(&txt, "新词\t新释义\n").unwrap();
+        let res = import_path(&txt, &out_dir);
+        assert!(res.is_err(), "import must fail when .words_extra cannot be committed");
+        assert_eq!(
+            fs::read(&words_path).unwrap(),
+            orig_bytes,
+            "previous .words must be restored intact when .words_extra commit fails"
+        );
         let _ = fs::remove_dir_all(&out_dir);
     }
 }
