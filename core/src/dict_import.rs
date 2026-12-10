@@ -2237,9 +2237,15 @@ mod tests {
         fs::create_dir_all(extra_path.join("blocker")).unwrap();
 
         let txt = out_dir.join(format!("{}.txt", first[0].name));
-        fs::write(&txt, "新词\t新释义\n").unwrap();
-        let res = import_path(&txt, &out_dir);
-        assert!(res.is_err(), "import must fail when .words_extra cannot be committed");
+        // Use valid `【词条】释义` TXT format so parsing & build_words succeed and
+        // the failure occurs specifically during `commit_extra`.
+        fs::write(&txt, "【新词】新释义\n").unwrap();
+        let err = import_path(&txt, &out_dir)
+            .expect_err("import must fail when .words_extra cannot be committed");
+        assert!(
+            err.contains("清理旧图片资源失败") || err.contains("保存图片资源失败"),
+            "expected extra commit error, got: {err}"
+        );
         assert_eq!(
             fs::read(&words_path).unwrap(),
             orig_bytes,
