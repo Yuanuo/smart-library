@@ -129,7 +129,7 @@
       if (my !== seq) return;
       result = r;
       error = "";
-      if (r.building?.length) {
+      if (r.building?.some((id) => !titlesError[id])) {
         api.prepareTitles().catch(() => {});
       }
       if (!more) {

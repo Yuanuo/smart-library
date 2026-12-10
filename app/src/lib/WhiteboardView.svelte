@@ -212,7 +212,7 @@
                 event.preventDefault();
                 const raw = (element?.link || "").trim();
                 if (/^https?:\/\//i.test(raw)) {
-                  const mode = settings.externalLinkOpen || "window";
+                  const mode = settings.externalLink || "window";
                   const op = mode === "browser"
                     ? api.openExternalUrl(raw)
                     : api.openExternalWindow(raw, !!settings.aiOn);

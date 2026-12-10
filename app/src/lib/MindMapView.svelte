@@ -181,17 +181,19 @@
     }
   }
 
-  function sanitizeMindMapData(data) {
+  function sanitizeMindMapData(data, { escapeLabels = false } = {}) {
     if (!data || typeof data !== "object") return data;
     sanitizeMindNode(data.nodeData);
-    if (Array.isArray(data.arrows)) {
-      for (const a of data.arrows) {
-        if (a && typeof a.label === "string") a.label = escHtml(a.label);
+    if (escapeLabels) {
+      if (Array.isArray(data.arrows)) {
+        for (const a of data.arrows) {
+          if (a && typeof a.label === "string") a.label = escHtml(a.label);
+        }
       }
-    }
-    if (Array.isArray(data.summaries)) {
-      for (const s of data.summaries) {
-        if (s && typeof s.label === "string") s.label = escHtml(s.label);
+      if (Array.isArray(data.summaries)) {
+        for (const s of data.summaries) {
+          if (s && typeof s.label === "string") s.label = escHtml(s.label);
+        }
       }
     }
     return data;
@@ -248,13 +250,13 @@
       if (!path) return;
       let blob;
       if (kind === "html") {
-        const exportData = sanitizeMindMapData(await withPictures(data));
+        const exportData = sanitizeMindMapData(await withPictures(data), { escapeLabels: true });
         const rawTopic = String(exportData?.nodeData?.topic ?? "");
         const rawJsonStr = JSON.stringify(exportData);
         const safeJsonStr = rawJsonStr.replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
         const rawBlob = await (await import("@mind-elixir/export-html")).data2Html(exportData);
         let htmlText = await rawBlob.text();
-        htmlText = htmlText.replace(`<title>${rawTopic}</title>`, `<title>${escHtml(rawTopic)}</title>`);
+        htmlText = htmlText.replace(`<title>${rawTopic}</title>`, () => `<title>${escHtml(rawTopic)}</title>`);
         htmlText = htmlText.replace(rawJsonStr, () => safeJsonStr);
         blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
       }
@@ -332,6 +334,7 @@
         toolBar: true,
         keypress: !readonly,
         allowUndo: !readonly,
+        markdown: (text) => escHtml(String(text ?? "")),
         contextMenu: readonly
           ? false
           : {

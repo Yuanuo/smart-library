@@ -257,7 +257,7 @@
       return;
     }
     if (/^https?:\/\//i.test(href)) {
-      const mode = settings.externalLinkOpen || "window";
+      const mode = settings.externalLink || "window";
       const op = mode === "browser"
         ? api.openExternalUrl(href)
         : api.openExternalWindow(href, !!settings.aiOn);
