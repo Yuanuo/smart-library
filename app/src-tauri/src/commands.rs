@@ -590,6 +590,16 @@ impl AppState {
         lib: &Library,
         progress: Option<&dyn Fn(usize, usize)>,
     ) -> Result<Arc<smart_library_core::zim_titles::ZimTitleStore>, String> {
+        let is_current = || {
+            self.libraries
+                .read()
+                .unwrap()
+                .iter()
+                .any(|l| l.id == lib.id && l.source == lib.source)
+        };
+        if !is_current() {
+            return Err("资料库已解绑或已变更".to_string());
+        }
         let stamp = self
             .zim_title_stamp(lib)
             .ok_or_else(|| format!("无法读取 ZIM 版本：{}", lib.source))?;
@@ -607,23 +617,37 @@ impl AppState {
         let db_path = self.zim_titles_db_path(&lib.id);
         let store = match smart_library_core::zim_titles::ZimTitleStore::open_if_valid(&db_path, &stamp) {
             Some(s) => s,
-            None => smart_library_core::zim_titles::ZimTitleStore::build_from_zim(
+            None => smart_library_core::zim_titles::ZimTitleStore::build_from_zim_checked(
                 Path::new(&lib.source),
                 &db_path,
                 &stamp,
                 |done, total| {
+                    if !is_current() {
+                        return false;
+                    }
                     if let Some(cb) = progress {
                         cb(done, total);
                     }
                     true
                 },
+                is_current,
             )?,
         };
         let store = Arc::new(store);
-        self.zim_title_stores
-            .write()
-            .unwrap()
-            .insert(lib.id.clone(), (stamp, store.clone()));
+        {
+            let libs = self.libraries.read().unwrap();
+            let still_current = libs.iter().any(|l| l.id == lib.id && l.source == lib.source);
+            if !still_current {
+                drop(libs);
+                drop(store);
+                let _ = std::fs::remove_file(&db_path);
+                return Err("资料库已解绑或已变更".to_string());
+            }
+            self.zim_title_stores
+                .write()
+                .unwrap()
+                .insert(lib.id.clone(), (stamp, store.clone()));
+        }
         self.titles_version.fetch_add(1, Ordering::Relaxed);
         Ok(store)
     }
@@ -3226,45 +3250,41 @@ fn check_file_ext(path: &str, allowed: &[&str], what: &str) -> Result<(), String
 }
 
 pub(crate) fn reject_internal_app_path(path: &Path, state: &AppState, what: &str) -> Result<(), String> {
-    fn lexically_normalize(p: &Path) -> PathBuf {
+    fn normalize_key(p: &Path) -> String {
         use std::path::Component;
-        let mut out = PathBuf::new();
-        for c in p.components() {
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        // Resolve existing prefixes incrementally before applying `..` so symlinks
+        // followed by `..` resolve through their real target rather than lexically.
+        let mut cur = PathBuf::new();
+        for c in abs.components() {
             match c {
+                Component::Prefix(_) | Component::RootDir => {
+                    cur.push(c.as_os_str());
+                }
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if !out.pop() {
-                        out.push(c.as_os_str());
+                    if let Ok(resolved) = std::fs::canonicalize(&cur) {
+                        cur = resolved;
+                    }
+                    if !cur.pop() {
+                        cur.push(c.as_os_str());
                     }
                 }
-                _ => out.push(c.as_os_str()),
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if let Ok(resolved) = std::fs::canonicalize(&cur) {
+                        cur = resolved;
+                    }
+                }
             }
         }
-        out
-    }
-    fn normalize_key(p: &Path) -> String {
-        // Lexically collapse `.` / `..` first so POSIX `realpath` does not fail
-        // on non-existent segments before `..` (where `Path::file_name()` is `None`).
-        let clean = lexically_normalize(p);
-        let mut cur = clean.as_path();
-        let mut tail: Vec<std::ffi::OsString> = Vec::new();
-        let resolved = loop {
-            if let Ok(c) = std::fs::canonicalize(cur) {
-                break c;
-            }
-            if let (Some(parent), Some(name)) = (cur.parent(), cur.file_name()) {
-                tail.push(name.to_os_string());
-                cur = parent;
-            } else {
-                tail.clear();
-                break clean.clone();
-            }
-        };
-        let mut full = resolved;
-        for seg in tail.into_iter().rev() {
-            full.push(seg);
-        }
-        let mut s = full.to_string_lossy().replace('\\', "/");
+        let mut s = cur.to_string_lossy().replace('\\', "/");
         if let Some(stripped) = s.strip_prefix("//?/") {
             s = stripped.to_string();
         }
@@ -5497,7 +5517,13 @@ fn external_window_nav_allowed(nav_url: &tauri::Url) -> bool {
                 }
             }
             std::net::IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unspecified() {
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(|v4| {
+                        v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                    })
+                {
                     return false;
                 }
             }
@@ -9550,6 +9576,87 @@ mod library_id_tests {
         assert!(reject_internal_app_path(&cfg.join("nested").join("mcp.json"), &state, "导出").is_err());
         assert!(reject_internal_app_path(&tmp.join("outside").join("..").join("data").join("nested").join("x.smartlib"), &state, "导出").is_err());
         assert!(reject_internal_app_path(&tmp.join("exports").join("ok.smartlib"), &state, "导出").is_ok());
+
+        // Relative paths must anchor against current_dir rather than bypassing the check.
+        let cwd = std::env::current_dir().unwrap();
+        let rel_state = AppState::new(cfg.clone(), cwd.clone());
+        assert!(reject_internal_app_path(Path::new("nonexistent-sub/out.smartbak"), &rel_state, "备份").is_err());
+        drop(rel_state);
+
+        // Symlink pointing inside data_dir followed by `..` must still resolve inside data_dir.
+        let inner_sub = data.join("sub");
+        std::fs::create_dir_all(&inner_sub).unwrap();
+        let link_path = tmp.join("link_to_data_sub");
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&inner_sub, &link_path);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_dir(&inner_sub, &link_path);
+        if link_res.is_ok() {
+            assert!(
+                reject_internal_app_path(&link_path.join("..").join("settings.json"), &state, "读取文本").is_err(),
+                "symlink into internal dir followed by `..` must be blocked"
+            );
+        }
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn external_window_nav_allowed_blocks_ipv4_mapped_and_link_local_ipv6() {
+        for blocked in [
+            "http://localhost:3000/",
+            "http://127.0.0.1:8080/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:8080/",
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[fe80::1]/",
+        ] {
+            let url = tauri::Url::parse(blocked).unwrap();
+            assert!(!external_window_nav_allowed(&url), "must block {blocked}");
+        }
+        for allowed in [
+            "https://example.com/path",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/",
+        ] {
+            let url = tauri::Url::parse(allowed).unwrap();
+            assert!(external_window_nav_allowed(&url), "must allow {allowed}");
+        }
+    }
+
+    #[test]
+    fn zim_title_store_with_rejects_unbound_library_without_caching() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-zim-unbound-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = AppState::new(cfg, data.clone());
+        let lib = Library {
+            id: "gone-zim".into(),
+            kind: "zim".into(),
+            title: "Gone ZIM".into(),
+            source: tmp.join("missing.zim").to_string_lossy().into_owned(),
+            tree: String::new(),
+            exts: Vec::new(),
+            max_mb: 0,
+            writable: false,
+            remote: String::new(),
+            cloned_by_app: false,
+            id_fallbacks: Vec::new(),
+            custom_title: false,
+        };
+        assert!(state.zim_title_store_with(&lib, None).is_err());
+        assert!(!state.zim_title_stores.read().unwrap().contains_key("gone-zim"));
+        assert!(!data.join("repos").join("gone-zim").exists());
 
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);

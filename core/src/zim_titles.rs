@@ -50,6 +50,22 @@ impl ZimTitleStore {
         stamp: &str,
         progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Self, String> {
+        Self::build_from_zim_checked(zim_path, db_path, stamp, progress, || true)
+    }
+
+    /// Stream HTML article entries from `zim_path` and atomically write a
+    /// SQLite title index to `db_path`, checking `should_commit` before
+    /// creating the destination directory and before committing the final file.
+    pub fn build_from_zim_checked(
+        zim_path: &Path,
+        db_path: &Path,
+        stamp: &str,
+        progress: impl FnMut(usize, usize) -> bool,
+        mut should_commit: impl FnMut() -> bool,
+    ) -> Result<Self, String> {
+        if !should_commit() {
+            return Err("已取消".to_string());
+        }
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -118,6 +134,10 @@ impl ZimTitleStore {
 
         match build_res {
             Ok(_count) => {
+                if !should_commit() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("已取消".to_string());
+                }
                 // If another concurrent builder already produced a valid DB for this stamp,
                 // keep it and discard our temporary file instead of clobbering an open handle.
                 if let Some(existing) = Self::open_if_valid(db_path, stamp) {
@@ -426,5 +446,27 @@ mod tests {
         let lookup_us = t1.elapsed().as_micros();
         eprintln!("lazy binary search for {full_path}: idx={found:?} (expected {mid}) in {lookup_us} us");
         assert_eq!(found, Some(mid));
+    }
+
+    #[test]
+    fn build_from_zim_checked_aborts_before_creating_parent_when_cancelled() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sl-zim-titles-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let db = tmp.join("repo").join("titles.db");
+        let res = ZimTitleStore::build_from_zim_checked(
+            &tmp.join("nonexistent.zim"),
+            &db,
+            "stamp",
+            |_, _| true,
+            || false,
+        );
+        assert!(res.is_err());
+        assert!(!tmp.join("repo").exists());
     }
 }
