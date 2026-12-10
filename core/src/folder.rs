@@ -714,6 +714,9 @@ impl FolderLibrary {
     /// An editable file: its path on disk and its kind.
     fn editable(&self, rel: &str) -> Result<(PathBuf, EditKind), String> {
         self.need_writable()?;
+        if Self::has_hidden_segment(rel) {
+            return Err("不能编辑系统隐藏目录中的文件".into());
+        }
         let name = rel.rsplit('/').next().unwrap_or(rel);
         let kind = EditKind::of(name).ok_or_else(|| format!("不能编辑这种文件：{}", name))?;
         Ok((self.abs(rel)?, kind))
@@ -805,6 +808,9 @@ impl FolderLibrary {
 
     pub fn create(&self, parent: &str, main: Option<&str>, kind: EditKind) -> Result<String, String> {
         self.need_writable()?;
+        if Self::has_hidden_segment(parent) {
+            return Err("不能在系统隐藏目录中新建文件".into());
+        }
         let dir = self.abs(parent)?;
         if !dir.is_dir() {
             return Err(format!("文件夹不存在：{}", parent));
@@ -856,6 +862,9 @@ impl FolderLibrary {
     /// last one, below the root.
     pub fn create_dir(&self, parent: &str, path: &str) -> Result<String, String> {
         self.need_writable()?;
+        if Self::has_hidden_segment(parent) {
+            return Err("不能在系统隐藏目录中新建文件夹".into());
+        }
         let parts: Vec<String> = path.split(['/', '\\']).map(|p| p.trim().to_string()).collect();
         if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
             return Err("名称不能为空".into());
@@ -2132,6 +2141,9 @@ impl FolderLibrary {
         }
         let (stem, ext) = if is_dir {
             (name.as_str(), "")
+        } else if let Some(k) = EditKind::of(&name) {
+            let split = name.len().saturating_sub(k.suffix().len());
+            (&name[..split], &name[split..])
         } else {
             match name.rfind('.') {
                 Some(i) if i > 0 => (&name[..i], &name[i..]),
@@ -4873,8 +4885,36 @@ mod tests {
         assert!(lib.move_to(".smart-library", "notes").is_err());
         assert!(lib.rename(".git", "moved_git").is_err());
         assert!(lib.rename("notes", ".hidden").is_err());
+        assert!(lib.create(".git", Some("pwn"), EditKind::Markdown).is_err());
+        assert!(lib.create(".smart-library", Some("pwn"), EditKind::Markdown).is_err());
+        assert!(lib.create_dir(".git", "sub").is_err());
+        std::fs::write(root.join(".git").join("x.md"), "hi").unwrap();
+        assert!(lib.write_edit(".git/x.md", "edited", None).is_err());
         assert!(root.join(".git").is_dir());
         assert!(root.join(".smart-library").is_dir());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_collision_preserves_mindmap_and_whiteboard_compound_suffix() {
+        let base = tmp("restore-compound-ext");
+        let root = base.join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let lib = FolderLibrary::open(&root, FolderFilter::default()).unwrap().with_writable(true);
+
+        let mm = lib.create("", Some("脑图 1"), EditKind::MindMap).unwrap();
+        assert_eq!(mm, "脑图 1.map.json");
+        lib.delete(&mm).unwrap();
+        let entry = lib.trash().unwrap()[0].entry.clone();
+
+        // Create a conflicting mindmap with the same name before restoring.
+        let mm2 = lib.create("", Some("脑图 1"), EditKind::MindMap).unwrap();
+        assert_eq!(mm2, "脑图 1.map.json");
+
+        lib.restore(&entry).unwrap();
+        assert!(root.join("脑图 1 2.map.json").is_file(), "restored mindmap must keep .map.json suffix");
+        assert!(!root.join("脑图 1.map 2.json").exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

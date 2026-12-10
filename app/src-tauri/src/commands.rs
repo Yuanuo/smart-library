@@ -970,6 +970,20 @@ impl AppState {
         }
     }
 
+    fn rekey_restored_marks_override(&self, old_id: &str, new_id: &str) -> bool {
+        let mut guard = self.restored_marks_wins.lock().unwrap();
+        if !guard.remove(old_id) {
+            return false;
+        }
+        guard.insert(new_id.to_string());
+        let marker = self.data_dir.join(smart_library_core::backup::RESTORE_MARKS_MARKER);
+        let all: Vec<&String> = guard.iter().collect();
+        if let Ok(json) = serde_json::to_vec(&all) {
+            let _ = std::fs::write(&marker, json);
+        }
+        true
+    }
+
     fn clear_restored_marks_override(&self, lib_id: &str) {
         let mut guard = self.restored_marks_wins.lock().unwrap();
         if !guard.remove(lib_id) {
@@ -1577,6 +1591,7 @@ impl AppState {
             prev_fallbacks: Vec<String>,
             rekeyed_dbs: bool,
             prev_denied_libs: Option<Vec<String>>,
+            moved_restored_marks: bool,
             moved_lock: bool,
             renamed_repo: bool,
             wrote_rebuild_marker: bool,
@@ -1603,6 +1618,7 @@ impl AppState {
                 let prev_denied_libs = crate::mcp_server::rekey_denied_lib(&self.config_dir, &old_id, &target_id)
                     .ok()
                     .flatten();
+                let moved_restored_marks = self.rekey_restored_marks_override(&old_id, &target_id);
 
                 // Drop cached index / folder / title handles BEFORE renaming `repos/<old_id>`
                 // so Windows does not reject the directory rename due to open Tantivy handles.
@@ -1669,6 +1685,7 @@ impl AppState {
                     prev_fallbacks,
                     rekeyed_dbs: true,
                     prev_denied_libs,
+                    moved_restored_marks,
                     moved_lock,
                     renamed_repo,
                     wrote_rebuild_marker,
@@ -1727,6 +1744,9 @@ impl AppState {
                     }
                     if let Some(prev_denied) = undo.prev_denied_libs {
                         let _ = crate::mcp_server::restore_denied_libs(&self.config_dir, prev_denied);
+                    }
+                    if undo.moved_restored_marks {
+                        let _ = self.rekey_restored_marks_override(&undo.target_id, &undo.old_id);
                     }
                     if undo.rekeyed_dbs {
                         let _ = self.ai_chat.rekey_lib(&undo.target_id, &undo.old_id);
