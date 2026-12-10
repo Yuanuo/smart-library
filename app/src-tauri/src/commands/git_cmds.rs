@@ -444,7 +444,7 @@ fn rev_parse(git: &str, dir: &str, rev: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-fn ahead_behind(git: &str, dir: &str) -> (usize, usize) {
+fn ahead_behind(git: &str, dir: &str) -> Option<(usize, usize)> {
     git_stdout(git, dir, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
         .and_then(|s| {
             let mut it = s.split_whitespace();
@@ -452,7 +452,6 @@ fn ahead_behind(git: &str, dir: &str) -> (usize, usize) {
             let b = it.next()?.parse::<usize>().ok()?;
             Some((a, b))
         })
-        .unwrap_or((0, 0))
 }
 
 #[derive(Serialize)]
@@ -1443,7 +1442,18 @@ fn check_remote_status(git_bin: &str, lib: String, source: &str, do_fetch: bool)
             }
         }
     }
-    let (ahead, behind) = ahead_behind(git_bin, source);
+    let (ahead, behind) = match ahead_behind(git_bin, source) {
+        Some(pair) => pair,
+        None => {
+            if err.is_none() {
+                err = Some(
+                    "当前分支未设置上游跟踪分支，无法判断是否有远端更新（请先为当前分支配置 upstream，例如 git branch --set-upstream-to=origin/<分支>）"
+                        .into(),
+                );
+            }
+            (0, 0)
+        }
+    };
     let has_update = behind > 0;
     GitRepoStatus {
         lib,
@@ -1752,7 +1762,7 @@ pub async fn git_local_status(id: String, fetch: Option<bool>, state: State<'_, 
         let remote_url = git_stdout(&git_bin, &source, &["remote", "get-url", "origin"])
             .filter(|s| !s.is_empty());
         let (ahead, behind) = if upstream.is_some() {
-            ahead_behind(&git_bin, &source)
+            ahead_behind(&git_bin, &source).unwrap_or((0, 0))
         } else {
             (0, 0)
         };
@@ -2119,7 +2129,7 @@ mod tests {
         run_git(&git, &clone_dir, &["fetch", "--depth", "1"]);
 
         // Now HEAD and upstream appear diverged (1 ahead, 1 behind).
-        let (a, b) = ahead_behind(&git, &clone_str);
+        let (a, b) = ahead_behind(&git, &clone_str).unwrap();
         assert_eq!((a, b), (1, 1));
 
         // Our pull_remote_repo should unshallow and fast-forward cleanly.
@@ -2294,6 +2304,53 @@ mod tests {
         assert!(dest3.is_dir());
         assert!(std::fs::read_dir(&dest3).unwrap().next().is_none());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_repo_status_reports_error_when_upstream_missing() {
+        let Some(git) = find_git() else { return };
+        let base = std::env::temp_dir().join(format!(
+            "smart-library-git-no-upstream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let upstream = base.join("upstream");
+        let clone_dir = base.join("clone");
+        std::fs::create_dir_all(&upstream).unwrap();
+        run_git(&git, &upstream, &["init", "-b", "main"]);
+        run_git(&git, &upstream, &["config", "user.email", "test@example.com"]);
+        run_git(&git, &upstream, &["config", "user.name", "Test"]);
+        std::fs::write(upstream.join("a.md"), "v1\n").unwrap();
+        run_git(&git, &upstream, &["add", "-A"]);
+        run_git(&git, &upstream, &["commit", "-m", "v1"]);
+
+        let out = new_cmd(&git)
+            .args(["clone", &upstream.to_string_lossy(), &clone_dir.to_string_lossy()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", git_stderr_or_stdout(&out));
+        // Unset upstream tracking branch and add a new commit on remote.
+        run_git(&git, &clone_dir, &["branch", "--unset-upstream"]);
+        std::fs::write(upstream.join("a.md"), "v2\n").unwrap();
+        run_git(&git, &upstream, &["add", "-A"]);
+        run_git(&git, &upstream, &["commit", "-m", "v2"]);
+
+        let st = check_remote_status(
+            &git,
+            "lib1".into(),
+            &clone_dir.to_string_lossy(),
+            true,
+        );
+        assert!(
+            st.error.as_deref().is_some_and(|e| e.contains("上游跟踪分支")),
+            "missing upstream must report an error instead of false up-to-date, got {:?}",
+            st.error
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

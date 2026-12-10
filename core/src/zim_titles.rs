@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 
 pub struct ZimTitleStore {
     conn: Mutex<Connection>,
@@ -89,7 +89,9 @@ impl ZimTitleStore {
                      path TEXT NOT NULL,
                      title TEXT NOT NULL,
                      folded TEXT NOT NULL,
-                     node_id TEXT NOT NULL
+                     node_id TEXT NOT NULL,
+                     py_full TEXT NOT NULL,
+                     py_init TEXT NOT NULL
                  );",
             )
             .map_err(|e| e.to_string())?;
@@ -100,7 +102,7 @@ impl ZimTitleStore {
                 {
                     let mut stmt = tx
                         .prepare_cached(
-                            "INSERT INTO titles (path, title, folded, node_id) VALUES (?1, ?2, ?3, ?4)",
+                            "INSERT INTO titles (path, title, folded, node_id, py_full, py_init) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         )
                         .map_err(|e| e.to_string())?;
                     Zim::scan_entries_with(zim_path, progress, |_idx, entry| {
@@ -110,7 +112,8 @@ impl ZimTitleStore {
                         let path = format!("{}/{}", entry.namespace as char, entry.path);
                         let folded = fold(&entry.title);
                         let node_id = derived_zim_id(&entry.path);
-                        stmt.execute(params![path, entry.title, folded, node_id])
+                        let (py_full, py_init) = crate::pinyin::pinyin_key(&entry.title);
+                        stmt.execute(params![path, entry.title, folded, node_id, py_full, py_init])
                             .map_err(|e| e.to_string())?;
                         count += 1;
                         Ok(())
@@ -236,6 +239,19 @@ impl ZimTitleStore {
         aliases: &HashMap<(String, String), Vec<String>>,
         limit: usize,
     ) -> (usize, Vec<(Rank, String, String)>) {
+        self.search_with_pinyin(words, aliases, limit, false)
+    }
+
+    /// Quick title search against the SQLite store, optionally matching ASCII
+    /// keywords against stored full/initial pinyin keys.
+    /// Returns `(matched_count, ranked_hits)` where each hit is `(Rank, path, title)`.
+    pub fn search_with_pinyin(
+        &self,
+        words: &[String],
+        aliases: &HashMap<(String, String), Vec<String>>,
+        limit: usize,
+        use_pinyin: bool,
+    ) -> (usize, Vec<(Rank, String, String)>) {
         let Ok(conn) = self.conn.lock() else {
             return (0, Vec::new());
         };
@@ -264,6 +280,8 @@ impl ZimTitleStore {
 
         let first = &words[0];
         let rest = &words[1..];
+        let is_py_word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphabetic());
+        let any_py_word = use_pinyin && words.iter().any(|w| is_py_word(w));
         let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut hits: Vec<(Rank, i64, String, String)> = Vec::new();
 
@@ -271,10 +289,20 @@ impl ZimTitleStore {
         // so multi-word queries never miss matches regardless of keyword order, and
         // count the exact total match count across the entire table.
         let mut all_cond_parts: Vec<String> = Vec::with_capacity(words.len());
-        for idx in 0..words.len() {
-            all_cond_parts.push(format!("instr(folded, ?{}) > 0", idx + 1));
+        let mut text_cond_parts: Vec<String> = Vec::with_capacity(words.len());
+        for (idx, w) in words.iter().enumerate() {
+            let k = idx + 1;
+            text_cond_parts.push(format!("instr(folded, ?{k}) > 0"));
+            if use_pinyin && is_py_word(w) {
+                all_cond_parts.push(format!(
+                    "(instr(folded, ?{k}) > 0 OR instr(py_full, ?{k}) > 0 OR instr(py_init, ?{k}) > 0)"
+                ));
+            } else {
+                all_cond_parts.push(format!("instr(folded, ?{k}) > 0"));
+            }
         }
         let all_cond = all_cond_parts.join(" AND ");
+        let text_cond = text_cond_parts.join(" AND ");
         let word_params: Vec<&dyn rusqlite::ToSql> =
             words.iter().map(|w| w as &dyn rusqlite::ToSql).collect();
 
@@ -296,8 +324,15 @@ impl ZimTitleStore {
             // remaining keywords filtered inside SQL before LIMIT.
             if let Some(ref upper) = upper {
                 let mut cond = String::from("folded >= ?1 AND folded < ?2");
-                for i in 0..rest.len() {
-                    cond.push_str(&format!(" AND instr(folded, ?{}) > 0", i + 3));
+                for (i, w) in rest.iter().enumerate() {
+                    let k = i + 3;
+                    if use_pinyin && is_py_word(w) {
+                        cond.push_str(&format!(
+                            " AND (instr(folded, ?{k}) > 0 OR instr(py_full, ?{k}) > 0 OR instr(py_init, ?{k}) > 0)"
+                        ));
+                    } else {
+                        cond.push_str(&format!(" AND instr(folded, ?{k}) > 0"));
+                    }
                 }
                 let limit_idx = rest.len() + 3;
                 let order_sql = if rest.is_empty() {
@@ -327,9 +362,10 @@ impl ZimTitleStore {
                     }) {
                         for (id, path, title, folded) in rows.flatten() {
                             seen_ids.insert(id);
+                            let used_py = any_py_word && !words.iter().all(|w| folded.contains(w.as_str()));
                             let inexact = u8::from(!(rest.is_empty() && folded == *first));
                             let rank = Rank {
-                                pinyin: 0,
+                                pinyin: u8::from(used_py),
                                 tier: 0,
                                 kind: 0,
                                 inexact,
@@ -342,7 +378,7 @@ impl ZimTitleStore {
             }
 
             // 2. If prefix matches are fewer than `limit`, fetch remaining non-prefix matches
-            // with ALL keywords applied inside SQL before LIMIT.
+            // with ALL keywords applied inside SQL before LIMIT. Text matches sort ahead of pinyin-only matches.
             if hits.len() < limit {
                 let need = (limit - hits.len()) as i64;
                 let (cond, limit_idx) = if upper.is_some() {
@@ -353,8 +389,13 @@ impl ZimTitleStore {
                 } else {
                     (all_cond.clone(), words.len() + 1)
                 };
+                let order_sql = if any_py_word {
+                    format!("CASE WHEN ({text_cond}) THEN 0 ELSE 1 END, length(folded), id")
+                } else {
+                    "length(folded), id".to_string()
+                };
                 let sql = format!(
-                    "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY length(folded), id LIMIT ?{limit_idx}"
+                    "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY {order_sql} LIMIT ?{limit_idx}"
                 );
                 let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(words.len() + 2);
                 for w in words {
@@ -378,10 +419,11 @@ impl ZimTitleStore {
                                 continue;
                             }
                             seen_ids.insert(id);
+                            let used_py = any_py_word && !words.iter().all(|w| folded.contains(w.as_str()));
                             let tier = u8::from(!folded.starts_with(first.as_str()));
                             let inexact = u8::from(!(rest.is_empty() && folded == *first));
                             let rank = Rank {
-                                pinyin: 0,
+                                pinyin: u8::from(used_py),
                                 tier,
                                 kind: 0,
                                 inexact,
@@ -408,7 +450,21 @@ impl ZimTitleStore {
                 }
                 for name in names {
                     let f = fold(name);
-                    if words.iter().all(|w| f.contains(w.as_str())) {
+                    let py_pair = if any_py_word { Some(crate::pinyin::pinyin_key(name)) } else { None };
+                    let mut used_py = false;
+                    let matched = words.iter().all(|w| {
+                        if f.contains(w.as_str()) {
+                            return true;
+                        }
+                        if let Some((ref pf, ref pi)) = py_pair {
+                            if is_py_word(w) && (pf.contains(w.as_str()) || pi.contains(w.as_str())) {
+                                used_py = true;
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if matched {
                         let already_in_db = conn
                             .prepare(&path_check_sql)
                             .ok()
@@ -427,7 +483,7 @@ impl ZimTitleStore {
                             let tier = u8::from(!f.starts_with(first.as_str()));
                             let inexact = u8::from(!(rest.is_empty() && f == *first));
                             let rank = Rank {
-                                pinyin: 0,
+                                pinyin: u8::from(used_py),
                                 tier,
                                 kind: 0,
                                 inexact,
@@ -571,23 +627,27 @@ mod tests {
                      path TEXT NOT NULL,
                      title TEXT NOT NULL,
                      folded TEXT NOT NULL,
-                     node_id TEXT NOT NULL
+                     node_id TEXT NOT NULL,
+                     py_full TEXT NOT NULL,
+                     py_init TEXT NOT NULL
                  );",
             )
             .unwrap();
             let tx = conn.transaction().unwrap();
             {
                 let mut stmt = tx
-                    .prepare("INSERT INTO titles (path, title, folded, node_id) VALUES (?1, ?2, ?3, ?4)")
+                    .prepare("INSERT INTO titles (path, title, folded, node_id, py_full, py_init) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
                     .unwrap();
                 for i in 0..3000usize {
                     let title = format!("如何完成测试条目{i:04}");
                     let path = format!("A/item_{i:04}");
-                    stmt.execute(params![path, title, fold(&title), format!("n{i}")])
+                    let (pf, pi) = crate::pinyin::pinyin_key(&title);
+                    stmt.execute(params![path, title, fold(&title), format!("n{i}"), pf, pi])
                         .unwrap();
                 }
                 let target = "如何齐步行军";
-                stmt.execute(params!["A/march", target, fold(target), "nmarch"])
+                let (pf, pi) = crate::pinyin::pinyin_key(target);
+                stmt.execute(params!["A/march", target, fold(target), "nmarch", pf, pi])
                     .unwrap();
             }
             tx.execute(
@@ -621,6 +681,16 @@ mod tests {
         let (t3, h3) = store.search(&[fold("如何")], &aliases, 50);
         assert_eq!(t3, 3001);
         assert_eq!(h3.len(), 50);
+
+        // Pinyin full-spelling and initials search when enabled.
+        let (tp1, hp1) = store.search_with_pinyin(&["qibuxingjun".into()], &aliases, 50, true);
+        assert_eq!(tp1, 1);
+        assert_eq!(hp1[0].1, "A/march");
+        let (tp2, hp2) = store.search_with_pinyin(&["qbxj".into()], &aliases, 50, true);
+        assert_eq!(tp2, 1);
+        assert_eq!(hp2[0].1, "A/march");
+        let (tp_off, _) = store.search_with_pinyin(&["qbxj".into()], &aliases, 50, false);
+        assert_eq!(tp_off, 0);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&tmp);

@@ -2880,14 +2880,26 @@ fn add_notes_library(state: &AppState, title: &str, requested_id: Option<&str>) 
             candidate
         };
         let lib = Library { id, kind: "notes".into(), title, source: String::new(), tree: String::new(), exts: Vec::new(), max_mb: 0, writable: true, remote: String::new(), ..Default::default() };
-        libs.push(lib.clone());
+        let repo_dir = state.data_dir.join("repos").join(&lib.id);
+        let existed_repo = repo_dir.exists();
+        if let Err(e) = state.notes(&lib) {
+            if !existed_repo {
+                let _ = std::fs::remove_dir_all(&repo_dir);
+            }
+            return Err(e);
+        }
+        let mut candidate = libs.clone();
+        candidate.push(lib.clone());
+        if let Err(e) = state.write_registry(&candidate) {
+            state.notes.write().unwrap().remove(&lib.id);
+            if !existed_repo {
+                let _ = std::fs::remove_dir_all(&repo_dir);
+            }
+            return Err(e);
+        }
+        *libs = candidate;
         lib
     };
-    if let Err(e) = state.notes(&lib) {
-        state.libraries.write().unwrap().retain(|l| l.id != lib.id);
-        return Err(e);
-    }
-    state.save_registry()?;
     Ok(lib)
 }
 
@@ -3220,6 +3232,14 @@ pub async fn trash_list(lib: String, state: State<'_, AppState>) -> Result<Vec<T
         .into_iter()
         .map(|t| TrashItemDto { entry: t.entry, rel: t.rel, kind: t.kind, time: t.time })
         .collect())
+}
+
+/// Total number of cleanable files currently inside `.smart-library/trash`,
+/// including trashed attachments hidden from the restorable document list.
+#[tauri::command]
+pub async fn trash_cleanable_count(lib: String, state: State<'_, AppState>) -> Result<usize, String> {
+    let f = rw_folder(&state, &lib)?.ok_or("只有读写模式的外部文件夹有回收站")?;
+    Ok(f.trash_file_count())
 }
 
 #[derive(Serialize)]
@@ -6369,6 +6389,7 @@ pub struct QuickDto {
     /// matches in every library (also those not shown)
     libraries: Vec<LibCountDto>,
     total: usize,
+    max_limit: usize,
     millis: f64,
     items: Vec<QuickItemDto>,
     /// large ZIM libraries whose disk title index is not ready yet
@@ -6444,7 +6465,7 @@ pub async fn quick_search(
                     (0, Vec::new())
                 } else {
                     let aliases = state.library_aliases(l);
-                    store.search(&words, &aliases, limit)
+                    store.search_with_pinyin(&words, &aliases, limit, use_pinyin)
                 };
                 if let Some((wl, w)) = &within {
                     if &l.id == wl {
@@ -6572,6 +6593,7 @@ pub async fn quick_search(
     Ok(QuickDto {
         libraries: counts,
         total,
+        max_limit: 5000,
         millis: start.elapsed().as_secs_f64() * 1000.0,
         items,
         building,
@@ -9951,6 +9973,76 @@ mod library_id_tests {
         // 2. Normal unbind (`delete_local = false`) must also never delete `repos/old-idx/index`.
         unbind_library_inner(&state, "new-idx", false).unwrap();
         assert!(src_dir.join("a.md").is_file(), "normal unbind must never delete user source named `index`");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_index_dirs_blocks_source_overlapping_index_dir() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-index-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        let src_dir = data.join("repos").join("lib-a").join("index");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let state = AppState::new(cfg, data.clone());
+        state.libraries.write().unwrap().push(Library {
+            id: "lib-a".into(),
+            kind: "folder".into(),
+            title: "Lib A".into(),
+            source: src_dir.to_string_lossy().into_owned(),
+            tree: String::new(),
+            exts: Vec::new(),
+            max_mb: 0,
+            writable: false,
+            remote: String::new(),
+            cloned_by_app: false,
+            id_fallbacks: Vec::new(),
+            custom_title: false,
+        });
+        assert!(
+            index_cmds::check_index_dirs_not_overlapping_sources(&state, &src_dir).is_err(),
+            "index build must refuse when index dir overlaps a bound source"
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn add_notes_library_rolls_back_on_registry_save_failure_and_retry_succeeds() {
+        let tmp = std::env::temp_dir().join(format!(
+            "smart-library-add-notes-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg = tmp.join("cfg");
+        let data = tmp.join("data");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let state = AppState::new(cfg.clone(), data.clone());
+
+        let blocker = cfg.join("libraries.json.tmp");
+        std::fs::create_dir_all(&blocker).unwrap();
+        assert!(add_notes_library(&state, "我的笔记", Some("my-notes")).is_err());
+        assert!(state.libraries.read().unwrap().is_empty());
+        assert!(!data.join("repos").join("my-notes").exists());
+
+        // Clear the write failure and retry with the exact same title & ID.
+        std::fs::remove_dir_all(&blocker).unwrap();
+        let created = add_notes_library(&state, "我的笔记", Some("my-notes")).unwrap();
+        assert_eq!(created.id, "my-notes");
+        assert!(data.join("repos").join("my-notes").join("notes.db").is_file());
 
         drop(state);
         let _ = std::fs::remove_dir_all(&tmp);

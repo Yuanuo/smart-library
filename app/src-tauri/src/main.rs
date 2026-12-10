@@ -212,6 +212,7 @@ fn main() {
             commands::set_dynasty_text,
             commands::delete_folder_dir,
             commands::trash_list,
+            commands::trash_cleanable_count,
             commands::trash_restore,
             commands::check_file_path,
             commands::file_name_rules,
