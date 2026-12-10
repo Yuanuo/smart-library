@@ -4,6 +4,7 @@
   // and loaded when the first board is opened. It is saved a moment after every
   // change to the drawing (not for moving the view or selecting), and with Ctrl+S.
   import { onMount, onDestroy, untrack } from "svelte";
+  import { ask } from "@tauri-apps/plugin-dialog";
   import * as api from "./api.js";
   import TitleLink from "./TitleLink.svelte";
   import Icon from "./Icon.svelte";
@@ -213,10 +214,18 @@
                 const raw = (element?.link || "").trim();
                 if (/^https?:\/\//i.test(raw)) {
                   const mode = settings.externalLink || "window";
-                  const op = mode === "browser"
-                    ? api.openExternalUrl(raw)
-                    : api.openExternalWindow(raw, !!settings.aiOn);
-                  op.catch(() => {});
+                  if (mode === "ask") {
+                    ask(`将要打开外部链接：\n${raw}`, {
+                      title: "打开外部链接", kind: "info", okLabel: "内置窗口打开", cancelLabel: "取消",
+                    }).then((ok) => {
+                      if (ok) api.openExternalWindow(raw, !!settings.aiOn).catch(() => {});
+                    }).catch(() => {});
+                  } else {
+                    const op = mode === "browser"
+                      ? api.openExternalUrl(raw)
+                      : api.openExternalWindow(raw, !!settings.aiOn);
+                    op.catch(() => {});
+                  }
                 }
               },
               UIOptions: { canvasActions: { loadScene: false } },

@@ -258,10 +258,18 @@
     }
     if (/^https?:\/\//i.test(href)) {
       const mode = settings.externalLink || "window";
-      const op = mode === "browser"
-        ? api.openExternalUrl(href)
-        : api.openExternalWindow(href, !!settings.aiOn);
-      op.catch(() => {});
+      if (mode === "ask") {
+        ask(`将要打开外部链接：\n${href}`, {
+          title: "打开外部链接", kind: "info", okLabel: "内置窗口打开", cancelLabel: "取消",
+        }).then((ok) => {
+          if (ok) api.openExternalWindow(href, !!settings.aiOn).catch(() => {});
+        }).catch(() => {});
+      } else {
+        const op = mode === "browser"
+          ? api.openExternalUrl(href)
+          : api.openExternalWindow(href, !!settings.aiOn);
+        op.catch(() => {});
+      }
     }
   }
 

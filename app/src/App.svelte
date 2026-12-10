@@ -227,7 +227,7 @@
    * in a reader the searches start from it: Ctrl+G / Shift twice = title
    * quick search, Ctrl+H = full-text search.
    */
-  function shortcut(type, text = "") {
+  function shortcut(type, text = "", src = null) {
     if (binding) return;
     const query = text.slice(0, 200);
     if (type === "quick") query ? readerAction({ type: "quick", text: query }) : openQuickSearch();
@@ -268,37 +268,43 @@
     else if (type === "font-up") updateSettings({ readerSize: Math.min(72, (settings.readerSize || 19) + 1) });
     else if (type === "font-down") updateSettings({ readerSize: Math.max(14, (settings.readerSize || 19) - 1) });
     else if (type === "find-in-page") api.findInPage().catch(() => {});
-    else if (type.startsWith("sel-")) selectionShortcut(type, text);
+    else if (type.startsWith("sel-")) selectionShortcut(type, text, src);
     else docShortcut(type);
   }
 
   /** Shortcuts that operate on the current text selection in reader or editor. */
-  function selectionShortcut(type, text) {
+  function selectionShortcut(type, text, src = null) {
     if (!text) {
       notice = "先选中一段文字。";
       return;
     }
     const c = workspace.ws.current;
-    const libInfo = c ? libraries.find((l) => l.id === c.lib) : null;
-    const vol = c
-      ? { lib: c.lib, kind: libInfo?.kind, book_id: c.bookId ?? null, path: c.path, title: c.title, author: c.author ?? "" }
-      : {};
-    const lb = workspace.currentLine();
+    const hasSrcVol = !!(src?.vol && src.vol.lib);
+    const libInfo = hasSrcVol
+      ? libraries.find((l) => l.id === src.vol.lib)
+      : (c ? libraries.find((l) => l.id === c.lib) : null);
+    const vol = hasSrcVol
+      ? { ...src.vol, kind: src.vol.kind ?? libInfo?.kind }
+      : (c
+        ? { lib: c.lib, kind: libInfo?.kind, book_id: c.bookId ?? null, path: c.path, title: c.title, author: c.author ?? "" }
+        : {});
+    const hasDoc = hasSrcVol || !!c;
+    const lb = hasSrcVol ? (src.lb ?? "") : workspace.currentLine();
     if (type === "sel-note") readerAction({ type: "note", text, vol, lb });
     else if (type === "sel-diary") readerAction({ type: "diary", text, vol, lb });
     else if (type === "sel-note-last") readerAction({ type: "note-last", text, vol, lb });
     else if (type === "sel-clip") {
-      if (!c) { notice = "先打开一篇文档。"; return; }
+      if (!hasDoc) { notice = "先打开一篇文档。"; return; }
       markAction({ type: "clip", text, vol, lb });
     }
     else if (type === "sel-pinyin") readerAction({ type: "pinyin", text });
     else if (type === "sel-phrase") readerAction({ type: "phrase", text: text.slice(0, 200), vol });
     else if (type === "sel-book") {
-      if (!c) { notice = "先打开一篇文档。"; return; }
+      if (!hasDoc) { notice = "先打开一篇文档。"; return; }
       readerAction({ type: "book", text: text.slice(0, 200), vol });
     }
     else if (type === "sel-parent") {
-      if (!c) { notice = "先打开一篇文档。"; return; }
+      if (!hasDoc) { notice = "先打开一篇文档。"; return; }
       readerAction({ type: "parent", text: text.slice(0, 200), vol });
     }
     else if (type === "sel-ai-send" || type === "sel-ai-append" || type === "sel-ai-explain") {
@@ -1002,7 +1008,7 @@
       }),
       listen("popout-shortcut", (e) => {
         focusMain();
-        shortcut(e.payload.type, e.payload.text || "");
+        shortcut(e.payload.type, e.payload.text || "", e.payload);
       }),
       listen("panel-open", (e) => {
         focusMain();

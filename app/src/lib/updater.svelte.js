@@ -8,6 +8,7 @@ const PERIODIC_CHECK_MS = 6 * 60 * 60 * 1000;
 
 export const updateState = $state({ phase: "idle", visible: false, version: "", notes: "", error: "", downloaded: 0, total: 0 });
 let update = null;
+let checking = false;
 
 export function compareVersions(a, b) {
   const parse = (v) => {
@@ -56,19 +57,25 @@ export function startPeriodicUpdateChecks(intervalMs = PERIODIC_CHECK_MS) {
 }
 
 export async function checkUpdates(manual = false) {
-  if (["checking", "downloading", "ready", "installing"].includes(updateState.phase)) {
+  if (checking || ["checking", "downloading", "ready", "installing"].includes(updateState.phase)) {
     if (manual) updateState.visible = true;
     return;
   }
+  checking = true;
   const keepPending = !manual && update && updateState.phase === "available";
-  if (!keepPending) {
-    if (update) { await update.close().catch(() => {}); update = null; }
-    updateState.phase = "checking";
-    updateState.error = "";
-  }
-  if (manual) updateState.visible = true;
   try {
+    if (!keepPending) {
+      if (update) { await update.close().catch(() => {}); update = null; }
+      updateState.phase = "checking";
+      updateState.error = "";
+    }
+    if (manual) updateState.visible = true;
     const next = await check({ timeout: 15000 });
+    // User may have started downloading/installing a pending update while a background check was in flight.
+    if (["downloading", "ready", "installing", "installed"].includes(updateState.phase)) {
+      if (next && next !== update) { await next.close().catch(() => {}); }
+      return;
+    }
     if (next) {
       if (update && update !== next) { await update.close().catch(() => {}); }
       update = next;
@@ -87,10 +94,12 @@ export async function checkUpdates(manual = false) {
       updateState.phase = "current";
     }
   } catch (e) {
-    if (!keepPending) {
+    if (!keepPending && !["downloading", "ready", "installing", "installed"].includes(updateState.phase)) {
       updateState.phase = "error";
       updateState.error = String(e);
     }
+  } finally {
+    checking = false;
   }
 }
 

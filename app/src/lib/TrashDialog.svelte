@@ -104,7 +104,11 @@
     notice = "";
     try {
       notice = await api.emptyFolderTrash(lib);
-      items = [];
+      try {
+        items = await api.trashList(lib);
+      } catch {
+        // Keep the operation notice intact if reloading the list fails.
+      }
     } catch (e) {
       error = String(e);
     } finally {

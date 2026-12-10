@@ -69,12 +69,23 @@
     }).catch((e) => { closeError = String(e); });
     // shortcuts are carried out by the main window
     const offKeys = installShortcuts((type) => {
+      const vol = { lib: p.lib, node_id: p.nodeId, path: p.path, book_id: p.bookId, title, author: "" };
       // about this window's document: its tags and bookmark; closing closes this window
-      if (type === "tag" || type === "bookmark") return forward({ type, lb: lastLb, vol: { lib: p.lib, node_id: p.nodeId, path: p.path, book_id: p.bookId, title, author: "" } });
+      if (type === "tag" || type === "bookmark") return forward({ type, lb: lastLb, vol });
       if (type === "close") return win.close();
-      if (type === "props" || type === "locate" || type === "next-tab" || type === "prev-tab" || type === "nav-back" || type === "nav-forward") return;
+      if (type === "find-in-page") { api.findInPage().catch(() => {}); return; }
+      if (type === "snapshot") { p.snapshotSeq = (p.snapshotSeq || 0) + 1; return; }
+      if (
+        type === "props" || type === "locate" || type === "next-tab" || type === "prev-tab"
+        || type === "nav-back" || type === "nav-forward"
+        || type === "split-right" || type === "split-below" || type === "popout"
+      ) return;
       const sel = readerSelection();
-      emit("popout-shortcut", { type, text: type.startsWith("sel-") ? sel : sel.slice(0, 200) });
+      if (type.startsWith("sel-")) {
+        emit("popout-shortcut", { type, text: sel, vol, lb: lastLb });
+      } else {
+        emit("popout-shortcut", { type, text: sel.slice(0, 200) });
+      }
     });
     return () => {
       un1.then((f) => f());

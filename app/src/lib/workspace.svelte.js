@@ -1687,7 +1687,7 @@ export function openActiveSnapshot() {
   const panel = dv?.activePanel;
   if (!panel) return false;
   const st = states[panel.id];
-  if (!st) return false;
+  if (!st || !docStates[panel.id]?.writable) return false;
   st.snapshotSeq = ++snapshotSeq;
   return true;
 }
