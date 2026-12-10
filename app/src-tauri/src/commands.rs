@@ -9570,7 +9570,7 @@ mod library_id_tests {
         let data = tmp.join("data");
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::create_dir_all(&data).unwrap();
-        let state = AppState::new(cfg.clone(), data.clone());
+        let mut state = AppState::new(cfg.clone(), data.clone());
 
         assert!(reject_internal_app_path(&data.join("newsub").join("deep").join("out.smartbak"), &state, "备份").is_err());
         assert!(reject_internal_app_path(&cfg.join("nested").join("mcp.json"), &state, "导出").is_err());
@@ -9578,10 +9578,9 @@ mod library_id_tests {
         assert!(reject_internal_app_path(&tmp.join("exports").join("ok.smartlib"), &state, "导出").is_ok());
 
         // Relative paths must anchor against current_dir rather than bypassing the check.
-        let cwd = std::env::current_dir().unwrap();
-        let rel_state = AppState::new(cfg.clone(), cwd.clone());
-        assert!(reject_internal_app_path(Path::new("nonexistent-sub/out.smartbak"), &rel_state, "备份").is_err());
-        drop(rel_state);
+        let prev_cfg = std::mem::replace(&mut state.config_dir, std::env::current_dir().unwrap());
+        assert!(reject_internal_app_path(Path::new("nonexistent-sub/out.smartbak"), &state, "备份").is_err());
+        state.config_dir = prev_cfg;
 
         // Symlink pointing inside data_dir followed by `..` must still resolve inside data_dir.
         let inner_sub = data.join("sub");
