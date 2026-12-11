@@ -91,8 +91,8 @@ export const simulateImportPackage = (path, mode = "notes", dest = null, title =
   invoke("simulate_import_package", { path, mode, dest: dest || null, title: title || null, libraryId: libraryId || null });
 export const importPackage = (path, lib = null, parent = null, title = null, libraryId = "") =>
   invoke("import_package", { path, lib, parent, title, libraryId });
-export const importDirAsFolder = (path, dest, title = null, writable = false, libraryId = "") =>
-  invoke("import_dir_as_folder", { path, dest, title, writable, libraryId });
+export const importDirAsFolder = (path, dest, title = null, writable = false, libraryId = "", conflictPolicy = null) =>
+  invoke("import_dir_as_folder", { path, dest, title, writable, libraryId, conflictPolicy: conflictPolicy || null });
 export const gitCheck = (customPath = null) => invoke("git_check", { customPath });
 export const gitDefaultDir = (url) => invoke("git_default_dir", { url });
 export const gitInspectDir = (path) => invoke("git_inspect_dir", { path });

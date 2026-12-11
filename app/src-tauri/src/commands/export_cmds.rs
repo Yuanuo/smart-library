@@ -651,6 +651,7 @@ pub struct ImportSimulationDto {
     attachments: usize,
     total_bytes: u64,
     package_id: Option<String>,
+    dest_non_empty: bool,
     blocking_errors: Vec<String>,
     warnings: Vec<String>,
     conflict_files: Vec<String>,
@@ -737,6 +738,7 @@ pub async fn simulate_import_package(
             attachments: sim.attachments,
             total_bytes: sim.total_bytes,
             package_id: sim.package_id,
+            dest_non_empty: sim.dest_non_empty,
             blocking_errors: sim.blocking_errors,
             warnings: sim.warnings,
             conflict_files: sim.conflict_files,
@@ -801,7 +803,11 @@ pub async fn import_package(
 ) -> Result<ImportDone, String> {
     let mut pkg = tauri::async_runtime::spawn_blocking({
         let path = path.clone();
-        move || smart_library_core::exchange::Package::open(Path::new(&path))
+        move || {
+            let mut p = smart_library_core::exchange::Package::open(Path::new(&path))?;
+            p.verify_hashes()?;
+            Ok::<_, String>(p)
+        }
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -920,7 +926,9 @@ pub async fn import_package(
     }
 }
 
-/// Extract a `.smartdir` package into an empty local directory and bind it as a local folder library.
+/// Extract a `.smartdir` package into a local directory and bind it as a local folder library.
+/// When `dest` already contains files, `conflict_policy` (`keep_both` | `keep_existing` | `overwrite`)
+/// governs how conflicting filenames are handled.
 #[tauri::command]
 pub async fn import_dir_as_folder(
     path: String,
@@ -928,25 +936,36 @@ pub async fn import_dir_as_folder(
     title: Option<String>,
     writable: Option<bool>,
     library_id: Option<String>,
+    conflict_policy: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ImportDone, String> {
     let dest_trimmed = dest.trim().trim_matches('"');
     if dest_trimmed.is_empty() {
-        return Err("请指定目标空文件夹".into());
+        return Err("请指定目标文件夹".into());
     }
     let dest_path = Path::new(dest_trimmed);
     let created = !dest_path.exists();
+    let mut non_empty = false;
     if created {
         std::fs::create_dir_all(dest_path).map_err(|e| format!("无法创建目标文件夹 {}：{}", dest_trimmed, e))?;
     } else {
-        // The dialog and the export format promise an empty folder; extracting
-        // into an existing one could overwrite unrelated files.
         let mut entries = std::fs::read_dir(dest_path)
             .map_err(|e| format!("无法读取目标文件夹 {}：{}", dest_trimmed, e))?;
         if entries.next().is_some() {
-            return Err(format!("目标文件夹不是空的：{}", dest_trimmed));
+            non_empty = true;
         }
     }
+    let resolved_policy = if non_empty {
+        let raw = conflict_policy
+            .as_deref()
+            .ok_or_else(|| format!("目标文件夹不是空的（{}），请先选择冲突处理方式（保留两份 / 保留源数据 / 覆盖）", dest_trimmed))?;
+        Some(
+            smart_library_core::exchange::ConflictPolicy::parse(raw)
+                .ok_or_else(|| format!("不支持的冲突处理方式：{}", raw))?,
+        )
+    } else {
+        None
+    };
     let canon = match folder::canonical(dest_trimmed) {
         Ok(c) => c,
         Err(e) => {
@@ -981,7 +1000,14 @@ pub async fn import_dir_as_folder(
             }
             let pkg_title = pkg.title();
             let filter = pkg.dir_filter();
-            let count = smart_library_core::exchange::extract_dir_package(&mut pkg, Path::new(&canon))?;
+            let count = match resolved_policy {
+                Some(policy) => smart_library_core::exchange::extract_dir_package_with_policy(
+                    &mut pkg,
+                    Path::new(&canon),
+                    policy,
+                )?,
+                None => smart_library_core::exchange::extract_dir_package(&mut pkg, Path::new(&canon))?,
+            };
             Ok::<_, String>((count, pkg_title, filter))
         }
     })

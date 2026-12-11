@@ -98,6 +98,7 @@
   let importTitle = $state("");
   let importDest = $state("");
   let importWritable = $state(false);
+  let importConflictPolicy = $state("keep_both"); // "keep_both" | "keep_existing" | "overwrite"
 
   async function runImportSim() {
     if (kind !== "import" || !pkgPath || !pkgInfo) {
@@ -652,7 +653,8 @@
       if (kind === "import") {
         const libTitle = importTitle.trim() || null;
         if (pkgInfo.kind === "smartdir" && importMode === "folder") {
-          const res = await api.importDirAsFolder(pkgPath, importDest, libTitle, importWritable, libraryId);
+          const policy = importSim?.dest_non_empty ? importConflictPolicy : null;
+          const res = await api.importDirAsFolder(pkgPath, importDest, libTitle, importWritable, libraryId, policy);
           onbound(res.status, { imported: true, title: res.title, count: res.notes, unit: "个文件" });
         } else {
           const res = await api.importPackage(pkgPath, null, null, libTitle, libraryId);
@@ -1179,6 +1181,18 @@
               <p class="field-msg ok" style="margin: 0;">
                 模拟预检通过：预计导入 {importSim.docs} {pkgInfo.kind === "smartdir" && importMode === "folder" ? "个文件" : "篇文档"}{importSim.attachments ? `、${importSim.attachments} 个附件` : ""}（{sizeText(importSim.total_bytes)}）。
               </p>
+              {#if importSim.dest_non_empty}
+                <div style="margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line);">
+                  <p class="field-msg" style="margin: 0 0 6px; color: var(--accent);">
+                    目标文件夹已有文件{importSim.conflict_files?.length ? `（其中 ${importSim.conflict_files.length} 个同名冲突：${importSim.conflict_files.slice(0, 5).join("、")}${importSim.conflict_files.length > 5 ? " 等" : ""}）` : ""}，请选择冲突处理方式：
+                  </p>
+                  <div class="gh-seg" role="radiogroup" aria-label="冲突处理方式">
+                    <button type="button" role="radio" aria-checked={importConflictPolicy === "keep_both"} class:active={importConflictPolicy === "keep_both"} onclick={() => (importConflictPolicy = "keep_both")} disabled={busy}>保留两份（自动重命名）</button>
+                    <button type="button" role="radio" aria-checked={importConflictPolicy === "keep_existing"} class:active={importConflictPolicy === "keep_existing"} onclick={() => (importConflictPolicy = "keep_existing")} disabled={busy}>保留源数据（跳过同名）</button>
+                    <button type="button" role="radio" aria-checked={importConflictPolicy === "overwrite"} class:active={importConflictPolicy === "overwrite"} onclick={() => (importConflictPolicy = "overwrite")} disabled={busy}>保留新数据（覆盖）</button>
+                  </div>
+                </div>
+              {/if}
               {#if importSim.warnings?.length}
                 <ul class="muted" style="margin: 6px 0 0; padding-left: 18px; font-size: 12.5px;">
                   {#each importSim.warnings as w, i (i)}<li>{w}</li>{/each}

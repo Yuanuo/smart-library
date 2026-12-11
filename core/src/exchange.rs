@@ -445,6 +445,7 @@ pub struct PackageWriter {
     total_bytes: u64,
     max_entry_bytes: u64,
     max_package_bytes: u64,
+    hashes: std::collections::BTreeMap<String, String>,
 }
 
 impl Drop for PackageWriter {
@@ -487,6 +488,7 @@ impl PackageWriter {
                         total_bytes: 0,
                         max_entry_bytes: MAX_ENTRY_BYTES,
                         max_package_bytes: MAX_PACKAGE_BYTES,
+                        hashes: std::collections::BTreeMap::new(),
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -567,6 +569,8 @@ impl PackageWriter {
         self.check_write_limits(&name, markdown.len() as u64)?;
         self.zip_mut().start_file(&name, Self::options()).map_err(zerr)?;
         self.zip_mut().write_all(markdown.as_bytes()).map_err(zerr)?;
+        self.hashes
+            .insert(name.clone(), crate::sha256::hex_of_bytes(markdown.as_bytes()));
         Ok(name)
     }
 
@@ -574,7 +578,10 @@ impl PackageWriter {
     pub fn add_file(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         self.check_write_limits(name, bytes.len() as u64)?;
         self.zip_mut().start_file(name, Self::options_for(name)).map_err(zerr)?;
-        self.zip_mut().write_all(bytes).map_err(zerr)
+        self.zip_mut().write_all(bytes).map_err(zerr)?;
+        self.hashes
+            .insert(name.to_string(), crate::sha256::hex_of_bytes(bytes));
+        Ok(())
     }
 
     /// Add an empty directory entry (`name` should end with `/`).
@@ -590,11 +597,19 @@ impl PackageWriter {
         self.check_write_limits(&name, content.len() as u64)?;
         self.zip_mut().start_file(&name, Self::options()).map_err(zerr)?;
         self.zip_mut().write_all(content.as_bytes()).map_err(zerr)?;
+        self.hashes
+            .insert(name.clone(), crate::sha256::hex_of_bytes(content.as_bytes()));
         Ok(name)
     }
 
     pub fn finish(mut self, manifest: &Value) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(manifest).map_err(zerr)?;
+        let mut final_manifest = manifest.clone();
+        if !self.hashes.is_empty() {
+            if let Some(obj) = final_manifest.as_object_mut() {
+                obj.insert("hashes".into(), json!(self.hashes));
+            }
+        }
+        let text = serde_json::to_string_pretty(&final_manifest).map_err(zerr)?;
         if text.len() as u64 > MAX_MANIFEST_BYTES {
             return Err(format!(
                 "manifest.json 超过大小上限（{} MB）",
@@ -1539,6 +1554,55 @@ pub fn export_folder_dir(
     Ok(DirExportReport { docs, files, missing_attachments })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    /// Keep both files by renaming the newly imported file (e.g. `note (2).md`).
+    KeepBoth,
+    /// Keep existing file and skip the conflicting imported file.
+    KeepExisting,
+    /// Overwrite existing file with the newly imported file.
+    Overwrite,
+}
+
+impl ConflictPolicy {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "keep_both" => Some(Self::KeepBoth),
+            "keep_existing" => Some(Self::KeepExisting),
+            "overwrite" => Some(Self::Overwrite),
+            _ => None,
+        }
+    }
+}
+
+impl Package {
+    /// Verify SHA-256 checksums recorded in `manifest["hashes"]`, if present.
+    /// Legacy packages without a `hashes` map remain accepted for backwards compatibility.
+    pub fn verify_hashes(&mut self) -> Result<(), String> {
+        let Some(map) = self.manifest.get("hashes").and_then(|v| v.as_object()).cloned() else {
+            return Ok(());
+        };
+        for (name, expected_val) in map {
+            let Some(expected) = expected_val.as_str() else {
+                return Err(format!("数据包校验清单格式无效（{}）", name));
+            };
+            let entry = self
+                .archive
+                .by_name(&name)
+                .map_err(|_| format!("数据包不完整，缺少校验条目：{}", name))?;
+            let (actual, _) = crate::sha256::hex_of_reader(entry)
+                .map_err(|e| format!("读取数据包条目失败（{}）：{}", name, e))?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "数据包文件校验失败（{}）：内容已损坏或被篡改",
+                    name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PackageImportSimulation {
     pub can_import: bool,
@@ -1546,6 +1610,7 @@ pub struct PackageImportSimulation {
     pub attachments: usize,
     pub total_bytes: u64,
     pub package_id: Option<String>,
+    pub dest_non_empty: bool,
     pub blocking_errors: Vec<String>,
     pub warnings: Vec<String>,
     pub conflict_files: Vec<String>,
@@ -1561,6 +1626,9 @@ pub fn simulate_package_import(
         can_import: true,
         ..Default::default()
     };
+    if let Err(e) = pkg.verify_hashes() {
+        sim.blocking_errors.push(e);
+    }
 
     if pkg.is_dir_package() {
         let names = pkg.names();
@@ -1639,10 +1707,7 @@ pub fn simulate_package_import(
                         .push(format!("目标路径不是文件夹：{}", dest.display()));
                 } else if let Ok(mut rd) = std::fs::read_dir(dest) {
                     if rd.next().is_some() {
-                        sim.blocking_errors.push(format!(
-                            "目标文件夹不是空的（{}），请更换空文件夹以避免覆盖已有文件",
-                            dest.display()
-                        ));
+                        sim.dest_non_empty = true;
                     }
                 }
             }
@@ -1734,6 +1799,37 @@ pub fn simulate_package_import(
     Ok(sim)
 }
 
+/// Allocate a non-conflicting sibling path when `ConflictPolicy::KeepBoth` is chosen,
+/// preserving compound suffixes such as `.map.json` and `.board.json`.
+fn unique_keep_both_path(target: &Path) -> std::path::PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new(""));
+    let file_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let lower = file_name.to_ascii_lowercase();
+    let (stem, ext) = if lower.ends_with(".map.json") {
+        (&file_name[..file_name.len() - 9], &file_name[file_name.len() - 9..])
+    } else if lower.ends_with(".board.json") {
+        (&file_name[..file_name.len() - 11], &file_name[file_name.len() - 11..])
+    } else if let Some(dot) = file_name.rfind('.') {
+        if dot > 0 {
+            (&file_name[..dot], &file_name[dot..])
+        } else {
+            (file_name.as_str(), "")
+        }
+    } else {
+        (file_name.as_str(), "")
+    };
+    for n in 2usize.. {
+        let cand = parent.join(format!("{stem} ({n}){ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
 /// Extract a `.smartdir` package into `dest`. `dest` must exist and be completely empty.
 pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, String> {
     if !pkg.is_dir_package() {
@@ -1746,51 +1842,7 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
     if iter.next().is_some() {
         return Err("目标文件夹不为空，请选择一个空目录".into());
     }
-    let names = pkg.names();
-    let res = (|| -> Result<usize, String> {
-        let mut count = 0usize;
-        let mut total: u64 = 0;
-        for name in names {
-            let Some(rel) = name.strip_prefix("data/") else { continue };
-            if rel.is_empty() {
-                continue;
-            }
-            let is_dir_entry = rel.ends_with('/');
-            let clean_rel = rel.trim_end_matches('/');
-            if clean_rel.is_empty() {
-                continue;
-            }
-            if clean_rel.starts_with('/')
-                || clean_rel.contains('\\')
-                || clean_rel
-                    .split('/')
-                    .any(|s| s == ".." || s.contains(':') || is_forbidden_dir_segment(s))
-            {
-                return Err(format!("数据包里有不安全的路径：{}", rel));
-            }
-            let target = clean_rel.split('/').filter(|s| !s.is_empty()).fold(dest.to_path_buf(), |p, s| p.join(s));
-            if is_dir_entry {
-                std::fs::create_dir_all(&target).map_err(|e| format!("{}: {}", target.display(), e))?;
-                continue;
-            }
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
-            }
-            let bytes = pkg.read_bytes(&name)?;
-            total = total.saturating_add(bytes.len() as u64);
-            if total > MAX_PACKAGE_BYTES {
-                return Err(format!(
-                    "数据包解压后超过大小上限（{} GB）",
-                    MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
-                ));
-            }
-            std::fs::write(&target, &bytes).map_err(|e| format!("{}: {}", target.display(), e))?;
-            if !clean_rel.starts_with(&format!("{}/", crate::folder::SIDECAR_DIR)) && !clean_rel.ends_with(crate::folder::DIR_META_FILE) {
-                count += 1;
-            }
-        }
-        Ok(count)
-    })();
+    let res = extract_dir_package_with_policy(pkg, dest, ConflictPolicy::Overwrite);
     if res.is_err() {
         // `dest` was verified empty before extraction; clean up partial output so retry can reuse it.
         if let Ok(rd) = std::fs::read_dir(dest) {
@@ -1805,6 +1857,80 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
         }
     }
     res
+}
+
+/// Extract a `.smartdir` package into `dest` (which may already contain files),
+/// resolving any filename conflicts according to the user-chosen [`ConflictPolicy`].
+pub fn extract_dir_package_with_policy(
+    pkg: &mut Package,
+    dest: &Path,
+    policy: ConflictPolicy,
+) -> Result<usize, String> {
+    if !pkg.is_dir_package() {
+        return Err("这不是文件夹数据包（.smartdir）".into());
+    }
+    if !dest.is_dir() {
+        return Err(format!("目标文件夹不存在：{}", dest.display()));
+    }
+    pkg.verify_hashes()?;
+    let names = pkg.names();
+    let mut count = 0usize;
+    let mut total: u64 = 0;
+    for name in names {
+        let Some(rel) = name.strip_prefix("data/") else { continue };
+        if rel.is_empty() {
+            continue;
+        }
+        let is_dir_entry = rel.ends_with('/');
+        let clean_rel = rel.trim_end_matches('/');
+        if clean_rel.is_empty() {
+            continue;
+        }
+        if clean_rel.starts_with('/')
+            || clean_rel.contains('\\')
+            || clean_rel
+                .split('/')
+                .any(|s| s == ".." || s.contains(':') || is_forbidden_dir_segment(s))
+        {
+            return Err(format!("数据包里有不安全的路径：{}", rel));
+        }
+        let target = clean_rel
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .fold(dest.to_path_buf(), |p, s| p.join(s));
+        if is_dir_entry {
+            std::fs::create_dir_all(&target).map_err(|e| format!("{}: {}", target.display(), e))?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+        }
+        let final_target = if target.exists() {
+            match policy {
+                ConflictPolicy::KeepExisting => continue,
+                ConflictPolicy::KeepBoth => unique_keep_both_path(&target),
+                ConflictPolicy::Overwrite => target,
+            }
+        } else {
+            target
+        };
+        let bytes = pkg.read_bytes(&name)?;
+        total = total.saturating_add(bytes.len() as u64);
+        if total > MAX_PACKAGE_BYTES {
+            return Err(format!(
+                "数据包解压后超过大小上限（{} GB）",
+                MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
+            ));
+        }
+        std::fs::write(&final_target, &bytes)
+            .map_err(|e| format!("{}: {}", final_target.display(), e))?;
+        if !clean_rel.starts_with(&format!("{}/", crate::folder::SIDECAR_DIR))
+            && !clean_rel.ends_with(crate::folder::DIR_META_FILE)
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 fn is_forbidden_dir_segment(seg: &str) -> bool {
@@ -2463,15 +2589,35 @@ mod real {
             pkg.names()
         );
 
-        // 3. Dry-run simulate_package_import detects non-empty destination & conflicting file without writing.
+        // 3. Dry-run simulate_package_import detects non-empty destination & conflicting file without writing,
+        //    and ConflictPolicy resolves conflicts as chosen by the user.
         let non_empty_dest = base.join("dest-non-empty");
         std::fs::create_dir_all(&non_empty_dest).unwrap();
         std::fs::write(non_empty_dest.join("daily.smartdir.tmp"), b"existing").unwrap();
         let mut pkg_sim = Package::open(&out_inside).unwrap();
+        assert!(pkg_sim.manifest["hashes"].is_object(), "exported package must include SHA-256 hashes");
+        pkg_sim.verify_hashes().unwrap();
         let sim = simulate_package_import(&mut pkg_sim, Some(&non_empty_dest)).unwrap();
-        assert!(!sim.can_import);
+        assert!(sim.can_import);
+        assert!(sim.dest_non_empty);
         assert!(sim.conflict_files.iter().any(|f| f == "daily.smartdir.tmp"));
-        assert!(sim.blocking_errors.iter().any(|e| e.contains("不是空的")));
+
+        // 3a. KeepBoth preserves existing file and writes a renamed copy.
+        extract_dir_package_with_policy(&mut pkg_sim, &non_empty_dest, ConflictPolicy::KeepBoth).unwrap();
+        assert_eq!(std::fs::read(non_empty_dest.join("daily.smartdir.tmp")).unwrap(), b"existing");
+        assert_eq!(std::fs::read(non_empty_dest.join("daily.smartdir (2).tmp")).unwrap(), b"user file");
+
+        // 3b. KeepExisting skips conflicting file.
+        let dest_keep_old = base.join("dest-keep-old");
+        std::fs::create_dir_all(&dest_keep_old).unwrap();
+        std::fs::write(dest_keep_old.join("daily.smartdir.tmp"), b"keep-old").unwrap();
+        extract_dir_package_with_policy(&mut pkg_sim, &dest_keep_old, ConflictPolicy::KeepExisting).unwrap();
+        assert_eq!(std::fs::read(dest_keep_old.join("daily.smartdir.tmp")).unwrap(), b"keep-old");
+        assert!(!dest_keep_old.join("daily.smartdir (2).tmp").exists());
+
+        // 3c. Overwrite replaces conflicting file with imported content.
+        extract_dir_package_with_policy(&mut pkg_sim, &dest_keep_old, ConflictPolicy::Overwrite).unwrap();
+        assert_eq!(std::fs::read(dest_keep_old.join("daily.smartdir.tmp")).unwrap(), b"user file");
 
         // 4. Dry-run on an empty destination passes and does not create files.
         let empty_dest = base.join("dest-empty");
