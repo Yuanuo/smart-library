@@ -790,27 +790,21 @@ struct ProgressDto {
 mod index_cmds;
 pub use index_cmds::*;
 
-#[path = "commands/export_cmds.rs"]
 mod export_cmds;
 pub use export_cmds::*;
 
-#[path = "commands/git_cmds.rs"]
 mod git_cmds;
 pub use git_cmds::*;
 
-#[path = "commands/ai_cmds.rs"]
 mod ai_cmds;
 pub use ai_cmds::*;
 
-#[path = "commands/dict_cmds.rs"]
 mod dict_cmds;
 pub use dict_cmds::*;
 
-#[path = "commands/backup_cmds.rs"]
 mod backup_cmds;
 pub use backup_cmds::*;
 
-#[path = "commands/node_cmds.rs"]
 mod node_cmds;
 pub use node_cmds::*;
 
