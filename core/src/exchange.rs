@@ -1038,12 +1038,30 @@ pub fn package_top_level_titles(pkg: &mut Package, wrap: bool) -> Vec<String> {
                 continue;
             }
             let custom_title = meta
-                .get(first)
-                .and_then(|v| v.get("title"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+                .get("list")
+                .and_then(|v| v.as_array())
+                .and_then(|list| {
+                    list.iter().find_map(|item| {
+                        let obj = item.as_object()?;
+                        if obj.get("name").and_then(|v| v.as_str()) == Some(first) {
+                            obj.get("title")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .or_else(|| {
+                    meta.get(first)
+                        .and_then(|v| v.get("title"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
             let is_dir = rel.ends_with('/') || clean.contains('/');
             let title = custom_title.unwrap_or_else(|| {
                 if is_dir {
@@ -2089,18 +2107,72 @@ fn merge_dir_meta_json(
             }
             continue;
         }
+        if k == "list" {
+            if let Some(inc_list) = v.as_array() {
+                let mut base_list = base
+                    .get("list")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let item_name = |item: &Value| -> Option<String> {
+                    item.as_object()
+                        .and_then(|o| o.get("name"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.as_str())
+                        .map(String::from)
+                };
+                for item in inc_list {
+                    let Some(orig_name) = item_name(item) else {
+                        continue;
+                    };
+                    if skipped.contains(&orig_name) {
+                        continue;
+                    }
+                    let (target_name, entry) = if let Some(new_name) = renamed.get(&orig_name) {
+                        let mut cloned = item.clone();
+                        if let Some(obj) = cloned.as_object_mut() {
+                            obj.insert("name".into(), Value::String(new_name.clone()));
+                            // A renamed copy must not inherit the original document's ID
+                            // so both documents remain distinct nodes.
+                            obj.remove("id");
+                            obj.remove("node_id");
+                        } else if cloned.is_string() {
+                            cloned = Value::String(new_name.clone());
+                        }
+                        (new_name.clone(), cloned)
+                    } else {
+                        (orig_name, item.clone())
+                    };
+                    if let Some(idx) = base_list
+                        .iter()
+                        .position(|existing| item_name(existing).as_deref() == Some(target_name.as_str()))
+                    {
+                        if policy == ConflictPolicy::Overwrite
+                            || (base_list[idx].is_string() && entry.is_object())
+                        {
+                            base_list[idx] = entry;
+                        }
+                    } else {
+                        base_list.push(entry);
+                    }
+                }
+                base.insert("list".into(), Value::Array(base_list));
+            }
+            continue;
+        }
         if skipped.contains(&k) {
             continue;
         }
         if let Some(new_name) = renamed.get(&k) {
             let mut cloned = v;
-            // A renamed copy must not inherit the original document's `node_id`
+            // A renamed copy must not inherit the original document's ID
             // so both documents remain distinct nodes.
             if let Some(obj) = cloned.as_object_mut() {
+                obj.remove("id");
                 obj.remove("node_id");
             }
             base.insert(new_name.clone(), cloned);
-        } else {
+        } else if policy == ConflictPolicy::Overwrite || !base.contains_key(&k) {
             base.insert(k, v);
         }
     }
@@ -3143,31 +3215,30 @@ mod real {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&dest).unwrap();
 
+        // Populate source folder using the real FolderLibrary APIs (writes `.meta.json` `list` format).
         std::fs::write(src.join("a.md"), "# Incoming\n").unwrap();
-        std::fs::write(
-            src.join(crate::folder::DIR_META_FILE),
-            serde_json::to_string_pretty(&json!({
-                ".": { "order": ["a.md"] },
-                "a.md": { "title": "新标题", "aliases": ["新别名"], "node_id": "node-new" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let src_lib = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+        src_lib.set_dir_meta_title("a.md", Some("新标题")).unwrap();
+        src_lib.set_dir_meta_aliases("a.md", &["新别名".to_string()]).unwrap();
+        let mut src_dims = Dims::new();
+        src_dims.insert("period".into(), vec!["宋".into()]);
+        src_lib.set_dir_meta_dims("a.md", &src_dims).unwrap();
 
         let pkg_path = base.join("meta.smartdir");
-        let lib = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default()).unwrap();
-        export_folder_dir(&lib, "Meta", &[], true, &pkg_path, &mut |_, _, _| {}).unwrap();
+        export_folder_dir(&src_lib, "Meta", &[], true, &pkg_path, &mut |_, _, _| {}).unwrap();
 
+        // Populate destination folder using the real FolderLibrary APIs with distinct metadata.
         std::fs::write(dest.join("a.md"), "# Existing\n").unwrap();
-        std::fs::write(
-            dest.join(crate::folder::DIR_META_FILE),
-            serde_json::to_string_pretty(&json!({
-                ".": { "order": ["a.md"] },
-                "a.md": { "title": "旧标题", "aliases": ["旧别名"], "node_id": "node-old" }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
+        let dest_lib = crate::folder::FolderLibrary::open(&dest, crate::folder::FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+        dest_lib.set_dir_meta_title("a.md", Some("旧标题")).unwrap();
+        dest_lib.set_dir_meta_aliases("a.md", &["旧别名".to_string()]).unwrap();
+        let mut dest_dims = Dims::new();
+        dest_dims.insert("period".into(), vec!["唐".into()]);
+        dest_lib.set_dir_meta_dims("a.md", &dest_dims).unwrap();
 
         let mut pkg = Package::open(&pkg_path).unwrap();
         let sim = simulate_package_import(&mut pkg, Some(&dest)).unwrap();
@@ -3186,14 +3257,33 @@ mod real {
             ".meta.json must be merged, never renamed to .meta (2).json"
         );
 
-        let merged: Value =
-            serde_json::from_str(&std::fs::read_to_string(dest.join(crate::folder::DIR_META_FILE)).unwrap()).unwrap();
-        assert_eq!(merged["a.md"]["title"], "旧标题");
-        assert_eq!(merged["a.md"]["aliases"], json!(["旧别名"]));
-        assert_eq!(merged["a.md"]["node_id"], "node-old");
-        assert_eq!(merged["a (2).md"]["title"], "新标题");
-        assert_eq!(merged["a (2).md"]["aliases"], json!(["新别名"]));
-        assert!(merged["a (2).md"].get("node_id").is_none());
+        // Re-open with FolderLibrary and verify BOTH documents keep their own aliases & props.
+        let reloaded = crate::folder::FolderLibrary::open(&dest, crate::folder::FolderFilter::default()).unwrap();
+        assert_eq!(reloaded.dir_meta_own_aliases("a.md"), vec!["旧别名".to_string()]);
+        assert_eq!(reloaded.dir_meta_dims("a.md").unwrap().get("period"), Some(&vec!["唐".to_string()]));
+        assert_eq!(reloaded.dir_meta_own_aliases("a (2).md"), vec!["新别名".to_string()]);
+        assert_eq!(reloaded.dir_meta_dims("a (2).md").unwrap().get("period"), Some(&vec!["宋".to_string()]));
+
+        // Also verify KeepExisting preserves old metadata and Overwrite replaces it.
+        let dest_keep = base.join("dest-keep");
+        std::fs::create_dir_all(&dest_keep).unwrap();
+        std::fs::write(dest_keep.join("a.md"), "# Existing\n").unwrap();
+        let keep_lib = crate::folder::FolderLibrary::open(&dest_keep, crate::folder::FolderFilter::default())
+            .unwrap()
+            .with_writable(true);
+        keep_lib.set_dir_meta_aliases("a.md", &["旧别名".to_string()]).unwrap();
+        keep_lib.set_dir_meta_dims("a.md", &dest_dims).unwrap();
+        let mut pkg2 = Package::open(&pkg_path).unwrap();
+        extract_dir_package_with_policy(&mut pkg2, &dest_keep, ConflictPolicy::KeepExisting).unwrap();
+        let keep_reloaded = crate::folder::FolderLibrary::open(&dest_keep, crate::folder::FolderFilter::default()).unwrap();
+        assert_eq!(keep_reloaded.dir_meta_own_aliases("a.md"), vec!["旧别名".to_string()]);
+        assert_eq!(keep_reloaded.dir_meta_dims("a.md").unwrap().get("period"), Some(&vec!["唐".to_string()]));
+
+        let mut pkg3 = Package::open(&pkg_path).unwrap();
+        extract_dir_package_with_policy(&mut pkg3, &dest_keep, ConflictPolicy::Overwrite).unwrap();
+        let ov_reloaded = crate::folder::FolderLibrary::open(&dest_keep, crate::folder::FolderFilter::default()).unwrap();
+        assert_eq!(ov_reloaded.dir_meta_own_aliases("a.md"), vec!["新别名".to_string()]);
+        assert_eq!(ov_reloaded.dir_meta_dims("a.md").unwrap().get("period"), Some(&vec!["宋".to_string()]));
 
         let _ = std::fs::remove_dir_all(&base);
     }
