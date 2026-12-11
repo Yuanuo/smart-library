@@ -12,6 +12,7 @@
   import QuickSearch from "./lib/QuickSearch.svelte";
   import { openDictWindow } from "./lib/dictWindow.js";
   import Icon from "./lib/Icon.svelte";
+  import DialogHeader from "./lib/DialogHeader.svelte";
   import RecentDialog from "./lib/RecentDialog.svelte";
   import ViewHistoryDialog from "./lib/ViewHistoryDialog.svelte";
   import SettingsDialog from "./lib/SettingsDialog.svelte";
@@ -411,6 +412,23 @@
   // ---- export and import of libraries
   let exportDlg = $state(null); // { lib, sel, label }
   let importing = $state(false);
+  let importConflictDlg = $state(null); // { path, target, conflicts, policy, title, pathText }
+
+  async function runImportIntoNotes(path, target, conflictPolicy = null) {
+    importing = true;
+    notice = "正在导入…";
+    try {
+      const r = await api.importPackage(path, target.lib, target.parent ?? null, null, "", conflictPolicy);
+      st = r.status;
+      await libPanel?.reloadNode(target.lib, target.key);
+      notice = `已导入到「${r.title}」：${r.notes} 篇笔记。`;
+      api.prepareTitles().catch(() => {});
+    } catch (e) {
+      error = String(e);
+    } finally {
+      importing = false;
+    }
+  }
 
   /** `target`: { lib, parent, key } to import below a place of an internal library. */
   async function importLibrary(target) {
@@ -426,17 +444,29 @@
         ],
       });
       if (!path) return;
-      importing = true;
-      notice = "正在导入…";
-      const r = await api.importPackage(path, target.lib, target.parent ?? null);
-      st = r.status;
-      await libPanel?.reloadNode(target.lib, target.key);
-      notice = `已导入到「${r.title}」：${r.notes} 篇笔记。`;
-      api.prepareTitles().catch(() => {});
+      const sim = await api.simulateImportPackage(path, "notes", null, null, "", target.lib, target.parent ?? null);
+      if (!sim.can_import) {
+        error = (sim.blocking_errors || []).join("\n") || "数据包校验未通过，无法导入。";
+        return;
+      }
+      if (sim.conflict_files?.length > 0) {
+        const libObj = libraries.find((l) => l.id === target.lib);
+        const nodeLabel = target.parent
+          ? (libPanel?.nodePath(target.lib, target.key) || libObj?.title || target.lib)
+          : (libObj?.title || target.lib);
+        importConflictDlg = {
+          path,
+          target,
+          conflicts: sim.conflict_files,
+          policy: "keep_both",
+          title: libObj?.title || target.lib,
+          pathText: nodeLabel,
+        };
+        return;
+      }
+      await runImportIntoNotes(path, target, null);
     } catch (e) {
       error = String(e);
-    } finally {
-      importing = false;
     }
   }
 
@@ -1736,6 +1766,51 @@
     onclose={() => (localGitDlg = null)} />
 {/if}
 
+{#if importConflictDlg}
+  <div class="import-mask" role="dialog" aria-modal="true" aria-label="导入冲突处理">
+    <div class="dialog dialog-shell" style="width: min(500px, 92vw);">
+      <DialogHeader
+        title={`导入冲突：${importConflictDlg.title}`}
+        path={importConflictDlg.pathText}
+        onclose={() => (importConflictDlg = null)} />
+      <div class="dialog-content">
+        <p style="margin: 0 0 8px;">
+          目标位置已存在 {importConflictDlg.conflicts.length} 篇同名笔记：
+        </p>
+        <p class="muted" style="margin: 0 0 12px; font-size: 13px; word-break: break-word;">
+          {importConflictDlg.conflicts.slice(0, 8).join("、")}{importConflictDlg.conflicts.length > 8 ? " 等" : ""}
+        </p>
+        <p style="margin: 0 0 8px; font-size: 13px; font-weight: 500;">请选择处理方式：</p>
+        <div class="import-policy-list" role="radiogroup" aria-label="冲突处理方式">
+          <label class="import-policy-opt">
+            <input type="radio" name="notes-import-policy" value="keep_both" bind:group={importConflictDlg.policy} />
+            <span><strong>保留两份</strong><span class="muted"> — 原笔记不变，新导入文档自动重命名</span></span>
+          </label>
+          <label class="import-policy-opt">
+            <input type="radio" name="notes-import-policy" value="keep_existing" bind:group={importConflictDlg.policy} />
+            <span><strong>保留源数据</strong><span class="muted"> — 跳过同名文档，仅导入不冲突的内容</span></span>
+          </label>
+          <label class="import-policy-opt">
+            <input type="radio" name="notes-import-policy" value="overwrite" bind:group={importConflictDlg.policy} />
+            <span><strong>保留新数据（覆盖）</strong><span class="muted"> — 用导入内容替换同名原文档</span></span>
+          </label>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="button" onclick={() => (importConflictDlg = null)}>取消</button>
+        <button
+          type="button"
+          class="primary"
+          onclick={async () => {
+            const dlg = importConflictDlg;
+            importConflictDlg = null;
+            if (dlg) await runImportIntoNotes(dlg.path, dlg.target, dlg.policy);
+          }}>继续导入</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 {#if importing}
   <div class="import-mask" role="dialog" aria-modal="true" aria-label="正在导入">
     <div class="dialog dialog-shell import-busy">
@@ -1958,6 +2033,13 @@
     animation: sl-fade-in var(--dur-fast, 120ms) var(--ease-out, ease-out);
   }
   .import-busy { width: min(380px, calc(100vw - 32px)); }
+  .import-policy-list { display: flex; flex-direction: column; gap: 8px; }
+  .import-policy-opt {
+    display: flex; align-items: flex-start; gap: 8px;
+    padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--bg); cursor: pointer; font-size: 13px; line-height: 1.45;
+  }
+  .import-policy-opt input { margin-top: 3px; flex: none; }
   .body:has(.splitter.dragging) { user-select: none; cursor: col-resize; }
   .side-head {
     display: flex; align-items: center; justify-content: space-between; gap: 6px;

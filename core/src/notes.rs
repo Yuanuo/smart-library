@@ -847,6 +847,32 @@ impl NotesStore {
         self.update_checked(id, title, content, None).map(|_| ())
     }
 
+    /// Overwrite a note's content and `content_type` in place (used by
+    /// `ConflictPolicy::Overwrite` during package import), updating attachment
+    /// reference counts atomically.
+    pub fn update_typed(&self, id: i64, content: &str, content_type: &str) -> Result<(), String> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.savepoint().map_err(err)?;
+        let current: Option<String> = tx
+            .query_row("SELECT content FROM notes WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()
+            .map_err(err)?;
+        let Some(old_content) = current else {
+            return Err("笔记不存在或已被删除，无法覆盖".into());
+        };
+        let (before, after) = (crate::attach::refs(&old_content), crate::attach::refs(content));
+        bump(&tx, &after.iter().filter(|n| !before.contains(n)).cloned().collect::<Vec<_>>(), 1)?;
+        bump(&tx, &before.iter().filter(|n| !after.contains(n)).cloned().collect::<Vec<_>>(), -1)?;
+        let ts = now();
+        tx.execute(
+            "UPDATE notes SET content = ?1, content_type = ?2, updated = ?3 WHERE id = ?4",
+            params![content, content_type, ts, id],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(())
+    }
+
     /// Update a note's title and/or content, optionally enforcing an optimistic
     /// concurrency check against `expected_stamp` (from [`note_stamp`]).
     /// Returns the new stamp after the write succeeds.

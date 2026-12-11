@@ -660,18 +660,24 @@ pub struct ImportSimulationDto {
 /// Read-only dry-run simulation of importing a `.smartlib` or `.smartdir` package
 /// before touching the filesystem or registry.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn simulate_import_package(
     path: String,
     mode: String,
     dest: Option<String>,
     title: Option<String>,
     library_id: Option<String>,
+    target_lib: Option<String>,
+    parent: Option<String>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ImportSimulationDto, String> {
     let libs_snapshot = state.libraries.read().unwrap().clone();
+    let target_lib_id = target_lib.filter(|s| !s.trim().is_empty());
+    let parent_str = parent.filter(|s| !s.trim().is_empty());
     tauri::async_runtime::spawn_blocking(move || {
         let mut pkg = smart_library_core::exchange::Package::open(Path::new(&path))?;
-        let as_folder = pkg.is_dir_package() && mode == "folder";
+        let as_folder = target_lib_id.is_none() && pkg.is_dir_package() && mode == "folder";
         let dest_trimmed = dest
             .as_deref()
             .map(|s| s.trim().trim_matches('"'))
@@ -681,6 +687,40 @@ pub async fn simulate_import_package(
             &mut pkg,
             if as_folder { dest_trimmed.as_deref() } else { None },
         )?;
+
+        if let Some(ref lib_id) = target_lib_id {
+            let state = app.state::<AppState>();
+            let store = notes_of(&state, lib_id)?;
+            let parent_id = match parent_str.as_deref() {
+                Some(p) => Some(note_id(p)?),
+                None => None,
+            };
+            let wrap = pkg.manifest["scope"] == "library";
+            let incoming = smart_library_core::exchange::package_top_level_titles(&mut pkg, wrap);
+            let existing: std::collections::HashSet<String> = store
+                .children(parent_id)?
+                .into_iter()
+                .map(|c| c.title)
+                .collect();
+            let mut seen = std::collections::HashSet::new();
+            for t in incoming {
+                if existing.contains(&t) && seen.insert(t.clone()) && sim.conflict_files.len() < 20 {
+                    sim.conflict_files.push(t);
+                }
+            }
+            sim.can_import = sim.blocking_errors.is_empty();
+            return Ok(ImportSimulationDto {
+                can_import: sim.can_import,
+                docs: sim.docs,
+                attachments: sim.attachments,
+                total_bytes: sim.total_bytes,
+                package_id: sim.package_id,
+                dest_non_empty: sim.dest_non_empty,
+                blocking_errors: sim.blocking_errors,
+                warnings: sim.warnings,
+                conflict_files: sim.conflict_files,
+            });
+        }
 
         if as_folder {
             if let Some(ref d) = dest_trimmed {
@@ -792,12 +832,14 @@ fn unique_library_title(state: &AppState, base: &str) -> String {
 /// Read an export package (`.smartlib` or `.smartdir`): into a new internal library, or (`lib`, and
 /// `parent` a note id or none for the top) below a place of an internal one.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn import_package(
     path: String,
     lib: Option<String>,
     parent: Option<String>,
     title: Option<String>,
     library_id: Option<String>,
+    conflict_policy: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ImportDone, String> {
@@ -817,32 +859,56 @@ pub async fn import_package(
             Some(p) => Some(note_id(&p)?),
             None => None,
         };
+        let parsed_policy = match conflict_policy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Some(
+                smart_library_core::exchange::ConflictPolicy::parse(p)
+                    .ok_or_else(|| format!("不支持的冲突处理方式：{}", p))?,
+            ),
+            None => None,
+        };
         let app2 = app.clone();
         return tauri::async_runtime::spawn_blocking(move || {
             let state = app2.state::<AppState>();
             let store = notes_of(&state, &lib_id)?;
             // a whole library comes as one note named like it; picked nodes come as they are
             let wrap = pkg.manifest["scope"] == "library";
+            let policy = match parsed_policy {
+                Some(p) => p,
+                None => {
+                    let incoming = smart_library_core::exchange::package_top_level_titles(&mut pkg, wrap);
+                    let existing: std::collections::HashSet<String> = store
+                        .children(parent)?
+                        .into_iter()
+                        .map(|c| c.title)
+                        .collect();
+                    if incoming.iter().any(|t| existing.contains(t)) {
+                        return Err("目标位置已存在同名笔记，请先选择冲突处理方式（保留两份 / 保留源数据 / 覆盖）".into());
+                    }
+                    smart_library_core::exchange::ConflictPolicy::KeepBoth
+                }
+            };
             let dir = state.attachments_dir(&lib_id);
             let mut pending_props: Vec<(i64, Dims)> = Vec::new();
             let mut pending_aliases: Vec<(i64, Vec<String>)> = Vec::new();
             let notes = if is_dir {
-                smart_library_core::exchange::import_dir_into_notes_with_meta(
+                smart_library_core::exchange::import_dir_into_notes_with_meta_policy(
                     &store,
                     &mut pkg,
                     parent,
                     wrap,
+                    policy,
                     &mut |name, bytes| keep_picture(&dir, name, &bytes),
                     &mut |id, dims| pending_props.push((id, dims.clone())),
                     &mut |id, list| pending_aliases.push((id, list.to_vec())),
                 )?
             } else {
-                smart_library_core::exchange::import_into_with_meta(
+                smart_library_core::exchange::import_into_with_meta_policy(
                     &store,
                     &mut pkg,
                     parent,
                     wrap,
                     Some(&lib_id),
+                    policy,
                     &mut |name, bytes| keep_picture(&dir, name, &bytes),
                     &mut |id, dims| pending_props.push((id, dims.clone())),
                     &mut |id, list| pending_aliases.push((id, list.to_vec())),

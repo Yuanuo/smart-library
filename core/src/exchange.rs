@@ -957,6 +957,132 @@ fn rewrite_imported_note_links(
     out
 }
 
+/// Choose a non-conflicting sibling note title under the same parent,
+/// appending ` (2)`, ` (3)`, ... when `base` is already taken.
+fn unique_note_title(existing: &std::collections::HashSet<String>, base: &str) -> String {
+    if !existing.contains(base) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{} ({})", base, n);
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Apply `policy` when creating or updating a note with `(title, content, content_type)`
+/// under `parent`. Returns `Ok(None)` when `ConflictPolicy::KeepExisting` skips the node.
+fn resolve_note_conflict(
+    store: &NotesStore,
+    parent: Option<i64>,
+    title: &str,
+    content: &str,
+    content_type: &str,
+    policy: ConflictPolicy,
+) -> Result<Option<i64>, String> {
+    let siblings = store.children(parent)?;
+    if let Some(existing) = siblings.iter().find(|c| c.title == title) {
+        match policy {
+            ConflictPolicy::KeepExisting => return Ok(None),
+            ConflictPolicy::Overwrite => {
+                store.update_typed(existing.id, content, content_type)?;
+                return Ok(Some(existing.id));
+            }
+            ConflictPolicy::KeepBoth => {
+                let taken: std::collections::HashSet<String> =
+                    siblings.into_iter().map(|c| c.title).collect();
+                let unique = unique_note_title(&taken, title);
+                let id = store.create_typed(parent, &unique, content, content_type)?;
+                return Ok(Some(id));
+            }
+        }
+    }
+    let id = store.create_typed(parent, title, content, content_type)?;
+    Ok(Some(id))
+}
+
+/// Return the top-level note titles a package will place directly under the
+/// target parent when imported into an existing internal notes library.
+pub fn package_top_level_titles(pkg: &mut Package, wrap: bool) -> Vec<String> {
+    if wrap {
+        let t = pkg.title();
+        return if t.trim().is_empty() { vec![] } else { vec![t] };
+    }
+    if pkg.is_dir_package() {
+        let meta: Value = pkg
+            .read_text(&format!("data/{}", crate::folder::DIR_META_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(Value::Null);
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for name in pkg.names() {
+            let Some(rel) = name.strip_prefix("data/") else {
+                continue;
+            };
+            let clean = rel.trim_end_matches('/');
+            if clean.is_empty() {
+                continue;
+            }
+            let Some(first) = clean.split('/').next() else {
+                continue;
+            };
+            if first.is_empty()
+                || first == crate::folder::DIR_META_FILE
+                || first == crate::folder::SIDECAR_DIR
+                || !seen.insert(first.to_string())
+            {
+                continue;
+            }
+            let custom_title = meta
+                .get(first)
+                .and_then(|v| v.get("title"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let is_dir = rel.ends_with('/') || clean.contains('/');
+            let title = custom_title.unwrap_or_else(|| {
+                if is_dir {
+                    first.to_string()
+                } else {
+                    match crate::folder::EditKind::of(first) {
+                        Some(crate::folder::EditKind::MindMap) => {
+                            first.strip_suffix(".map.json").unwrap_or(first).to_string()
+                        }
+                        Some(crate::folder::EditKind::Whiteboard) => {
+                            first.strip_suffix(".wbd.json").unwrap_or(first).to_string()
+                        }
+                        _ => first
+                            .rsplit_once('.')
+                            .map(|(s, _)| s)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(first)
+                            .to_string(),
+                    }
+                }
+            });
+            out.push(title);
+        }
+        return out;
+    }
+    let nodes = pkg.manifest["nodes"].as_array().cloned().unwrap_or_default();
+    nodes
+        .iter()
+        .map(|node| {
+            node["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or("（无标题）")
+                .to_string()
+        })
+        .collect()
+}
+
 /// Import a `.smartlib` package into `store`, also restoring node aliases and
 /// remapping internal `smartlib://open?...` links when notes receive new IDs.
 #[allow(clippy::too_many_arguments)]
@@ -966,6 +1092,33 @@ pub fn import_into_with_meta(
     parent: Option<i64>,
     wrap: bool,
     target_lib: Option<&str>,
+    attach: &mut AttachFn<'_>,
+    props: &mut dyn FnMut(i64, &Dims),
+    aliases: &mut dyn FnMut(i64, &[String]),
+) -> Result<usize, String> {
+    import_into_with_meta_policy(
+        store,
+        pkg,
+        parent,
+        wrap,
+        target_lib,
+        ConflictPolicy::KeepBoth,
+        attach,
+        props,
+        aliases,
+    )
+}
+
+/// Import a `.smartlib` package into `store` using an explicit [`ConflictPolicy`]
+/// for same-title sibling conflicts under `parent`.
+#[allow(clippy::too_many_arguments)]
+pub fn import_into_with_meta_policy(
+    store: &NotesStore,
+    pkg: &mut Package,
+    parent: Option<i64>,
+    wrap: bool,
+    target_lib: Option<&str>,
+    policy: ConflictPolicy,
     attach: &mut AttachFn<'_>,
     props: &mut dyn FnMut(i64, &Dims),
     aliases: &mut dyn FnMut(i64, &[String]),
@@ -988,14 +1141,20 @@ pub fn import_into_with_meta(
     let done = (|| {
         let mut parent = parent;
         if wrap {
-            parent = Some(store.create(parent, &pkg.title(), "")?);
-            n += 1;
+            match resolve_note_conflict(store, parent, &pkg.title(), "", "md", policy)? {
+                Some(id) => {
+                    parent = Some(id);
+                    n += 1;
+                }
+                None => return Ok(()),
+            }
         }
         import_nodes(
             store,
             pkg,
             parent,
             &nodes,
+            policy,
             &mut n,
             &mut total_bytes,
             attach,
@@ -1060,6 +1219,7 @@ fn import_nodes(
     pkg: &mut Package,
     parent: Option<i64>,
     nodes: &[Value],
+    policy: ConflictPolicy,
     n: &mut usize,
     total_bytes: &mut u64,
     attach: &mut AttachFn<'_>,
@@ -1124,19 +1284,22 @@ fn import_nodes(
             }
         }
         // a mind map comes with its data (the Markdown file is only its outline)
-        let id = match (node["mindmap"].as_str(), node["whiteboard"].as_str()) {
-            _ if legacy_map.is_some() => store.create_typed(parent, title, legacy_map.as_deref().unwrap_or(""), crate::mindmap::TYPE)?,
+        let (final_content, content_type): (String, &str) = match (node["mindmap"].as_str(), node["whiteboard"].as_str()) {
+            _ if legacy_map.is_some() => (legacy_map.unwrap_or_default(), crate::mindmap::TYPE),
             (Some(f), _) => {
                 let text = pkg.read_text(f)?;
                 track_import_bytes(total_bytes, text.len())?;
-                store.create_typed(parent, title, &text, crate::mindmap::TYPE)?
+                (text, crate::mindmap::TYPE)
             }
             (_, Some(f)) => {
                 let text = pkg.read_text(f)?;
                 track_import_bytes(total_bytes, text.len())?;
-                store.create_typed(parent, title, &text, crate::whiteboard::TYPE)?
+                (text, crate::whiteboard::TYPE)
             }
-            _ => store.create(parent, title, &content)?,
+            _ => (content, "md"),
+        };
+        let Some(id) = resolve_note_conflict(store, parent, title, &final_content, content_type, policy)? else {
+            continue;
         };
         *n += 1;
         created_ids.push(id);
@@ -1163,6 +1326,7 @@ fn import_nodes(
             pkg,
             Some(id),
             &children,
+            policy,
             n,
             total_bytes,
             attach,
@@ -1665,18 +1829,23 @@ pub fn simulate_package_import(
                 }
                 total_bytes = total_bytes.saturating_add(sz);
             }
+            let is_meta_file = clean_rel == crate::folder::DIR_META_FILE
+                || clean_rel.ends_with(&format!("/{}", crate::folder::DIR_META_FILE));
             if clean_rel.starts_with(&format!("{}/attachments/", crate::folder::SIDECAR_DIR)) {
                 sim.attachments += 1;
-            } else if clean_rel != crate::folder::DIR_META_FILE {
+            } else if !is_meta_file {
                 sim.docs += 1;
             }
-            if let Some(dest) = dest_dir {
-                let target = clean_rel
-                    .split('/')
-                    .filter(|s| !s.is_empty())
-                    .fold(dest.to_path_buf(), |p, s| p.join(s));
-                if target.exists() && sim.conflict_files.len() < 20 {
-                    sim.conflict_files.push(clean_rel.to_string());
+            // `.meta.json` is metadata that is always merged, never a user-data file conflict.
+            if !is_meta_file {
+                if let Some(dest) = dest_dir {
+                    let target = clean_rel
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .fold(dest.to_path_buf(), |p, s| p.join(s));
+                    if target.exists() && sim.conflict_files.len() < 20 {
+                        sim.conflict_files.push(clean_rel.to_string());
+                    }
                 }
             }
         }
@@ -1859,8 +2028,155 @@ pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, Stri
     res
 }
 
+/// Merge an incoming `.meta.json` object into an existing `.meta.json` object,
+/// remapping renamed entries (under `ConflictPolicy::KeepBoth`) to their final
+/// filenames and skipping entries excluded by `ConflictPolicy::KeepExisting`.
+fn merge_dir_meta_json(
+    existing_raw: Option<&str>,
+    incoming_raw: &str,
+    renamed: &std::collections::HashMap<String, String>,
+    skipped: &std::collections::HashSet<String>,
+    policy: ConflictPolicy,
+) -> Result<Vec<u8>, String> {
+    let mut base: serde_json::Map<String, Value> = existing_raw
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let incoming: serde_json::Map<String, Value> = serde_json::from_str::<Value>(incoming_raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .ok_or_else(|| "数据包中的 .meta.json 格式无效".to_string())?;
+
+    for (k, v) in incoming {
+        if k == "." {
+            if let Some(inc_dot) = v.as_object() {
+                let mut merged_dot = base
+                    .get(".")
+                    .and_then(|x| x.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for (dk, dv) in inc_dot {
+                    if dk == "order" {
+                        if let Some(inc_order) = dv.as_array() {
+                            let mut order_list: Vec<String> = merged_dot
+                                .get("order")
+                                .and_then(|o| o.as_array())
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|x| x.as_str().map(String::from))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for item in inc_order.iter().filter_map(|x| x.as_str()) {
+                                if skipped.contains(item) {
+                                    continue;
+                                }
+                                let mapped = renamed
+                                    .get(item)
+                                    .map(String::as_str)
+                                    .unwrap_or(item);
+                                if !order_list.iter().any(|x| x == mapped) {
+                                    order_list.push(mapped.to_string());
+                                }
+                            }
+                            merged_dot.insert("order".into(), json!(order_list));
+                        }
+                    } else if policy == ConflictPolicy::Overwrite || !merged_dot.contains_key(dk) {
+                        merged_dot.insert(dk.clone(), dv.clone());
+                    }
+                }
+                base.insert(".".into(), Value::Object(merged_dot));
+            }
+            continue;
+        }
+        if skipped.contains(&k) {
+            continue;
+        }
+        if let Some(new_name) = renamed.get(&k) {
+            let mut cloned = v;
+            // A renamed copy must not inherit the original document's `node_id`
+            // so both documents remain distinct nodes.
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.remove("node_id");
+            }
+            base.insert(new_name.clone(), cloned);
+        } else {
+            base.insert(k, v);
+        }
+    }
+    serde_json::to_vec_pretty(&Value::Object(base)).map_err(zerr)
+}
+
+enum ExtractUndo {
+    CreatedDir(std::path::PathBuf),
+    CreatedFile(std::path::PathBuf),
+    OverwrittenFile {
+        path: std::path::PathBuf,
+        orig_bytes: Vec<u8>,
+    },
+}
+
+fn rollback_extract(undo: Vec<ExtractUndo>) {
+    for step in undo.into_iter().rev() {
+        match step {
+            ExtractUndo::OverwrittenFile { path, orig_bytes } => {
+                let _ = std::fs::write(&path, &orig_bytes);
+            }
+            ExtractUndo::CreatedFile(path) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            ExtractUndo::CreatedDir(dir) => {
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+    }
+}
+
+fn create_dirs_tracked(dir: &Path, undo: &mut Vec<ExtractUndo>) -> Result<(), String> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut to_create = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        to_create.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) if !p.as_os_str().is_empty() => cur = p,
+            _ => break,
+        }
+    }
+    for d in to_create.into_iter().rev() {
+        std::fs::create_dir(&d).map_err(|e| format!("{}: {}", d.display(), e))?;
+        undo.push(ExtractUndo::CreatedDir(d));
+    }
+    Ok(())
+}
+
+fn write_file_tracked(
+    target: &Path,
+    bytes: &[u8],
+    undo: &mut Vec<ExtractUndo>,
+) -> Result<(), String> {
+    if target.exists() {
+        let orig_bytes = std::fs::read(target)
+            .map_err(|e| format!("{}: {}", target.display(), e))?;
+        std::fs::write(target, bytes).map_err(|e| format!("{}: {}", target.display(), e))?;
+        undo.push(ExtractUndo::OverwrittenFile {
+            path: target.to_path_buf(),
+            orig_bytes,
+        });
+    } else {
+        std::fs::write(target, bytes).map_err(|e| format!("{}: {}", target.display(), e))?;
+        undo.push(ExtractUndo::CreatedFile(target.to_path_buf()));
+    }
+    Ok(())
+}
+
 /// Extract a `.smartdir` package into `dest` (which may already contain files),
 /// resolving any filename conflicts according to the user-chosen [`ConflictPolicy`].
+/// `.meta.json` files are always merged (never renamed to `.meta (2).json`), with
+/// renamed files' metadata re-keyed to their final filenames. On any write failure,
+/// all earlier writes and overwrites in this batch are rolled back so `dest` stays intact.
 pub fn extract_dir_package_with_policy(
     pkg: &mut Package,
     dest: &Path,
@@ -1874,63 +2190,134 @@ pub fn extract_dir_package_with_policy(
     }
     pkg.verify_hashes()?;
     let names = pkg.names();
-    let mut count = 0usize;
-    let mut total: u64 = 0;
-    for name in names {
-        let Some(rel) = name.strip_prefix("data/") else { continue };
-        if rel.is_empty() {
-            continue;
-        }
-        let is_dir_entry = rel.ends_with('/');
-        let clean_rel = rel.trim_end_matches('/');
-        if clean_rel.is_empty() {
-            continue;
-        }
-        if clean_rel.starts_with('/')
-            || clean_rel.contains('\\')
-            || clean_rel
-                .split('/')
-                .any(|s| s == ".." || s.contains(':') || is_forbidden_dir_segment(s))
-        {
-            return Err(format!("数据包里有不安全的路径：{}", rel));
-        }
-        let target = clean_rel
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .fold(dest.to_path_buf(), |p, s| p.join(s));
-        if is_dir_entry {
-            std::fs::create_dir_all(&target).map_err(|e| format!("{}: {}", target.display(), e))?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
-        }
-        let final_target = if target.exists() {
-            match policy {
-                ConflictPolicy::KeepExisting => continue,
-                ConflictPolicy::KeepBoth => unique_keep_both_path(&target),
-                ConflictPolicy::Overwrite => target,
+    let mut undo: Vec<ExtractUndo> = Vec::new();
+    let res = (|| -> Result<usize, String> {
+        let mut count = 0usize;
+        let mut total: u64 = 0;
+        let mut pending_metas: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+        let mut renamed_in_dir: std::collections::HashMap<String, std::collections::HashMap<String, String>> =
+            std::collections::HashMap::new();
+        let mut skipped_in_dir: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+
+        for name in names {
+            let Some(rel) = name.strip_prefix("data/") else { continue };
+            if rel.is_empty() {
+                continue;
             }
-        } else {
-            target
-        };
-        let bytes = pkg.read_bytes(&name)?;
-        total = total.saturating_add(bytes.len() as u64);
-        if total > MAX_PACKAGE_BYTES {
-            return Err(format!(
-                "数据包解压后超过大小上限（{} GB）",
-                MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
-            ));
+            let is_dir_entry = rel.ends_with('/');
+            let clean_rel = rel.trim_end_matches('/');
+            if clean_rel.is_empty() {
+                continue;
+            }
+            if clean_rel.starts_with('/')
+                || clean_rel.contains('\\')
+                || clean_rel
+                    .split('/')
+                    .any(|s| s == ".." || s.contains(':') || is_forbidden_dir_segment(s))
+            {
+                return Err(format!("数据包里有不安全的路径：{}", rel));
+            }
+            let target = clean_rel
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .fold(dest.to_path_buf(), |p, s| p.join(s));
+            if is_dir_entry {
+                create_dirs_tracked(&target, &mut undo)?;
+                continue;
+            }
+            let (dir_rel, file_name) = match clean_rel.rsplit_once('/') {
+                Some((d, f)) => (d.to_string(), f.to_string()),
+                None => (String::new(), clean_rel.to_string()),
+            };
+            // Defer `.meta.json` to Phase 2 so it is always merged using the final
+            // renamed/skipped filenames instead of ever creating `.meta (2).json`.
+            if file_name == crate::folder::DIR_META_FILE {
+                pending_metas.push((dir_rel, name, target));
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                create_dirs_tracked(parent, &mut undo)?;
+            }
+            let final_target = if target.exists() {
+                match policy {
+                    ConflictPolicy::KeepExisting => {
+                        skipped_in_dir.entry(dir_rel).or_default().insert(file_name);
+                        continue;
+                    }
+                    ConflictPolicy::KeepBoth => {
+                        let renamed_path = unique_keep_both_path(&target);
+                        if let Some(new_name) = renamed_path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                        {
+                            renamed_in_dir
+                                .entry(dir_rel)
+                                .or_default()
+                                .insert(file_name, new_name);
+                        }
+                        renamed_path
+                    }
+                    ConflictPolicy::Overwrite => target,
+                }
+            } else {
+                target
+            };
+            let bytes = pkg.read_bytes(&name)?;
+            total = total.saturating_add(bytes.len() as u64);
+            if total > MAX_PACKAGE_BYTES {
+                return Err(format!(
+                    "数据包解压后超过大小上限（{} GB）",
+                    MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
+                ));
+            }
+            write_file_tracked(&final_target, &bytes, &mut undo)?;
+            if !clean_rel.starts_with(&format!("{}/", crate::folder::SIDECAR_DIR)) {
+                count += 1;
+            }
         }
-        std::fs::write(&final_target, &bytes)
-            .map_err(|e| format!("{}: {}", final_target.display(), e))?;
-        if !clean_rel.starts_with(&format!("{}/", crate::folder::SIDECAR_DIR))
-            && !clean_rel.ends_with(crate::folder::DIR_META_FILE)
-        {
-            count += 1;
+
+        // Phase 2: Merge `.meta.json` metadata into each target directory.
+        let empty_renamed = std::collections::HashMap::new();
+        let empty_skipped = std::collections::HashSet::new();
+        for (dir_rel, zip_entry, target) in pending_metas {
+            if let Some(parent) = target.parent() {
+                create_dirs_tracked(parent, &mut undo)?;
+            }
+            let raw_bytes = pkg.read_bytes(&zip_entry)?;
+            total = total.saturating_add(raw_bytes.len() as u64);
+            if total > MAX_PACKAGE_BYTES {
+                return Err(format!(
+                    "数据包解压后超过大小上限（{} GB）",
+                    MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
+                ));
+            }
+            let incoming_str = String::from_utf8_lossy(&raw_bytes);
+            let existing_str = if target.is_file() {
+                Some(
+                    std::fs::read_to_string(&target)
+                        .map_err(|e| format!("{}: {}", target.display(), e))?,
+                )
+            } else {
+                None
+            };
+            let renamed = renamed_in_dir.get(&dir_rel).unwrap_or(&empty_renamed);
+            let skipped = skipped_in_dir.get(&dir_rel).unwrap_or(&empty_skipped);
+            let merged = merge_dir_meta_json(
+                existing_str.as_deref(),
+                &incoming_str,
+                renamed,
+                skipped,
+                policy,
+            )?;
+            write_file_tracked(&target, &merged, &mut undo)?;
         }
+        Ok(count)
+    })();
+    if res.is_err() {
+        rollback_extract(undo);
     }
-    Ok(count)
+    res
 }
 
 fn is_forbidden_dir_segment(seg: &str) -> bool {
@@ -1965,6 +2352,29 @@ pub fn import_dir_into_notes_with_meta(
     pkg: &mut Package,
     parent: Option<i64>,
     wrap: bool,
+    attach: &mut AttachFn<'_>,
+    props: &mut dyn FnMut(i64, &Dims),
+    aliases: &mut dyn FnMut(i64, &[String]),
+) -> Result<usize, String> {
+    import_dir_into_notes_with_meta_policy(
+        store,
+        pkg,
+        parent,
+        wrap,
+        ConflictPolicy::KeepBoth,
+        attach,
+        props,
+        aliases,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn import_dir_into_notes_with_meta_policy(
+    store: &NotesStore,
+    pkg: &mut Package,
+    parent: Option<i64>,
+    wrap: bool,
+    policy: ConflictPolicy,
     attach: &mut AttachFn<'_>,
     props: &mut dyn FnMut(i64, &Dims),
     aliases: &mut dyn FnMut(i64, &[String]),
@@ -2022,6 +2432,7 @@ pub fn import_dir_into_notes_with_meta(
         rel: &str,
         store: &NotesStore,
         parent: Option<i64>,
+        policy: ConflictPolicy,
         n: &mut usize,
         props: &mut dyn FnMut(i64, &Dims),
         aliases: &mut dyn FnMut(i64, &[String]),
@@ -2035,9 +2446,9 @@ pub fn import_dir_into_notes_with_meta(
             ));
         }
         for e in folder.children(rel)? {
-            let id = if e.is_dir {
+            let resolved = if e.is_dir {
                 let dir_title = if e.title.trim().is_empty() { e.name.as_str() } else { e.title.as_str() };
-                store.create(parent, dir_title, "")?
+                resolve_note_conflict(store, parent, dir_title, "", "md", policy)?
             } else {
                 let fallback_title = match crate::folder::EditKind::of(&e.name) {
                     Some(crate::folder::EditKind::MindMap) => e.name.strip_suffix(".map.json").unwrap_or(&e.name),
@@ -2045,28 +2456,31 @@ pub fn import_dir_into_notes_with_meta(
                     _ => e.name.rsplit_once('.').map(|(s, _)| s).filter(|s| !s.is_empty()).unwrap_or(&e.name),
                 };
                 let title = if e.title.trim().is_empty() { fallback_title } else { e.title.as_str() };
-                match crate::folder::EditKind::of(&e.name) {
+                let (body, ctype) = match crate::folder::EditKind::of(&e.name) {
                     Some(crate::folder::EditKind::MindMap) => {
                         let text = std::fs::read_to_string(folder.abs(&e.rel)?).map_err(|err| err.to_string())?;
-                        store.create_typed(parent, title, &text, crate::mindmap::TYPE)?
+                        (text, crate::mindmap::TYPE)
                     }
                     Some(crate::folder::EditKind::Whiteboard) => {
                         let text = std::fs::read_to_string(folder.abs(&e.rel)?).map_err(|err| err.to_string())?;
-                        store.create_typed(parent, title, &text, crate::whiteboard::TYPE)?
+                        (text, crate::whiteboard::TYPE)
                     }
                     Some(crate::folder::EditKind::Markdown) => {
                         let text = folder.read_raw(&e.rel)?;
-                        let md = crate::folder::to_editor(&text);
-                        store.create(parent, title, &md)?
+                        (crate::folder::to_editor(&text), "md")
                     }
                     None => {
                         let md = match folder.article(&e.rel, Some(&crate::render::RenderOptions::default())) {
                             Ok(a) => html_to_md(&a.html.unwrap_or_default()),
                             Err(_) => continue,
                         };
-                        store.create(parent, title, &md)?
+                        (md, "md")
                     }
-                }
+                };
+                resolve_note_conflict(store, parent, title, &body, ctype, policy)?
+            };
+            let Some(id) = resolved else {
+                continue;
             };
             *n += 1;
             if let Some(dims) = folder.dir_meta_dims(&e.rel) {
@@ -2080,7 +2494,7 @@ pub fn import_dir_into_notes_with_meta(
                 aliases(id, &names);
             }
             if e.is_dir {
-                import_folder_children(folder, &e.rel, store, Some(id), n, props, aliases, depth + 1)?;
+                import_folder_children(folder, &e.rel, store, Some(id), policy, n, props, aliases, depth + 1)?;
             }
         }
         Ok(())
@@ -2091,15 +2505,19 @@ pub fn import_dir_into_notes_with_meta(
     let done = (|| {
         let mut parent = parent;
         if wrap {
-            let root = store.create(parent, &pkg.title(), "")?;
-            let names = folder.dir_meta_own_aliases("");
-            if !names.is_empty() {
-                aliases(root, &names);
+            match resolve_note_conflict(store, parent, &pkg.title(), "", "md", policy)? {
+                Some(root) => {
+                    let names = folder.dir_meta_own_aliases("");
+                    if !names.is_empty() {
+                        aliases(root, &names);
+                    }
+                    parent = Some(root);
+                    n += 1;
+                }
+                None => return Ok(()),
             }
-            parent = Some(root);
-            n += 1;
         }
-        import_folder_children(&folder, "", store, parent, &mut n, props, aliases, 0)
+        import_folder_children(&folder, "", store, parent, policy, &mut n, props, aliases, 0)
     })();
     match done {
         Ok(()) => store.commit()?,
@@ -2649,6 +3067,225 @@ mod real {
         let mut p_bad = Package::open(&bad_utf8_pkg).unwrap();
         let sim_bad = simulate_package_import(&mut p_bad, None).unwrap();
         assert!(!sim_bad.can_import, "non-UTF-8 smartlib body must fail dry-run preflight");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_overwrite_rollback_on_midway_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "smart-library-dir-overwrite-rollback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = base.join("src");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        std::fs::write(src.join("a.md"), b"new-a").unwrap();
+        std::fs::write(src.join("b.md"), b"new-b").unwrap();
+        std::fs::write(src.join("c.md"), b"new-c").unwrap();
+
+        let pkg_path = base.join("batch.smartdir");
+        let lib = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default()).unwrap();
+        export_folder_dir(&lib, "Batch", &[], true, &pkg_path, &mut |_, _, _| {}).unwrap();
+
+        std::fs::write(dest.join("a.md"), b"old-a").unwrap();
+        std::fs::write(dest.join("b.md"), b"old-b").unwrap();
+
+        // Block writing `dest/b.md` while allowing `a.md` to be overwritten first.
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ only: prevents write/overwrite by another handle
+                .open(dest.join("b.md"))
+                .unwrap()
+        };
+        #[cfg(not(windows))]
+        {
+            // On Unix, replace b.md with a directory so writing to it fails.
+            std::fs::remove_file(dest.join("b.md")).unwrap();
+            std::fs::create_dir_all(dest.join("b.md")).unwrap();
+        }
+
+        let mut pkg = Package::open(&pkg_path).unwrap();
+        let err = extract_dir_package_with_policy(&mut pkg, &dest, ConflictPolicy::Overwrite)
+            .expect_err("locked/unwritable target file must fail Overwrite extraction");
+        assert!(!err.is_empty());
+
+        #[cfg(windows)]
+        drop(_lock);
+
+        // Transactional rollback must restore `a.md` to its exact original bytes and remove `c.md`.
+        assert_eq!(std::fs::read(dest.join("a.md")).unwrap(), b"old-a");
+        #[cfg(windows)]
+        assert_eq!(std::fs::read(dest.join("b.md")).unwrap(), b"old-b");
+        assert!(!dest.join("c.md").exists(), "newly created file must be rolled back on failure");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_keep_both_merges_meta_json_and_remaps_aliases() {
+        let base = std::env::temp_dir().join(format!(
+            "smart-library-dir-meta-merge-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src = base.join("src");
+        let dest = base.join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        std::fs::write(src.join("a.md"), "# Incoming\n").unwrap();
+        std::fs::write(
+            src.join(crate::folder::DIR_META_FILE),
+            serde_json::to_string_pretty(&json!({
+                ".": { "order": ["a.md"] },
+                "a.md": { "title": "新标题", "aliases": ["新别名"], "node_id": "node-new" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pkg_path = base.join("meta.smartdir");
+        let lib = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default()).unwrap();
+        export_folder_dir(&lib, "Meta", &[], true, &pkg_path, &mut |_, _, _| {}).unwrap();
+
+        std::fs::write(dest.join("a.md"), "# Existing\n").unwrap();
+        std::fs::write(
+            dest.join(crate::folder::DIR_META_FILE),
+            serde_json::to_string_pretty(&json!({
+                ".": { "order": ["a.md"] },
+                "a.md": { "title": "旧标题", "aliases": ["旧别名"], "node_id": "node-old" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut pkg = Package::open(&pkg_path).unwrap();
+        let sim = simulate_package_import(&mut pkg, Some(&dest)).unwrap();
+        assert!(sim.conflict_files.iter().any(|f| f == "a.md"));
+        assert!(
+            !sim.conflict_files.iter().any(|f| f == crate::folder::DIR_META_FILE),
+            ".meta.json must not be reported as a conflicting user file"
+        );
+
+        extract_dir_package_with_policy(&mut pkg, &dest, ConflictPolicy::KeepBoth).unwrap();
+
+        assert_eq!(std::fs::read_to_string(dest.join("a.md")).unwrap(), "# Existing\n");
+        assert_eq!(std::fs::read_to_string(dest.join("a (2).md")).unwrap(), "# Incoming\n");
+        assert!(
+            !dest.join(".meta (2).json").exists(),
+            ".meta.json must be merged, never renamed to .meta (2).json"
+        );
+
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(dest.join(crate::folder::DIR_META_FILE)).unwrap()).unwrap();
+        assert_eq!(merged["a.md"]["title"], "旧标题");
+        assert_eq!(merged["a.md"]["aliases"], json!(["旧别名"]));
+        assert_eq!(merged["a.md"]["node_id"], "node-old");
+        assert_eq!(merged["a (2).md"]["title"], "新标题");
+        assert_eq!(merged["a (2).md"]["aliases"], json!(["新别名"]));
+        assert!(merged["a (2).md"].get("node_id").is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn notes_import_respects_conflict_policies() {
+        let base = std::env::temp_dir().join(format!(
+            "smart-library-notes-conflict-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let pkg_path = base.join("meeting.smartlib");
+        {
+            let mut w = PackageWriter::create(&pkg_path).unwrap();
+            let f = w.add_doc("# Meeting\n\nnew body").unwrap();
+            w.finish(&manifest(
+                "Notes",
+                "notes",
+                "",
+                "selection",
+                vec![json!({ "title": "Meeting", "file": f })],
+            ))
+            .unwrap();
+        }
+
+        // 1. KeepExisting skips conflicting note.
+        let store1 = NotesStore::open(&base.join("s1.db")).unwrap();
+        let orig_id = store1.create(None, "Meeting", "old body").unwrap();
+        let mut p1 = Package::open(&pkg_path).unwrap();
+        assert_eq!(package_top_level_titles(&mut p1, false), vec!["Meeting"]);
+        let n1 = import_into_with_meta_policy(
+            &store1,
+            &mut p1,
+            None,
+            false,
+            None,
+            ConflictPolicy::KeepExisting,
+            &mut |_, _| Ok(()),
+            &mut |_, _| {},
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(n1, 0);
+        let kids1 = store1.children(None).unwrap();
+        assert_eq!(kids1.len(), 1);
+        assert_eq!(store1.get(orig_id).unwrap().unwrap().content, "old body");
+
+        // 2. Overwrite replaces conflicting note in place.
+        let mut p2 = Package::open(&pkg_path).unwrap();
+        let n2 = import_into_with_meta_policy(
+            &store1,
+            &mut p2,
+            None,
+            false,
+            None,
+            ConflictPolicy::Overwrite,
+            &mut |_, _| Ok(()),
+            &mut |_, _| {},
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(n2, 1);
+        let kids2 = store1.children(None).unwrap();
+        assert_eq!(kids2.len(), 1);
+        assert_eq!(store1.get(orig_id).unwrap().unwrap().content, "new body");
+
+        // 3. KeepBoth keeps existing note and creates a renamed copy `Meeting (2)`.
+        store1.update(orig_id, None, Some("old body again")).unwrap();
+        let mut p3 = Package::open(&pkg_path).unwrap();
+        let n3 = import_into_with_meta_policy(
+            &store1,
+            &mut p3,
+            None,
+            false,
+            None,
+            ConflictPolicy::KeepBoth,
+            &mut |_, _| Ok(()),
+            &mut |_, _| {},
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(n3, 1);
+        let kids3 = store1.children(None).unwrap();
+        assert_eq!(kids3.len(), 2);
+        let titles: Vec<&str> = kids3.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["Meeting", "Meeting (2)"]);
+        assert_eq!(store1.get(kids3[0].id).unwrap().unwrap().content, "old body again");
+        assert_eq!(store1.get(kids3[1].id).unwrap().unwrap().content, "new body");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

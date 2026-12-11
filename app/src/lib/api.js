@@ -87,10 +87,18 @@ export const findInPage = () => invoke("find_in_page");
 export const onExportProgress = (cb) => listen("export-progress", (e) => cb(e.payload));
 export const exportLibrary = (req) => invoke("export_library", { req });
 export const inspectPackage = (path) => invoke("inspect_package", { path });
-export const simulateImportPackage = (path, mode = "notes", dest = null, title = null, libraryId = "") =>
-  invoke("simulate_import_package", { path, mode, dest: dest || null, title: title || null, libraryId: libraryId || null });
-export const importPackage = (path, lib = null, parent = null, title = null, libraryId = "") =>
-  invoke("import_package", { path, lib, parent, title, libraryId });
+export const simulateImportPackage = (path, mode = "notes", dest = null, title = null, libraryId = "", targetLib = null, parent = null) =>
+  invoke("simulate_import_package", {
+    path,
+    mode,
+    dest: dest || null,
+    title: title || null,
+    libraryId: libraryId || null,
+    targetLib: targetLib || null,
+    parent: parent || null,
+  });
+export const importPackage = (path, lib = null, parent = null, title = null, libraryId = "", conflictPolicy = null) =>
+  invoke("import_package", { path, lib, parent, title, libraryId, conflictPolicy: conflictPolicy || null });
 export const importDirAsFolder = (path, dest, title = null, writable = false, libraryId = "", conflictPolicy = null) =>
   invoke("import_dir_as_folder", { path, dest, title, writable, libraryId, conflictPolicy: conflictPolicy || null });
 export const gitCheck = (customPath = null) => invoke("git_check", { customPath });
