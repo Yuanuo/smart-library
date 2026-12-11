@@ -137,6 +137,8 @@ struct Exporter<'a> {
     app: AppHandle,
     /// pictures of notes already in the package
     attached: HashSet<String>,
+    /// missing or unreadable attachments -> (reason, referencing docs)
+    missing_attachments: std::collections::BTreeMap<String, (String, Vec<String>)>,
 }
 
 impl Exporter<'_> {
@@ -146,6 +148,23 @@ impl Exporter<'_> {
             "export-progress",
             ProgressDto { lib: self.lib.id.clone(), done: self.done, total: self.total.max(self.done), stage: None },
         );
+    }
+
+    fn record_missing_attachment(&mut self, att: &str, doc_label: &str, reason: String) {
+        let entry = self
+            .missing_attachments
+            .entry(att.to_string())
+            .or_insert_with(|| (reason, Vec::new()));
+        if !entry.1.iter().any(|d| d == doc_label) {
+            entry.1.push(doc_label.to_string());
+        }
+    }
+
+    fn format_missing_attachments(&self) -> Vec<String> {
+        self.missing_attachments
+            .iter()
+            .map(|(att, (reason, docs))| format!("{att}（引用文档：{}）：{reason}", docs.join("、")))
+            .collect()
     }
 
     /// The volumes of a CBETA part.
@@ -241,14 +260,26 @@ impl Exporter<'_> {
             m.insert("file".into(), json!(file));
             // the pictures the note shows
             for name in smart_library_core::attach::refs(&n.content) {
-                if self.attached.insert(name.clone()) {
-                    if let Some(path) = smart_library_core::attach::path_of(&self.state.attachments_dir(&self.lib.id), &name) {
-                        if path.exists() {
-                            let bytes = std::fs::read(&path)
-                                .map_err(|e| format!("读取笔记附件图片失败（{}）：{}", name, e))?;
+                if self.attached.contains(&name) {
+                    continue;
+                }
+                if self.missing_attachments.contains_key(&name) {
+                    self.record_missing_attachment(&name, &p.title, "附件文件不存在".into());
+                    continue;
+                }
+                match smart_library_core::attach::path_of(&self.state.attachments_dir(&self.lib.id), &name) {
+                    Some(path) if path.is_file() => match std::fs::read(&path) {
+                        Ok(bytes) => {
                             self.w.add_file(&format!("attachments/{}", name), &bytes)?;
+                            self.attached.insert(name);
                             self.files += 1;
                         }
+                        Err(e) => {
+                            self.record_missing_attachment(&name, &p.title, format!("读取失败（{e}）"));
+                        }
+                    },
+                    _ => {
+                        self.record_missing_attachment(&name, &p.title, "附件文件不存在".into());
                     }
                 }
             }
@@ -318,14 +349,26 @@ impl Exporter<'_> {
                     };
                     m.insert("file".into(), json!(file));
                     for att in smart_library_core::attach::refs(&editor_content) {
-                        if self.attached.insert(att.clone()) {
-                            if let Some(path) = f.find_picture(&att) {
-                                if path.exists() {
-                                    let bytes = std::fs::read(&path)
-                                        .map_err(|e| format!("读取文件夹附件图片失败（{}）：{}", att, e))?;
+                        if self.attached.contains(&att) {
+                            continue;
+                        }
+                        if self.missing_attachments.contains_key(&att) {
+                            self.record_missing_attachment(&att, rel, "附件文件不存在".into());
+                            continue;
+                        }
+                        match f.find_picture(&att) {
+                            Some(path) if path.is_file() => match std::fs::read(&path) {
+                                Ok(bytes) => {
                                     self.w.add_file(&format!("attachments/{}", att), &bytes)?;
+                                    self.attached.insert(att);
                                     self.files += 1;
                                 }
+                                Err(e) => {
+                                    self.record_missing_attachment(&att, rel, format!("读取失败（{e}）"));
+                                }
+                            },
+                            _ => {
+                                self.record_missing_attachment(&att, rel, "附件文件不存在".into());
                             }
                         }
                     }
@@ -513,7 +556,18 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
     tauri::async_runtime::spawn_blocking(move || {
         let state = app2.state::<AppState>();
         let w = smart_library_core::exchange::PackageWriter::create(Path::new(&out))?;
-        let mut ex = Exporter { state: &state, lib: l.clone(), w, with_files, done: 0, files: 0, total: 0, app: app2.clone(), attached: HashSet::new() };
+        let mut ex = Exporter {
+            state: &state,
+            lib: l.clone(),
+            w,
+            with_files,
+            done: 0,
+            files: 0,
+            total: 0,
+            app: app2.clone(),
+            attached: HashSet::new(),
+            missing_attachments: std::collections::BTreeMap::new(),
+        };
         ex.total = plans.iter().map(|p| ex.count(p)).sum();
         let mut nodes = Vec::new();
         for p in &plans {
@@ -524,6 +578,7 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
             lib_obj.insert("id".into(), serde_json::json!(l.id));
         }
         let (docs, files) = (ex.done, ex.files);
+        let missing_attachments = ex.format_missing_attachments();
         let _ = app2.emit(
             "export-progress",
             ProgressDto {
@@ -534,7 +589,7 @@ pub async fn export_library(req: ExportReq, app: AppHandle, state: State<'_, App
             },
         );
         ex.w.finish(&manifest)?;
-        Ok(ExportDone { path: out, docs, files, missing_attachments: Vec::new() })
+        Ok(ExportDone { path: out, docs, files, missing_attachments })
     })
     .await
     .map_err(|e| e.to_string())?

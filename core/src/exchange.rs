@@ -459,22 +459,51 @@ fn zerr(e: impl std::fmt::Display) -> String {
     format!("数据包出错：{}", e)
 }
 
+static EXPORT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn unique_sibling_path(path: &Path, tag: &str) -> std::path::PathBuf {
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{tag}.{pid}.{seq}.tmp"));
+    std::path::PathBuf::from(name)
+}
+
 impl PackageWriter {
     pub fn create(path: &Path) -> Result<PackageWriter, String> {
-        let mut tmp_name = path.as_os_str().to_os_string();
-        tmp_name.push(".export.tmp");
-        let tmp = std::path::PathBuf::from(tmp_name);
-        let _ = std::fs::remove_file(&tmp);
-        let f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {}", tmp.display(), e))?;
-        Ok(PackageWriter {
-            zip: Some(zip::ZipWriter::new(f)),
-            dest: path.to_path_buf(),
-            tmp,
-            docs: 0,
-            total_bytes: 0,
-            max_entry_bytes: MAX_ENTRY_BYTES,
-            max_package_bytes: MAX_PACKAGE_BYTES,
-        })
+        let mut last_err = None;
+        for _ in 0..32 {
+            let tmp = unique_sibling_path(path, "export");
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(f) => {
+                    return Ok(PackageWriter {
+                        zip: Some(zip::ZipWriter::new(f)),
+                        dest: path.to_path_buf(),
+                        tmp,
+                        docs: 0,
+                        total_bytes: 0,
+                        max_entry_bytes: MAX_ENTRY_BYTES,
+                        max_package_bytes: MAX_PACKAGE_BYTES,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(format!("{}: {}", tmp.display(), e)),
+            }
+        }
+        Err(format!(
+            "{}: {}",
+            path.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "无法创建独占临时导出文件".into())
+        ))
+    }
+
+    pub fn tmp_path(&self) -> &Path {
+        &self.tmp
     }
 
     fn peek_write_limits(&self, name: &str, len: u64) -> Result<(), String> {
@@ -575,13 +604,25 @@ impl PackageWriter {
         let file = zip.finish().map_err(zerr)?;
         drop(file);
         if std::fs::rename(&self.tmp, &self.dest).is_err() {
+            // Never delete `self.dest` before a replacement succeeds: move any existing
+            // target aside to an exclusive backup path so a failed rename restores it.
+            let mut backup: Option<std::path::PathBuf> = None;
             if self.dest.exists() {
-                let _ = std::fs::remove_file(&self.dest);
+                let bak = unique_sibling_path(&self.dest, "export-bak");
+                if std::fs::rename(&self.dest, &bak).is_ok() {
+                    backup = Some(bak);
+                }
             }
-            std::fs::rename(&self.tmp, &self.dest).map_err(|e| {
+            if let Err(e) = std::fs::rename(&self.tmp, &self.dest) {
+                if let Some(bak) = backup {
+                    let _ = std::fs::rename(&bak, &self.dest);
+                }
                 let _ = std::fs::remove_file(&self.tmp);
-                format!("{}: {}", self.dest.display(), e)
-            })?;
+                return Err(format!("{}: {}", self.dest.display(), e));
+            }
+            if let Some(bak) = backup {
+                let _ = std::fs::remove_file(&bak);
+            }
         }
         Ok(())
     }
@@ -1220,8 +1261,11 @@ pub fn export_folder_dir(
 ) -> Result<DirExportReport, String> {
     use std::collections::{BTreeMap, HashSet};
 
+    // Create the exclusive PackageWriter first so we know its exact temp file path
+    // and only exclude the final output path and this writer's own temp file.
+    let mut w = PackageWriter::create(out)?;
     let out_key = crate::instance_lock::canonical_path_key(out);
-    let out_tmp_key = crate::instance_lock::canonical_path_key(&out.with_extension("smartdir.tmp"));
+    let out_tmp_key = crate::instance_lock::canonical_path_key(w.tmp_path());
     let is_export_output = |p: &Path| -> bool {
         let k = crate::instance_lock::canonical_path_key(p);
         k == out_key || k == out_tmp_key
@@ -1361,7 +1405,6 @@ pub fn export_folder_dir(
     }
 
     let total = entries.len();
-    let mut w = PackageWriter::create(out)?;
     let mut used_attachments: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut docs = 0usize;
 
@@ -2171,6 +2214,46 @@ mod real {
         assert!(
             !pkg.names().iter().any(|n| n.ends_with("daily.smartdir")),
             "re-exporting into source dir must not pack previous daily.smartdir: {:?}",
+            pkg.names()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_package_writers_preserve_target_and_export_keeps_user_tmp_file() {
+        let base = std::env::temp_dir().join(format!(
+            "sl-export-exclusive-tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let src = base.join("src");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&src).unwrap();
+
+        // 1. Two interleaved PackageWriters targeting the same output file use distinct temp files
+        //    and both finish cleanly without deleting the target.
+        let dest = base.join("shared.smartlib");
+        let mut w1 = PackageWriter::create(&dest).unwrap();
+        let mut w2 = PackageWriter::create(&dest).unwrap();
+        assert_ne!(w1.tmp_path(), w2.tmp_path());
+        w1.add_doc("# first").unwrap();
+        w2.add_doc("# second").unwrap();
+        w1.finish(&manifest("First", "notes", "", "library", vec![])).unwrap();
+        w2.finish(&manifest("Second", "notes", "", "library", vec![])).unwrap();
+        assert!(dest.is_file(), "target export file must remain intact after concurrent writes");
+
+        // 2. A user file named `daily.smartdir.tmp` inside the source dir must NOT be excluded.
+        std::fs::write(src.join("daily.smartdir.tmp"), b"user file").unwrap();
+        let lib = crate::folder::FolderLibrary::open(&src, crate::folder::FolderFilter::default()).unwrap();
+        let out_inside = src.join("daily.smartdir");
+        export_folder_dir(&lib, "每日", &[], true, &out_inside, &mut |_, _, _| {}).unwrap();
+        let pkg = Package::open(&out_inside).unwrap();
+        assert!(
+            pkg.names().iter().any(|n| n == "data/daily.smartdir.tmp"),
+            "user file daily.smartdir.tmp must be preserved in archive: {:?}",
             pkg.names()
         );
         let _ = std::fs::remove_dir_all(&base);
