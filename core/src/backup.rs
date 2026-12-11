@@ -260,21 +260,66 @@ fn strip_mcp_secrets(bytes: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec_pretty(&val).map_err(|e| format!("序列化脱敏后的 mcp.json 失败：{}", e))
 }
 
+static BACKUP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn unique_backup_sibling(path: &Path, tag: &str) -> PathBuf {
+    let seq = BACKUP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{tag}.{pid}.{seq}.tmp"));
+    PathBuf::from(name)
+}
+
+/// Verify that a staged SQLite file is a valid, readable database (and optionally
+/// contains `expected_table`, e.g. `"notes"` for `notes.db`).
+fn verify_sqlite_file(path: &Path, expected_table: Option<&str>, label: &str) -> Result<(), String> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("数据库文件已损坏或无法打开（{}）：{}", label, e))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+    let check: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|e| format!("数据库完整性检查失败（{}）：{}", label, e))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(format!("数据库已损坏（{}）：{}", label, check));
+    }
+    if let Some(tbl) = expected_table {
+        let has_tbl: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                rusqlite::params![tbl],
+                |r| r.get(0),
+            )
+            .ok();
+        if has_tbl.is_none() {
+            return Err(format!(
+                "数据库缺少必要的数据表「{}」（{}），无法安全还原",
+                tbl, label
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct ValidatedRegistry {
     note_ids: HashSet<String>,
     bound_sources: Vec<String>,
 }
 
-/// Strictly validate `libraries.json` using the same required-field contract as
-/// app startup (`id`, `kind`, `title` non-empty strings; optional `source` string).
+/// Strictly validate `libraries.json` using the exact same required-field contract
+/// as desktop startup `load_registry`: top-level object with a `libraries` array,
+/// where every entry has string fields `id` (non-empty), `kind` (non-empty),
+/// `title` (non-empty), `source`, and `tree`.
 fn validate_registry_bytes(bytes: &[u8]) -> Result<ValidatedRegistry, String> {
     let val = serde_json::from_slice::<serde_json::Value>(bytes)
         .map_err(|e| format!("libraries.json 不是有效的 JSON：{}", e))?;
     let arr = val
-        .get("libraries")
+        .as_object()
+        .and_then(|o| o.get("libraries"))
         .and_then(|v| v.as_array())
-        .or_else(|| val.as_array())
-        .ok_or_else(|| "libraries.json 缺少有效的 libraries 数组".to_string())?;
+        .ok_or_else(|| "libraries.json 必须是包含 libraries 数组的 JSON 对象".to_string())?;
     let mut note_ids = HashSet::new();
     let mut bound_sources = Vec::new();
     for (idx, item) in arr.iter().enumerate() {
@@ -299,15 +344,18 @@ fn validate_registry_bytes(bytes: &[u8]) -> Result<ValidatedRegistry, String> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("libraries.json 中知识库「{}」缺少有效的 title 字段", id))?;
-        if let Some(src_val) = obj.get("source") {
-            let src = src_val
-                .as_str()
-                .ok_or_else(|| format!("libraries.json 中知识库「{}」的 source 字段不是字符串", id))?
-                .trim();
-            if !src.is_empty() {
-                let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
-                bound_sources.push(normalize_path_key(&p.to_string_lossy()));
-            }
+        let src = obj
+            .get("source")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("libraries.json 中知识库「{}」缺少字符串类型的 source 字段", id))?
+            .trim();
+        let _tree = obj
+            .get("tree")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("libraries.json 中知识库「{}」缺少字符串类型的 tree 字段", id))?;
+        if !src.is_empty() {
+            let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
+            bound_sources.push(normalize_path_key(&p.to_string_lossy()));
         }
         if kind == "notes" {
             note_ids.insert(id.to_string());
@@ -635,16 +683,43 @@ pub fn create_backup(
     };
     verify_notes_registry_consistency(validated_reg.as_ref(), &data_dir.join("repos"), "创建备份")?;
 
+    if dest.is_dir() {
+        return Err(format!("目标路径是已有文件夹，无法创建备份文件：{}", dest.display()));
+    }
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录：{}", e))?;
     }
     let tmp_dir = make_temp_dir("sl-backup-snap")?;
-    let tmp_zip_path = dest.with_extension("smartbak.tmp");
-    let _ = fs::remove_file(&tmp_zip_path);
+    let (tmp_zip_path, file) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..32 {
+            let cand = unique_backup_sibling(dest, "backup");
+            match fs::OpenOptions::new().write(true).create_new(true).open(&cand) {
+                Ok(f) => {
+                    created = Some((cand, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    return Err(format!("无法创建备份临时文件（{}）：{}", cand.display(), e));
+                }
+            }
+        }
+        created.ok_or_else(|| {
+            format!(
+                "无法创建独占备份临时文件（{}）：{}",
+                dest.display(),
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "重试次数已达上限".into())
+            )
+        })?
+    };
 
     let result = (|| -> Result<BackupResult, String> {
-        let file = File::create(&tmp_zip_path)
-            .map_err(|e| format!("无法创建备份文件（{}）：{}", tmp_zip_path.display(), e))?;
         let mut zip = ZipWriter::new(file);
         let mut files: Vec<BackupFileEntry> = Vec::new();
         let mut total_bytes: u64 = 0;
@@ -833,8 +908,27 @@ pub fn create_backup(
             .map_err(|e| format!("刷新备份文件失败：{}", e))?;
         drop(finished);
 
-        fs::rename(&tmp_zip_path, dest)
-            .map_err(|e| format!("保存备份文件失败（{}）：{}", dest.display(), e))?;
+        if dest.is_dir() {
+            return Err(format!("目标路径是已有文件夹，无法覆盖为备份文件：{}", dest.display()));
+        }
+        if fs::rename(&tmp_zip_path, dest).is_err() {
+            let mut backup: Option<PathBuf> = None;
+            if dest.is_file() {
+                let bak = unique_backup_sibling(dest, "backup-bak");
+                if fs::rename(dest, &bak).is_ok() {
+                    backup = Some(bak);
+                }
+            }
+            if let Err(e) = fs::rename(&tmp_zip_path, dest) {
+                if let Some(bak) = backup {
+                    let _ = fs::rename(&bak, dest);
+                }
+                return Err(format!("保存备份文件失败（{}）：{}", dest.display(), e));
+            }
+            if let Some(bak) = backup {
+                let _ = fs::remove_file(&bak);
+            }
+        }
         let archive_bytes = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
         let file_count = manifest.files.len();
         Ok(BackupResult {
@@ -997,11 +1091,15 @@ pub fn simulate_restore(
         Err(_) => None,
     };
 
-    // 2. Collect staged repo note DBs and repo target entries from the archive.
+    // 2. Collect staged repo note DBs and repo target entries from the archive,
+    //    and verify that every staged SQLite database (`notes.db` and top-level `*.db`)
+    //    is a valid, readable SQLite database before approving the restore.
     let mut staged_note_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut staged_repo_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut staged_repo_attachments: HashSet<String> = HashSet::new();
     let mut staged_repo_vts: HashSet<String> = HashSet::new();
+    let mut has_staged_dicts = false;
+    let mut sqlite_entries_to_verify: Vec<(String, Option<&'static str>)> = Vec::new();
     for i in 0..zip.len() {
         let Ok(entry) = zip.by_index(i) else { continue };
         let name = entry.name().replace('\\', "/");
@@ -1011,12 +1109,36 @@ pub fn simulate_restore(
                     staged_repo_dirs.insert(repo_id.to_string());
                     if sub == "notes.db" {
                         staged_note_ids.insert(repo_id.to_string());
+                        sqlite_entries_to_verify.push((name.clone(), Some("notes")));
                     } else if sub.starts_with("attachments/") && !sub.ends_with('/') {
                         staged_repo_attachments.insert(repo_id.to_string());
                     } else if sub == crate::node_id::VIRTUAL_TREE_FILE {
                         staged_repo_vts.insert(repo_id.to_string());
                     }
                 }
+            }
+        } else if let Some(db_name) = name.strip_prefix("data/") {
+            if TOP_SQLITE_DBS.contains(&db_name) {
+                sqlite_entries_to_verify.push((name.clone(), None));
+            } else if db_name.starts_with("dicts/") && !db_name.ends_with('/') {
+                has_staged_dicts = true;
+            }
+        }
+    }
+    if !sqlite_entries_to_verify.is_empty() {
+        let check_tmp = make_temp_dir("sl-restore-sim-db")?;
+        for (idx, (entry_name, expected_tbl)) in sqlite_entries_to_verify.iter().enumerate() {
+            if let Ok(mut zf) = zip.by_name(entry_name) {
+                let probe = check_tmp.0.join(format!("check-{idx}.db"));
+                let mut out = File::create(&probe)
+                    .map_err(|e| format!("创建临时校验文件失败：{}", e))?;
+                std::io::copy(&mut zf, &mut out)
+                    .map_err(|e| format!("读取备份数据库失败（{}）：{}", entry_name, e))?;
+                drop(out);
+                if let Err(e) = verify_sqlite_file(&probe, *expected_tbl, entry_name) {
+                    sim.blocking_errors.push(e);
+                }
+                let _ = fs::remove_file(&probe);
             }
         }
     }
@@ -1137,13 +1259,22 @@ pub fn simulate_restore(
             }
         }
     }
-    if inspection.manifest.include_dicts && data_dir.join("dicts").is_dir() {
-        sim.will_overwrite_files.push("dicts/".to_string());
+    if inspection.manifest.include_dicts && has_staged_dicts {
+        let dst_dicts = data_dir.join("dicts");
+        if path_overlaps_bound_source(&dst_dicts) {
+            sim.blocking_errors.push(format!(
+                "还原词典目标 {} 与已绑定的外部资料源路径重叠，还原会覆盖外部文档",
+                dst_dicts.display()
+            ));
+        } else if dst_dicts.is_dir() {
+            sim.will_overwrite_files.push("dicts/".to_string());
+        }
     }
 
     // Check local internal notes repos that exist now but are absent from the backup.
+    // Only remove post-backup local repos when this backup actually restores a valid registry.
     let dst_repos_root = data_dir.join("repos");
-    if dst_repos_root.is_dir() {
+    if staged_reg.is_some() && dst_repos_root.is_dir() {
         let mut entries: Vec<_> = fs::read_dir(&dst_repos_root)
             .map_err(|e| e.to_string())?
             .flatten()
@@ -1668,10 +1799,49 @@ pub fn apply_pending_restore(
         }
     }
 
+    // Verify every staged SQLite database (`notes.db` and top-level `*.db`) is readable
+    // and structurally valid BEFORE touching `.restore_bak` or any live files.
+    for db_name in TOP_SQLITE_DBS {
+        let src = pending_data.join(db_name);
+        if src.is_file() {
+            verify_sqlite_file(&src, None, &format!("data/{db_name}"))?;
+        }
+    }
+    if pending_repos.is_dir() {
+        for entry in fs::read_dir(&pending_repos).map_err(|e| e.to_string())?.flatten() {
+            let src_repo = entry.path();
+            if !src_repo.is_dir() {
+                continue;
+            }
+            let src_db = src_repo.join("notes.db");
+            if src_db.is_file() {
+                let label = format!("data/repos/{}/notes.db", entry.file_name().to_string_lossy());
+                verify_sqlite_file(&src_db, Some("notes"), &label)?;
+            }
+        }
+    }
+    // Check `data/dicts` replacement target against bound external sources.
+    let pending_dicts_check = pending_data.join("dicts");
+    if manifest.include_dicts && pending_dicts_check.is_dir() {
+        let dst_dicts = data_dir.join("dicts");
+        if path_overlaps_bound_source(&dst_dicts) {
+            return Err(format!(
+                "还原词典目标 {} 与已绑定的外部资料源路径重叠，为防止覆盖用户文档已中止还原",
+                dst_dicts.display()
+            ));
+        }
+    }
+
     let bak_root = data_dir.join(BACKUP_OLD_DIR);
     let in_progress = pending.join("in_progress");
     if !in_progress.exists() && bak_root.exists() {
-        let _ = fs::remove_dir_all(&bak_root);
+        fs::remove_dir_all(&bak_root).map_err(|e| {
+            format!(
+                "无法清理上次还原留下的回滚目录（{}），请关闭占用程序后重试：{}",
+                bak_root.display(),
+                e
+            )
+        })?;
     }
     fs::create_dir_all(&bak_root).map_err(|e| format!("创建回滚备份目录失败：{}", e))?;
     fs::write(&in_progress, b"1").map_err(|e| format!("写入还原状态标记失败：{}", e))?;
@@ -1802,12 +1972,11 @@ pub fn apply_pending_restore(
             }
         }
         // Back up and remove any post-backup internal notes repo directories not
-        // present in the restored archive so newly created libraries with default
-        // IDs cannot inherit orphaned private `notes.db` files. Only remove
-        // directories that actually contain `notes.db` AND are not bound as an
-        // external library source in either the restored OR pre-restore `libraries.json`.
+        // present in the restored archive — ONLY when this backup actually restored
+        // a valid `libraries.json` (otherwise the target's existing registry still
+        // references its local notes libraries).
         let dst_repos_root = data_dir.join("repos");
-        if dst_repos_root.is_dir() {
+        if staged_reg.is_some() && dst_repos_root.is_dir() {
             for entry in fs::read_dir(&dst_repos_root).map_err(|e| e.to_string())?.flatten() {
                 let dst_repo = entry.path();
                 if !dst_repo.is_dir() {
@@ -1989,7 +2158,7 @@ mod tests {
         .unwrap();
         fs::write(
             src_cfg.join("libraries.json"),
-            r#"[{"id":"notes-1","title":"我的笔记","kind":"notes"}]"#,
+            r#"{"libraries":[{"id":"notes-1","title":"我的笔记","kind":"notes","source":"","tree":""}]}"#,
         )
         .unwrap();
         fs::write(src_cfg.join("mcp.json"), r#"{"enabled":true,"token":"tok-999"}"#).unwrap();
@@ -2113,7 +2282,7 @@ mod tests {
         fs::write(src_data.join("dicts/test.dict"), b"DICT").unwrap();
         fs::write(
             src_cfg.join("libraries.json"),
-            r#"{"libraries":[{"id":"ext-1","title":"外部库","kind":"folder"},{"id":"notes-1","title":"笔记","kind":"notes"}]}"#,
+            r#"{"libraries":[{"id":"ext-1","title":"外部库","kind":"folder","source":"/tmp/ext-1","tree":""},{"id":"notes-1","title":"笔记","kind":"notes","source":"","tree":""}]}"#,
         )
         .unwrap();
         fs::write(
@@ -2210,7 +2379,7 @@ mod tests {
         fs::create_dir_all(data.join("repos/lib-1")).unwrap();
         fs::write(
             cfg.join("libraries.json"),
-            b"{\"libraries\":[{\"id\":\"lib-1\",\"kind\":\"notes\",\"title\":\"Lib 1\",\"source\":\"\"}]}",
+            b"{\"libraries\":[{\"id\":\"lib-1\",\"kind\":\"notes\",\"title\":\"Lib 1\",\"source\":\"\",\"tree\":\"\"}]}",
         )
         .unwrap();
         // Create valid SQLite databases for notes.db and snapshots.db
@@ -2269,7 +2438,7 @@ mod tests {
         fs::create_dir_all(src_data.join("repos/lib-1")).unwrap();
         fs::write(
             src_cfg.join("libraries.json"),
-            b"{\"libraries\":[{\"id\":\"lib-1\",\"kind\":\"notes\",\"title\":\"Lib 1\",\"source\":\"\"}]}",
+            b"{\"libraries\":[{\"id\":\"lib-1\",\"kind\":\"notes\",\"title\":\"Lib 1\",\"source\":\"\",\"tree\":\"\"}]}",
         )
         .unwrap();
         let _notes = crate::notes::NotesStore::open(&src_data.join("repos/lib-1/notes.db")).unwrap();
@@ -2316,7 +2485,7 @@ mod tests {
         fs::create_dir_all(src_data.join("repos/lib-1")).unwrap();
         fs::write(
             src_cfg.join("libraries.json"),
-            b"{\"libraries\":[{\"id\":\"lib-1\",\"kind\":\"notes\",\"title\":\"Lib 1\",\"source\":\"\"}]}",
+            b"{\"libraries\":[{\"id\":\"lib-1\",\"kind\":\"notes\",\"title\":\"Lib 1\",\"source\":\"\",\"tree\":\"\"}]}",
         )
         .unwrap();
         let n = crate::notes::NotesStore::open(&src_data.join("repos/lib-1/notes.db")).unwrap();
@@ -2459,8 +2628,8 @@ mod tests {
         fs::write(
             src_cfg.join("libraries.json"),
             r#"{"libraries":[
-                {"id":"demo","kind":"notes","title":"Demo","source":""},
-                {"id":"missing-db","kind":"notes","title":"Missing","source":""}
+                {"id":"demo","kind":"notes","title":"Demo","source":"","tree":""},
+                {"id":"missing-db","kind":"notes","title":"Missing","source":"","tree":""}
             ]}"#,
         )
         .unwrap();
@@ -2471,7 +2640,7 @@ mod tests {
         // 4. Valid backup with `demo` + an attachment file.
         fs::write(
             src_cfg.join("libraries.json"),
-            r#"{"libraries":[{"id":"demo","kind":"notes","title":"Demo","source":""}]}"#,
+            r#"{"libraries":[{"id":"demo","kind":"notes","title":"Demo","source":"","tree":""}]}"#,
         )
         .unwrap();
         fs::create_dir_all(src_data.join("repos/demo/attachments")).unwrap();
@@ -2526,5 +2695,125 @@ mod tests {
         assert!(sim_ok.can_restore);
         assert_eq!(sim_ok.will_remove_notes, vec!["local-only".to_string()]);
         assert!(!dst2_data.join(PENDING_DIR).exists(), "dry-run must not create .pending_restore");
+    }
+
+    #[test]
+    fn backup_restore_guards_corrupt_sqlite_dicts_overlap_settings_only_and_user_tmp() {
+        let dir = make_temp_dir("sl-backup-strict-p1").unwrap();
+
+        // 1. Top-level array registry or entry missing `tree` must be rejected.
+        let bad_cfg = dir.0.join("bad-cfg");
+        let bad_data = dir.0.join("bad-data");
+        fs::create_dir_all(&bad_cfg).unwrap();
+        fs::create_dir_all(&bad_data).unwrap();
+        let bad_out = dir.0.join("bad.smartbak");
+        fs::write(bad_cfg.join("libraries.json"), b"[{\"id\":\"a\",\"kind\":\"folder\",\"title\":\"A\",\"source\":\"/x\",\"tree\":\"\"}]").unwrap();
+        assert!(create_backup(&bad_cfg, &bad_data, &bad_out, "26.12.6", &BackupOptions::default()).is_err());
+        fs::write(bad_cfg.join("libraries.json"), b"{\"libraries\":[{\"id\":\"a\",\"kind\":\"folder\",\"title\":\"A\",\"source\":\"/x\"}]}").unwrap();
+        assert!(create_backup(&bad_cfg, &bad_data, &bad_out, "26.12.6", &BackupOptions::default()).is_err());
+
+        // 2. Settings-only backup (no libraries.json) preserves target's local notes.db,
+        //    AND creating backup preserves a pre-existing user `daily.smartbak.tmp`.
+        let s_cfg = dir.0.join("s-cfg");
+        let s_data = dir.0.join("s-data");
+        fs::create_dir_all(&s_cfg).unwrap();
+        fs::create_dir_all(&s_data).unwrap();
+        fs::write(s_cfg.join("settings.json"), b"{\"theme\":\"dark\"}").unwrap();
+        let daily = dir.0.join("daily.smartbak");
+        let user_tmp = dir.0.join("daily.smartbak.tmp");
+        fs::write(&user_tmp, b"user data").unwrap();
+        create_backup(&s_cfg, &s_data, &daily, "26.12.6", &BackupOptions::default()).unwrap();
+        assert!(user_tmp.is_file(), "create_backup must not delete user daily.smartbak.tmp");
+
+        let t_cfg = dir.0.join("t-cfg");
+        let t_data = dir.0.join("t-data");
+        fs::create_dir_all(&t_cfg).unwrap();
+        fs::create_dir_all(t_data.join("repos/demo")).unwrap();
+        fs::write(
+            t_cfg.join("libraries.json"),
+            b"{\"libraries\":[{\"id\":\"demo\",\"kind\":\"notes\",\"title\":\"Demo\",\"source\":\"\",\"tree\":\"\"}]}",
+        )
+        .unwrap();
+        let n = crate::notes::NotesStore::open(&t_data.join("repos/demo/notes.db")).unwrap();
+        n.create(None, "保留", "内容").unwrap();
+        drop(n);
+        let sim_s = simulate_restore(&daily, &t_cfg, &t_data).unwrap();
+        assert!(sim_s.can_restore);
+        assert!(sim_s.will_remove_notes.is_empty(), "settings-only backup must not remove local notes");
+        stage_restore(&daily, &t_data).unwrap();
+        apply_pending_restore(&t_cfg, &t_data).unwrap();
+        assert!(t_data.join("repos/demo/notes.db").is_file(), "local notes.db must remain intact");
+
+        // 3. Corrupt notes.db inside archive must be rejected by both simulate_restore & apply_pending_restore.
+        let c_bak = dir.0.join("corrupt-db.smartbak");
+        {
+            let f = File::create(&c_bak).unwrap();
+            let mut z = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let libs_bytes = b"{\"libraries\":[{\"id\":\"demo\",\"kind\":\"notes\",\"title\":\"Demo\",\"source\":\"\",\"tree\":\"\"}]}";
+            let garbage = b"not a sqlite database at all!";
+            z.start_file("config/libraries.json", opts).unwrap();
+            z.write_all(libs_bytes).unwrap();
+            z.start_file("data/repos/demo/notes.db", opts).unwrap();
+            z.write_all(garbage).unwrap();
+            let manifest = BackupManifest {
+                format: BACKUP_FORMAT.into(),
+                version: BACKUP_VERSION,
+                app_version: "26.12.6".into(),
+                created_at: 1,
+                source_os: std::env::consts::OS.into(),
+                include_secrets: false,
+                include_dicts: false,
+                source_dicts_dir: None,
+                libraries: vec![],
+                files: vec![
+                    BackupFileEntry { path: "config/libraries.json".into(), bytes: libs_bytes.len() as u64 },
+                    BackupFileEntry { path: "data/repos/demo/notes.db".into(), bytes: garbage.len() as u64 },
+                ],
+            };
+            z.start_file("manifest.json", opts).unwrap();
+            z.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            z.finish().unwrap();
+        }
+        let sim_corrupt = simulate_restore(&c_bak, &t_cfg, &t_data).unwrap();
+        assert!(!sim_corrupt.can_restore, "corrupt notes.db must fail simulate_restore");
+        stage_restore(&c_bak, &t_data).unwrap();
+        assert!(apply_pending_restore(&t_cfg, &t_data).is_err(), "corrupt notes.db must fail apply_pending_restore");
+        assert!(crate::notes::NotesStore::open(&t_data.join("repos/demo/notes.db")).is_ok());
+
+        // 4. Backup with dicts overlapping a bound folder under `data/dicts/reader` must be rejected.
+        let d_cfg = dir.0.join("d-cfg");
+        let d_data = dir.0.join("d-data");
+        fs::create_dir_all(&d_cfg).unwrap();
+        fs::create_dir_all(d_data.join("dicts")).unwrap();
+        fs::write(d_data.join("dicts/a.words"), b"dict").unwrap();
+        let d_bak = dir.0.join("with-dicts.smartbak");
+        create_backup(&d_cfg, &d_data, &d_bak, "26.12.6", &BackupOptions { include_secrets: false, include_dicts: true }).unwrap();
+
+        let td_cfg = dir.0.join("td-cfg");
+        let td_data = dir.0.join("td-data");
+        let bound_reader = td_data.join("dicts/reader");
+        fs::create_dir_all(&td_cfg).unwrap();
+        fs::create_dir_all(&bound_reader).unwrap();
+        fs::write(bound_reader.join("my.md"), "# Keep me\n").unwrap();
+        fs::write(
+            td_cfg.join("libraries.json"),
+            serde_json::json!({
+                "libraries": [{
+                    "id": "reader",
+                    "kind": "folder",
+                    "title": "Reader",
+                    "source": bound_reader.to_string_lossy(),
+                    "tree": ""
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sim_dicts = simulate_restore(&d_bak, &td_cfg, &td_data).unwrap();
+        assert!(!sim_dicts.can_restore, "dicts overlap must fail simulate_restore");
+        stage_restore(&d_bak, &td_data).unwrap();
+        assert!(apply_pending_restore(&td_cfg, &td_data).is_err());
+        assert!(bound_reader.join("my.md").is_file(), "bound folder under data/dicts/reader must stay intact");
     }
 }
