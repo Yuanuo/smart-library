@@ -99,6 +99,8 @@ pub struct BackupLibrarySummary {
 pub struct BackupFileEntry {
     pub path: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -531,10 +533,12 @@ fn add_bytes_to_zip(
         .map_err(|e| format!("写入备份条目失败（{}）：{}", archive_path, e))?;
     zip.write_all(bytes)
         .map_err(|e| format!("写入备份内容失败（{}）：{}", archive_path, e))?;
+    let sha256 = Some(crate::sha256::hex_of_bytes(bytes));
     *total_bytes = total_bytes.saturating_add(len);
     files.push(BackupFileEntry {
         path: archive_path.to_string(),
         bytes: len,
+        sha256,
     });
     Ok(())
 }
@@ -561,13 +565,27 @@ fn add_file_to_zip(
     let opts = SimpleFileOptions::default().compression_method(method);
     zip.start_file(archive_path, opts)
         .map_err(|e| format!("写入备份条目失败（{}）：{}", archive_path, e))?;
-    let written = std::io::copy(&mut f, zip)
-        .map_err(|e| format!("复制文件内容失败（{}）：{}", archive_path, e))?;
+    let mut hasher = crate::sha256::Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut written: u64 = 0;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件内容失败（{}）：{}", archive_path, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        zip.write_all(&buf[..n])
+            .map_err(|e| format!("复制文件内容失败（{}）：{}", archive_path, e))?;
+        written = written.saturating_add(n as u64);
+    }
     check_backup_write_limits(archive_path, written, *total_bytes, MAX_ENTRY_BYTES, MAX_RESTORE_BYTES)?;
     *total_bytes = total_bytes.saturating_add(written);
     files.push(BackupFileEntry {
         path: archive_path.to_string(),
         bytes: written,
+        sha256: Some(hasher.finalize_hex()),
     });
     Ok(())
 }
@@ -1361,10 +1379,34 @@ pub fn stage_restore(archive_path: &Path, data_dir: &Path) -> Result<BackupManif
             let mut out = File::create(&out_path)
                 .map_err(|e| format!("写入暂存文件失败（{}）：{}", out_path.display(), e))?;
             let mut limited = entry.take(entry_cap.saturating_add(1));
-            let copied = std::io::copy(&mut limited, &mut out)
-                .map_err(|e| format!("解压备份文件失败（{}）：{}", fe.path, e))?;
+            let mut hasher = crate::sha256::Sha256::new();
+            let mut buf = [0u8; 16 * 1024];
+            let mut copied: u64 = 0;
+            loop {
+                let n = limited
+                    .read(&mut buf)
+                    .map_err(|e| format!("解压备份文件失败（{}）：{}", fe.path, e))?;
+                if n == 0 {
+                    break;
+                }
+                if fe.sha256.is_some() {
+                    hasher.update(&buf[..n]);
+                }
+                out.write_all(&buf[..n])
+                    .map_err(|e| format!("写入暂存文件失败（{}）：{}", out_path.display(), e))?;
+                copied = copied.saturating_add(n as u64);
+            }
             if copied > MAX_ENTRY_BYTES {
                 return Err(format!("备份条目实际解压大小超过上限（{}）", fe.path));
+            }
+            if let Some(ref expected_hash) = fe.sha256 {
+                let actual_hash = hasher.finalize_hex();
+                if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+                    return Err(format!(
+                        "备份包文件校验失败（{}）：内容已损坏或被篡改",
+                        fe.path
+                    ));
+                }
             }
             total = total.saturating_add(copied);
             if total > MAX_RESTORE_BYTES {
@@ -2767,8 +2809,8 @@ mod tests {
                 source_dicts_dir: None,
                 libraries: vec![],
                 files: vec![
-                    BackupFileEntry { path: "config/libraries.json".into(), bytes: libs_bytes.len() as u64 },
-                    BackupFileEntry { path: "data/repos/demo/notes.db".into(), bytes: garbage.len() as u64 },
+                    BackupFileEntry { path: "config/libraries.json".into(), bytes: libs_bytes.len() as u64, sha256: None },
+                    BackupFileEntry { path: "data/repos/demo/notes.db".into(), bytes: garbage.len() as u64, sha256: None },
                 ],
             };
             z.start_file("manifest.json", opts).unwrap();
