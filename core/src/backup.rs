@@ -124,6 +124,17 @@ pub struct BackupResult {
     pub manifest: BackupManifest,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RestoreSimulation {
+    pub can_restore: bool,
+    pub blocking_errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub will_overwrite_files: Vec<String>,
+    pub will_overwrite_notes: Vec<String>,
+    pub will_remove_notes: Vec<String>,
+    pub preserved_external_repos: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupInspection {
     pub manifest: BackupManifest,
@@ -137,6 +148,8 @@ pub struct BackupInspection {
     pub internal_notes_count: usize,
     pub external_libs_count: usize,
     pub cross_os: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<RestoreSimulation>,
 }
 
 struct TempDirGuard(PathBuf);
@@ -940,7 +953,234 @@ pub fn inspect_backup(archive_path: &Path) -> Result<BackupInspection, String> {
         internal_notes_count,
         external_libs_count,
         cross_os,
+        simulation: None,
     })
+}
+
+/// Perform a read-only dry-run simulation of restoring `archive_path` into
+/// `(config_dir, data_dir)` without writing or modifying any files on disk.
+/// Reuses the exact same registry validation, bidirectional notes consistency,
+/// and external bound-source overlap checks enforced by `apply_pending_restore`.
+pub fn simulate_restore(
+    archive_path: &Path,
+    config_dir: &Path,
+    data_dir: &Path,
+) -> Result<RestoreSimulation, String> {
+    let inspection = inspect_backup(archive_path)?;
+    let f = File::open(archive_path).map_err(|e| format!("无法打开备份文件：{}", e))?;
+    let mut zip = ZipArchive::new(f).map_err(|e| format!("打开备份压缩包失败：{}", e))?;
+
+    let mut sim = RestoreSimulation {
+        can_restore: true,
+        ..Default::default()
+    };
+
+    // 1. Validate `config/libraries.json` inside the archive (if present).
+    let staged_reg = match zip.by_name("config/libraries.json") {
+        Ok(entry) => {
+            let raw = read_limited(entry, MAX_MANIFEST_BYTES, "备份中的 libraries.json")?;
+            if sanitize_libraries_for_restore(&raw).is_none() {
+                sim.blocking_errors.push(
+                    "备份中的 libraries.json 格式无效，无法安全还原".to_string(),
+                );
+                None
+            } else {
+                match validate_registry_bytes(&raw) {
+                    Ok(reg) => Some(reg),
+                    Err(e) => {
+                        sim.blocking_errors.push(e);
+                        None
+                    }
+                }
+            }
+        }
+        Err(_) => None,
+    };
+
+    // 2. Collect staged repo note DBs and repo target entries from the archive.
+    let mut staged_note_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut staged_repo_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut staged_repo_attachments: HashSet<String> = HashSet::new();
+    let mut staged_repo_vts: HashSet<String> = HashSet::new();
+    for i in 0..zip.len() {
+        let Ok(entry) = zip.by_index(i) else { continue };
+        let name = entry.name().replace('\\', "/");
+        if let Some(rest) = name.strip_prefix("data/repos/") {
+            if let Some((repo_id, sub)) = rest.split_once('/') {
+                if !repo_id.is_empty() {
+                    staged_repo_dirs.insert(repo_id.to_string());
+                    if sub == "notes.db" {
+                        staged_note_ids.insert(repo_id.to_string());
+                    } else if sub.starts_with("attachments/") && !sub.ends_with('/') {
+                        staged_repo_attachments.insert(repo_id.to_string());
+                    } else if sub == crate::node_id::VIRTUAL_TREE_FILE {
+                        staged_repo_vts.insert(repo_id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Bidirectional consistency between staged libraries.json and staged notes.db files.
+    match &staged_reg {
+        None => {
+            if !staged_note_ids.is_empty() && sim.blocking_errors.is_empty() {
+                sim.blocking_errors.push(format!(
+                    "备份包含内部笔记库（{}）但缺少有效的 libraries.json",
+                    staged_note_ids.iter().cloned().collect::<Vec<_>>().join("、")
+                ));
+            }
+        }
+        Some(r) => {
+            for nid in &staged_note_ids {
+                if !r.note_ids.contains(nid) {
+                    sim.blocking_errors.push(format!(
+                        "备份中的内部笔记库「{}」未在 libraries.json 中注册为内部笔记库",
+                        nid
+                    ));
+                }
+            }
+            let mut missing: Vec<&String> = r
+                .note_ids
+                .iter()
+                .filter(|id| !staged_note_ids.contains(id.as_str()))
+                .collect();
+            missing.sort();
+            if !missing.is_empty() {
+                sim.blocking_errors.push(format!(
+                    "备份的 libraries.json 声明了内部笔记库但缺少 notes.db（{}）",
+                    missing.into_iter().cloned().collect::<Vec<_>>().join("、")
+                ));
+            }
+        }
+    }
+
+    // 3. Collect pre-restore and post-restore bound external source paths.
+    let mut bound_sources: Vec<String> = fs::read_to_string(config_dir.join("libraries.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| {
+            v.get("libraries")
+                .and_then(|a| a.as_array())
+                .or_else(|| v.as_array())
+                .cloned()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| {
+            let src = item.get("source")?.as_str()?.trim();
+            if src.is_empty() {
+                return None;
+            }
+            let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
+            Some(normalize_path_key(&p.to_string_lossy()))
+        })
+        .collect();
+    if let Some(ref reg) = staged_reg {
+        bound_sources.extend(reg.bound_sources.iter().cloned());
+    }
+    let path_overlaps_bound_source = |candidate: &Path| -> bool {
+        let canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        let key = normalize_path_key(&canon.to_string_lossy());
+        bound_sources.iter().any(|src_key| {
+            src_key == &key
+                || src_key.starts_with(&format!("{}/", key))
+                || key.starts_with(&format!("{}/", src_key))
+        })
+    };
+
+    // 4. Check write-target overlaps and summarize what will be overwritten or removed.
+    for repo_id in &staged_repo_dirs {
+        let dst_repo = data_dir.join("repos").join(repo_id);
+        if staged_note_ids.contains(repo_id) {
+            let dst_db = dst_repo.join("notes.db");
+            if path_overlaps_bound_source(&dst_db) {
+                sim.blocking_errors.push(format!(
+                    "还原目标 {} 与已绑定的外部资料源路径重叠",
+                    dst_db.display()
+                ));
+            } else if dst_db.is_file() {
+                sim.will_overwrite_notes.push(repo_id.clone());
+            }
+        }
+        if staged_repo_attachments.contains(repo_id) {
+            let dst_att = dst_repo.join("attachments");
+            if path_overlaps_bound_source(&dst_att) {
+                sim.blocking_errors.push(format!(
+                    "还原目标 {} 与已绑定的外部资料源路径重叠，还原会覆盖外部文档",
+                    dst_att.display()
+                ));
+            }
+        }
+        if staged_repo_vts.contains(repo_id) {
+            let dst_vt = dst_repo.join(crate::node_id::VIRTUAL_TREE_FILE);
+            if path_overlaps_bound_source(&dst_vt) {
+                sim.blocking_errors.push(format!(
+                    "还原目标 {} 与已绑定的外部资料源路径重叠",
+                    dst_vt.display()
+                ));
+            }
+        }
+    }
+
+    // Check existing local config/DB files that will be overwritten.
+    for fe in &inspection.manifest.files {
+        if let Some(cfg_name) = fe.path.strip_prefix("config/") {
+            if CONFIG_FILES.contains(&cfg_name) && config_dir.join(cfg_name).is_file() {
+                sim.will_overwrite_files.push(cfg_name.to_string());
+            }
+        } else if let Some(db_name) = fe.path.strip_prefix("data/") {
+            if (TOP_SQLITE_DBS.contains(&db_name) || db_name == "workspace.json")
+                && data_dir.join(db_name).is_file()
+            {
+                sim.will_overwrite_files.push(db_name.to_string());
+            }
+        }
+    }
+    if inspection.manifest.include_dicts && data_dir.join("dicts").is_dir() {
+        sim.will_overwrite_files.push("dicts/".to_string());
+    }
+
+    // Check local internal notes repos that exist now but are absent from the backup.
+    let dst_repos_root = data_dir.join("repos");
+    if dst_repos_root.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(&dst_repos_root)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let dst_repo = entry.path();
+            if !dst_repo.is_dir() {
+                continue;
+            }
+            let Some(repo_id) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            if staged_repo_dirs.contains(&repo_id) || !dst_repo.join("notes.db").is_file() {
+                continue;
+            }
+            if path_overlaps_bound_source(&dst_repo) {
+                sim.preserved_external_repos.push(repo_id);
+            } else {
+                sim.will_remove_notes.push(repo_id);
+            }
+        }
+    }
+
+    if inspection.cross_os {
+        sim.warnings.push("该备份来自其他操作系统，外部资料库路径可能需要重新定位。".into());
+    }
+    if !sim.will_remove_notes.is_empty() {
+        sim.warnings.push(format!(
+            "当前机器上有 {} 个备份中不存在的内部笔记库（{}），还原后将被移出（原数据会自动备份到 .restore_bak）。",
+            sim.will_remove_notes.len(),
+            sim.will_remove_notes.join("、")
+        ));
+    }
+
+    sim.can_restore = sim.blocking_errors.is_empty();
+    Ok(sim)
 }
 
 /// Extract and validate a `.smartbak` archive into `<data_dir>/.pending_restore/`.
@@ -2269,5 +2509,22 @@ mod tests {
         assert!(err.contains("外部资料源"), "got: {err}");
         assert!(bound_att.join("manuscript.md").is_file(), "external manuscript.md must stay intact");
         assert!(prev_bak_sentinel.is_file(), "rejected preflight must preserve previous .restore_bak");
+
+        // 6. Dry-run `simulate_restore` catches the exact same overlap without touching disk.
+        let sim_blocked = simulate_restore(&out_bak, &dst_cfg, &dst_data).unwrap();
+        assert!(!sim_blocked.can_restore);
+        assert!(sim_blocked.blocking_errors.iter().any(|e| e.contains("外部资料源")));
+        assert!(prev_bak_sentinel.is_file());
+
+        // 7. Dry-run against a clean target with an extra local note lib reports will_remove_notes.
+        let dst2_cfg = dir.0.join("dst2-cfg");
+        let dst2_data = dir.0.join("dst2-data");
+        fs::create_dir_all(&dst2_cfg).unwrap();
+        fs::create_dir_all(dst2_data.join("repos/local-only")).unwrap();
+        let _local = crate::notes::NotesStore::open(&dst2_data.join("repos/local-only/notes.db")).unwrap();
+        let sim_ok = simulate_restore(&out_bak, &dst2_cfg, &dst2_data).unwrap();
+        assert!(sim_ok.can_restore);
+        assert_eq!(sim_ok.will_remove_notes, vec!["local-only".to_string()]);
+        assert!(!dst2_data.join(PENDING_DIR).exists(), "dry-run must not create .pending_restore");
     }
 }

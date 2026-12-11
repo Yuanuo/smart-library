@@ -1,7 +1,7 @@
 use super::*;
 use smart_library_core::backup::{
-    create_backup, inspect_backup, stage_restore, BackupInspection, BackupManifest, BackupOptions,
-    BackupResult,
+    create_backup, inspect_backup, simulate_restore, stage_restore, BackupInspection,
+    BackupManifest, BackupOptions, BackupResult,
 };
 
 #[tauri::command]
@@ -39,11 +39,20 @@ pub async fn backup_create(
 }
 
 #[tauri::command]
-pub async fn backup_inspect(path: String) -> Result<BackupInspection, String> {
+pub async fn backup_inspect(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<BackupInspection, String> {
     let archive = PathBuf::from(path);
-    tauri::async_runtime::spawn_blocking(move || inspect_backup(&archive))
-        .await
-        .map_err(|e| format!("读取备份包失败：{}", e))?
+    let config_dir = state.config_dir.clone();
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut info = inspect_backup(&archive)?;
+        info.simulation = Some(simulate_restore(&archive, &config_dir, &data_dir)?);
+        Ok(info)
+    })
+    .await
+    .map_err(|e| format!("读取备份包失败：{}", e))?
 }
 
 #[tauri::command]
@@ -52,10 +61,20 @@ pub async fn backup_stage_restore(
     state: State<'_, AppState>,
 ) -> Result<BackupManifest, String> {
     let archive = PathBuf::from(path);
+    let config_dir = state.config_dir.clone();
     let data_dir = state.data_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || stage_restore(&archive, &data_dir))
-        .await
-        .map_err(|e| format!("准备还原失败：{}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let sim = simulate_restore(&archive, &config_dir, &data_dir)?;
+        if !sim.can_restore {
+            return Err(format!(
+                "还原前模拟检查未通过，已中止还原：\n{}",
+                sim.blocking_errors.join("\n")
+            ));
+        }
+        stage_restore(&archive, &data_dir)
+    })
+    .await
+    .map_err(|e| format!("准备还原失败：{}", e))?
 }
 
 #[tauri::command]

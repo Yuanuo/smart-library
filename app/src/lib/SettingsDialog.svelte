@@ -1402,6 +1402,7 @@
               </div>
               {#if restorePreview}
                 {@const m = restorePreview.info.manifest}
+                {@const sim = restorePreview.info.simulation}
                 <div class="restore-preview">
                   <div class="restore-preview-head">
                     <strong>待还原备份包预览</strong>
@@ -1421,13 +1422,35 @@
                     ].filter(Boolean).join("、") || "基础配置"}</span>
                     <span>凭据状态：{m.include_secrets ? "包含 API Key / MCP Token" : "已脱敏（不含凭据）"}</span>
                   </div>
-                  {#if restorePreview.info.cross_os || restorePreview.info.external_libs_count > 0}
+                  {#if sim}
+                    {#if sim.blocking_errors?.length}
+                      <div class="hint err-text" role="alert">
+                        <strong>模拟预检发现冲突，无法还原：</strong>
+                        <ul style="margin: 4px 0 0; padding-left: 18px;">
+                          {#each sim.blocking_errors as err, i (i)}<li>{err}</li>{/each}
+                        </ul>
+                      </div>
+                    {:else}
+                      {#if sim.will_overwrite_notes?.length || sim.will_remove_notes?.length || sim.will_overwrite_files?.length}
+                        <p class="muted hint">
+                          模拟预检通过：{[
+                            sim.will_overwrite_files?.length && `将覆盖 ${sim.will_overwrite_files.length} 项本地配置/数据库`,
+                            sim.will_overwrite_notes?.length && `覆盖内部笔记库 ${sim.will_overwrite_notes.join("、")}`,
+                            sim.will_remove_notes?.length && `移出备份中不存在的内部笔记库 ${sim.will_remove_notes.join("、")}`,
+                          ].filter(Boolean).join("；")}（现有数据会先备份至 .restore_bak）。
+                        </p>
+                      {/if}
+                      {#each sim.warnings ?? [] as w, i (i)}
+                        <p class="muted hint">{w}</p>
+                      {/each}
+                    {/if}
+                  {:else if restorePreview.info.cross_os || restorePreview.info.external_libs_count > 0}
                     <p class="muted hint">
                       {restorePreview.info.cross_os ? "检测到跨系统备份：" : ""}备份中包含 {restorePreview.info.external_libs_count} 个外部资料库，还原重启后如路径有变，可在知识库菜单中使用「重新定位资料源」。
                     </p>
                   {/if}
                   <div class="row-plain backup-actions">
-                    <button type="button" class="primary" onclick={confirmRestore} disabled={!!backupBusy}>
+                    <button type="button" class="primary" onclick={confirmRestore} disabled={!!backupBusy || (sim && !sim.can_restore)}>
                       {backupBusy === "restore" ? "正在准备并重启…" : "确认还原并重启"}
                     </button>
                     <button type="button" onclick={() => (restorePreview = null)} disabled={!!backupBusy}>取消</button>
