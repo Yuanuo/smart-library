@@ -66,7 +66,9 @@
 
 **多棵树**：一个仓库可以提供多种组织方式。例如 CBETA 官方的 bookcase.zip 里有 3 棵目录树（用户的数据包可以另加，见附录 A.3），适配器通过 `trees()` 暴露它们，用户设置默认使用哪一棵。
 
-## 5. 适配器接口（草案）
+## 5. 适配器接口（早期概念模型与当前实现）
+
+> **实现说明（2026-12）**：下方 `trait Repository` / `trait Writable` 是早期设计时的概念抽象，用于约束职责边界。实际工程中未强行收拢为单一 Rust trait 对象，而是由各数据源独立实现（`Bookcase`、`HtmlTree`、`FolderLibrary`、`NotesStore`、`Zim`），仅 CBETA 底层抽象了 `trait Source`（`core/src/source.rs`），上层由 `app/src-tauri/src/commands.rs` 及 `commands/*.rs` 按 `LibraryKind` 统一分发；「适配器不依赖 Tantivy、按需读取内容、索引与搜索独立」的设计原则保持不变。
 
 ```rust
 trait Repository {
@@ -132,7 +134,7 @@ ZIM 正文中，HTML 的二至六级标题若完整文本为「语录」「参�
 
 维基跨库链接：ZIM 使用通用知识库 ID（例如 `wikipedia`）关联站点；新建时指定，创建后不可更改。旧版本已设置的维基关联继续有效，不改变已有知识库 ID。匹配 `*.wikipedia.org`、`*.wikiquote.org`、`*.wikibooks.org` 等维基站点的文章链接，先按站点名称找到对应 ID 的库，再按文章路径和重定向查找，找到后打开并定位章节。其他 HTTP(S) 链接或本地找不到的目标可在系统浏览器打开，默认每次询问，也可以记住直接打开，并能在设置中改回询问。不执行网页脚本或允许其他协议。
 
-知识库创建或绑定时可指定 ID；只能以小写字母或数字开头，后接小写字母、数字、连字符或下划线，最多 64 位且不可重复；留空自动生成。库根节点也可设置属性，过滤属性及正文索引设置向下继承，下级可覆盖。正文可设为继承、索引或不索引；标题和过滤属性始终索引。标题加入全文索引后索引版本为 5，旧索引需重建。
+知识库创建或绑定时可指定 ID；只能以小写字母或数字开头，后接小写字母、数字、连字符或下划线，最多 64 位且不可重复；留空自动生成。库根节点也可设置属性，过滤属性及正文索引设置向下继承，下级可覆盖。正文可设为继承、索引或不索引；标题和过滤属性始终索引。标题加入全文索引时索引版本升为 5（当前 `INDEX_VERSION` 已演进至 7，旧索引会自动提示重建）。
 
 - 据我所知，常见的离线形式是 Kiwix 的 ZIM 文件：可随机读取，内含压缩的 HTML 文章和标题索引。这一点需要确认实际使用的是哪种包。
 - 它本质上更像「按标题排列的扁平文章集合」，不是真正的目录树。树可能要虚拟构造（首字母、分类等）。
@@ -252,7 +254,7 @@ Tantivy 的实现要点（设计时的预估，已按上面实现）：
 
 M0c 的分面根：`/bulei/部類/子類`（层级）、`/canon/藏经名`、`/kind/典类`（「论：经释」拆成两级）、`/period/朝代`、`/person/人物`，后三者来自 `data/bookinfo.json`（已嵌入程序）；表里没有的经暂时没有这三项。注意父级计数可以大于子级之和：有的经只有部類没有子類（如 F 藏）。
 
-**分面值在建索引时就写成正式名称**（`INDEX_VERSION` 3）：`/canon/` 下是 `bookdata.txt` 里的藏经名（「大正新脩大藏經」），不再是代码 `T`，界面不需要维护对照表，别的数据源只要写出自己的名称就能用。建索引时还把两层维度（部类、典类）的第一层名称记进 `smart-library-index.json` 的 `facet_tops`，因为 Tantivy 的分面收集器一次只数一层，要数第二层必须事先知道有哪些父级。
+**分面值在建索引时就写成正式名称**（最初引入于 `INDEX_VERSION` 3，当前版本为 7）：`/canon/` 下是 `bookdata.txt` 里的藏经名（「大正新脩大藏經」），不再是代码 `T`，界面不需要维护对照表，别的数据源只要写出自己的名称就能用。建索引时还把两层维度（部类、典类）的第一层名称记进 `smart-library-index.json` 的 `facet_tops`，因为 Tantivy 的分面收集器一次只数一层，要数第二层必须事先知道有哪些父级。
 
 **8.4a 全文搜索页（多标签、多选过滤）**
 
@@ -267,7 +269,7 @@ M0c 的分面根：`/bulei/部類/子類`（层级）、`/canon/藏经名`、`/k
 - 搜索页没有「随机一句」；它独立成了「每日一句」（见 9a 之后的说明：`app/src/lib/daily.svelte.js`）。
 **节点属性**（`core/src/props.rs`，界面 `PropsDialog.svelte`，节点右键「属性…」）：搜索过滤里的部类、时域、人物、藏经、典类、Tags 都可以由用户维护。外部知识库（CBETA、HTML、文件夹）内容不可编辑，但属性照样可改；属性窗口以后也是放节点其他功能的地方（现在含「别名」和「Tags」）。别名（`props.db` 的 `node_alias`）：一个节点可有多个，不继承、不是分面，标题快搜按它匹配（和标题同等排序）。
 
-- **命名**：搜索分面的标签叫「Tags」（`props.db`），是文档级的；个人收藏的标签叫「标签」（`marks.db`），是文字级的，从选中文字的右键收藏对话框创建。两者不混用。节点右键「Tags…」直接编辑文档的搜索 Tags（与「属性…」的 Tags 是同一份数据）；节点右键暂不提供收藏标签入口。
+- **命名**：面向用户的界面文案（右键菜单、弹窗标题、表单项等）已统一使用「标签」（见 `PropsDialog.svelte`、`TagDialog.svelte`）；底层按粒度仍分两套存储：文档级的搜索分面标签存在 `props.db`（节点右键「标签…」或「属性…」编辑），文字级的个人收藏/书签标签存在 `marks.db`（从选中文字的右键收藏对话框创建），两者数据不混用。
 
 - **存放**：单独的 `props.db`（与 `marks.db` 同目录），键是节点 `(知识库, 经号, 路径)`：CBETA 一部经是 `(库, T0262, "")`，HTML 文章和文件是路径，文件夹是相对路径，笔记是编号。**不写进数据源**。每项是「维度 → 值列表」，空列表表示「设为无」。CBETA 目录树里没有经号的文件夹节点（部类等）没有属性。
 - **文件夹库的属性继承**：逐级合并资料的 `.meta.json` 和本地属性。下级设置优先，同一节点以本地设置为准。首次搜索时自动更新受旧合并顺序影响的索引条目。
@@ -362,7 +364,7 @@ M2 的实现（`core/src/titles.rs`，命令行 `titles`，界面 `app/src/lib/Q
   - 标签右键菜单和标签栏右侧的「放不下的标签」下拉列表由 dockview 弹出，样式在 `app.css` 里统一改成本地右键菜单（`ContextMenu.svelte`）的样子（paper 底、细边框、圆角、阴影，选中行 accent-soft），因为它们在 `.sl-dock` 之外的 shell 里，不继承那里的主题变量。
   - 阅读区顶部只放工具（卷、目次、版式、编注方式、定位）；经名、经号、作译者和路径放在标签的悬停提示里（独立窗口放在标题栏文字的提示里）。标签的悬停提示最后一行是它所在的目录树路径（`ontreepath` 异步取得，取不到就没有），前面不加前缀。
   - 左侧目录区宽度可拖动分隔条调整（最小 180 像素，最大窗口的 70%，键盘左右键每次 20 像素，双击还原 300），保存在前端本地。
-  - 已知：用自动化工具模拟的拖动没有触发 WebView2 的原生拖放，所以拖动停靠只能手动验证；规范第 10 节的 `registry.db` 建好后，`workspace.json` 再迁移进去。
+  - 已知：用自动化工具模拟的拖动没有触发 WebView2 的原生拖放，所以拖动停靠只能手动验证；`workspace.json` 直接保存在 `<数据目录>/workspace.json`（不迁入单库 `registry.db`）。
 
 **知识库绑定**
 
@@ -377,7 +379,7 @@ M2 的实现（`core/src/titles.rs`，命令行 `titles`，界面 `app/src/lib/Q
 
 - core：`library.rs` 的 `classify_trees` 按叶子指向判断每棵树（`Cbeta`、`Html(代码)`、`Other`），实测 2025.Q1：簡易、進階、部類为 CBETA；`zhibei` 为 `a/ZB/`，`longzang` 为 `a/LZ/`。`HtmlTree` 从树里得到文章（含所在文件夹链和同级文章），并产生索引文档；`cbeta_docs` 产生 CBETA 的索引文档。`search::build_index` 只接收这些普通文档，适配器仍不依赖 Tantivy。
 - 注册表：`<应用配置目录>/libraries.json`，每个知识库有 `id`（`cbeta`、`zb`、`lz`，重名加 `-2`）、`kind`（`cbeta` 或 `html`）、`title`、`source`（数据包路径）、`tree`。索引在 `<应用数据目录>/repos/<id>/index`。第一次启动时，旧版的单一 bookcase 设置自动迁移为 `cbeta`（部類），沿用原来的索引。
-- 界面：左侧每个知识库是一个根节点，展开时才载入目录；「＋ 绑定」或在空白处右键「绑定知识库…」打开绑定对话框：选择文件或文件夹（系统对话框），**选好就自动读取，不再有「读取」按钮**（手动输入的路径在停止输入 0.5 秒后读取，回车立即读取），读取后列出 CBETA 三棵树（单选，默认部類，已绑定的标「当前绑定」）和其他知识库（多选，已绑定的不可再选）。读取和绑定期间对话框底部有一条进度：后端发 `bind-progress`（`{label, done, total}`，`total` 为 0 时是不确定进度），按钮锁定到完成为止，这段时间点对话框外的空白处不会关闭它（只有「取消」按钮可以）。ZIM 选好文件先走一次 `inspect_zim`（`Zim::probe`，只读文件头），检查通过「绑定」才可用；真正打开时显示条目百分比，旁边有「取消」（`cancel_bind`）。绑定完成后对话框关闭，索引进度仍在目录树上显示。知识库右键菜单：展开、建立或重建索引、从同一数据包绑定其他知识库、解除绑定（系统确认框；删除该库的索引和标签，数据包不受影响）。根节点上显示「未建索引」「索引需重建」「建索引 x%」「加载标题 x%」「索引过期」「数据不可用」。索引格式变化（`INDEX_VERSION`）或资料版本变化时，程序自动排队重建（一次只建一个库，进度在左侧）；只有从未建过索引的库等待用户点「建立索引」。**启动时不阻塞目录树**（2026-11）：`status` 对 ZIM 只用 `Zim::probe` 读文件头，不再打开整个数据包（几十万条目要几秒，会让目录树空白等它）；标题列表在启动后由 `prepare_titles` 在后台逐个库构建，开库时经 `titles_with` 把 `(done, total)` 通过 `titles-progress` 发到窗口，库节点上显示「加载标题 x%」，完成后发 `titles-done` 清掉。同一个库同时只建一次（`AppState.titles_building` 去重，前端多处调用 `prepare_titles` 不会重复扫描）。**标题缓存（2026-11）**：CBETA／HTML 库和 ZIM 库建好的列表写到 `<应用数据目录>/repos/<id>/titles.bin`（`TitleIndex::store` / `restore`，紧凑二进制而不是 JSON——CBETA 部類 31.7 万条约 30 MB，JSON 要 40 MB 以上）；文件头里存数据标识（ZIM 是大小 + 修改时间，bookcase 是 data version + 树），对不上就重建并覆盖。实测部類树构建 603 ms、缓存读回 51 ms；ZIM 打开一次要一秒以上，缓存命中后启动不再打开数据包。属性别名不进缓存，读回后照常叠加。
+- 界面：左侧每个知识库是一个根节点，展开时才载入目录；「＋ 绑定」或在空白处右键「绑定知识库…」打开绑定对话框：选择文件或文件夹（系统对话框），**选好就自动读取，不再有「读取」按钮**（手动输入的路径在停止输入 0.5 秒后读取，回车立即读取），读取后列出 CBETA 三棵树（单选，默认部類，已绑定的标「当前绑定」）和其他知识库（多选，已绑定的不可再选）。读取和绑定期间对话框底部有一条进度：后端发 `bind-progress`（`{label, done, total}`，`total` 为 0 时是不确定进度），按钮锁定到完成为止，这段时间点对话框外的空白处不会关闭它（只有「取消」按钮可以）。ZIM 选好文件先走一次 `inspect_zim`（`Zim::probe`，只读文件头），检查通过「绑定」才可用；真正打开时显示条目百分比，旁边有「取消」（`cancel_bind`）。绑定完成后对话框关闭，索引进度仍在目录树上显示。知识库右键菜单：展开、建立或重建索引、从同一数据包绑定其他知识库、解除绑定（系统确认框；删除该库的索引和标签，数据包不受影响）。根节点上显示「未建索引」「索引需重建」「建索引 x%」「加载标题 x%」「索引过期」「数据不可用」。索引格式变化（`INDEX_VERSION`）或资料版本变化时，程序自动排队重建（一次只建一个库，进度在左侧）；只有从未建过索引的库等待用户点「建立索引」。**启动时不阻塞目录树**（2026-11）：`status` 对 ZIM 只用 `Zim::probe` 读文件头，不再打开整个数据包（几十万条目要几秒，会让目录树空白等它）；标题列表在启动后由 `prepare_titles` 在后台逐个库构建，开库时经 `titles_with` 把 `(done, total)` 通过 `titles-progress` 发到窗口，库节点上显示「加载标题 x%」，完成后发 `titles-done` 清掉。同一个库同时只建一次（`AppState.titles_building` 去重，前端多处调用 `prepare_titles` 不会重复扫描）。**标题缓存（2026-11）**：中小库（CBETA／HTML 及中小 ZIM）建好的列表写到 `<应用数据目录>/repos/<id>/titles.bin`（`TitleIndex::store` / `restore`，紧凑二进制，戳中含 `INDEX_VERSION`）；大型 ZIM 使用 `<应用数据目录>/repos/<id>/titles.db`（`zim_titles.rs`）。文件头里存数据标识（ZIM 是大小 + 修改时间，bookcase 是 data version + 树），对不上就重建并覆盖。实测部類树构建 603 ms、缓存读回 51 ms；ZIM 打开一次要一秒以上，缓存命中后启动不再打开数据包。属性别名不进缓存，读回后照常叠加。
 - 各知识库的索引可以同时建立，进度事件带库 id。
 - 搜索：一次查询所有有索引的知识库，结果按知识库分组（规范 8.2）：顶部是各库命中数，默认显示第一个有命中的库，点选切换；分面、分页只针对当前库。标签 id 是 `<库>|<路径>`，工作区版本升到 2，旧版的阅读进度自动迁移到 `cbeta|…`，旧布局不再还原。
 - 图片协议 `sl` 的地址带库 id：`http://sl.localhost/<库>/<数据包内路径>`，允许 `figures/` 和 `a/` 下的图片。
@@ -408,18 +410,18 @@ M2 的实现（`core/src/titles.rs`，命令行 `titles`，界面 `app/src/lib/Q
 - 编辑：阅读标签里点「编辑」，换成文本框（Ctrl+S 保存，Esc 取消），保存后重新载入；新建的空笔记直接进入编辑。目录树右键：新建子笔记、重命名、上移、下移、删除（带下面的子笔记，系统确认框）；知识库右键：新建笔记。「＋」→「文件（笔记）」把笔记建在最近点开的笔记下面，没有就建在第一个内部库的顶层。
 - 索引：以 SQLite 为准，索引手动「重建」；数据版本是「笔记数、最近修改时间、内容总长」，改动后根节点显示「索引过期」。标题快搜每次写入后失效重建。
 - **回收站（2026-11）**：删除内部笔记（连同下面的子笔记）前，先把整棵子树做成一个 `kind = "deleted"` 的快照（`snapshots.db`）：内容是 JSON（`notes::DeletedTree`，每个节点带原来的 id、标题、内容、类型、位置和子节点），另记**标题路径**（`path`：从顶层到直接上级的标题，用 `NotesStore::folders_of` 取，不记 id）。快照对话框与按文档的 `list` 不显示这种快照，只有知识库右键「回收站…」（`NotesTrashDialog.svelte`）列出。恢复时按标题路径重建：某一级标题在现在的树里存在就重用，不存在就新建一个同名的空笔记；然后在最终上级下新建这一篇。只有恢复的这一篇本身遇到同名时才用「标题 2」「标题 3」，它下面的子节点按原样新建。回收站里的其他条目不受影响——只恢复 Chapter1 不会动 Book 的条目，也不会恢复 Note1。`NotesStore::restore_deleted` 在一个事务里建回；每个节点原 id 空闲就沿用（日记的固定日期 id 和按 id 记的书签能重新对上），被占用就换新 id。旧版快照没有标题路径时按原来的 id 兜底（`relocated`）。删除时把子树里引用的图片记进 `notes.db` 的 `trash_refs`，每日图片清理跳过这些名字；恢复或永久删除快照时释放保留。快照里还按旧 id 记下每个节点的属性、标签和别名（`DeletedMeta`）；`restore_deleted` 返回旧 id 到新 id 的对应，命令据此把 `props.db` 的维度和别名、`marks.db` 的节点标签写回（属性被显式设为空的维度也保留）。删除时再把这些节点的属性从 `props.db` 移除，节点标签记录也从 `marks.db` 去掉（快照里已经保存）。恢复成功后删除这个快照，恢复出的笔记记入「待索引」。旧版快照没有 `meta`，不能恢复属性。目录树里恢复出来的节点默认折叠（`showNew` 清掉该索引路径及其子路径的展开状态），以免沿用旧节点的展开状态出现「展开但子节点没加载」。
-- **删除知识库会永久删除 notes.db**（用户自己写的数据，没有源可以重导入），同时删除该库的删除快照；确认框单独写明。备份目前靠手动复制 `repos/<id>/notes.db`。
+- **删除内部知识库会永久删除 notes.db**，同时删除该库的删除快照。确认框单独说明这一点。删除前可在设置的「一键备份与还原」中生成 `.smartbak`，保留笔记数据库及其附件。
 - 界面（2026-11）：去掉顶部工具栏。目录树工具栏左边是「＋」、标题快搜（纸飞机，双击 Shift 或 Ctrl/Cmd+G）、全文搜索（放大镜，Ctrl/Cmd+H，弹出输入框，回车搜索后结果在标签里）、查词典、收藏与标签、最近访问（以及 AI 助手开关），右边是两个视图导航箭头（← →，同 Ctrl/Cmd+Shift+←/→；没有可导航的视图时按钮不可用）；没有单独的「知识库」标题。目录树下方一行的左边是公用的状态位（`app/src/lib/status.svelte.js`：任务按 key 登记一行短文字，`status.set(key, text)` 显示、`status.clear(key)` 撤掉，多项同时存在时用全角空格连起来；建索引进度就显示在这里，没有任务时显示灰色的「知识库」），右边是设置、消息、关于三个图标按钮（消息图标带条数）。消息列表在目录树左下方弹出。
 - 版本号用 `YY.MM.DD`（如 26.11.08）。Cargo 和 Tauri 要求 semver，所以文件里写 `26.11.8`（不补零），界面显示时补零（`app_info`）。每次 `npm run tauri build` 前由 `tools/stamp-version.cjs` 按当天本地日期写入五处（`core`、`cli`、`app/src-tauri` 的 Cargo.toml、`tauri.conf.json`、`app/package.json`），并同步 `Cargo.lock`、`app/package-lock.json`。GitHub Actions 的正式包不盖章，沿用标签里的版本，所以发版当天先提交盖章后的版本文件，再打同日期的标签。窗口标题：`文档标题 by 作译者 - 『知识库』 - Smart Library 版本`，没有打开文档时只有程序名和版本。
 - 当前文档的快捷键（`shortcuts.js`，弹出窗口里也有效）：Ctrl+T 标签、Ctrl+D 书签（当前读到的行）、Ctrl+P 属性、Ctrl+L 在目录树中定位、Ctrl+N 新建笔记、Ctrl+W 关闭标签、Ctrl+Tab / Ctrl+Shift+Tab 切换标签、Ctrl+Shift+S 简体 / 原文；白板和脑图里不拦截这几个键（它们有自己的用法）。
 - 快捷键在阅读器里选中文字时：Ctrl/Cmd+G 或双击 Shift 以选中文字开始标题快搜，Ctrl/Cmd+H 直接以选中文字全文检索（没有选中文字时打开输入框）；Ctrl/Cmd+K 查词典（有选中文字时直接查这个词，没有时打开词典窗口）。弹出的阅读器窗口里同样有效，由主窗口执行。
 - 提示消息：以浮层显示（不挤动布局），5 秒（错误 10 秒）后自动隐藏；鼠标停在上面或期间没有任何操作则不隐藏；顶部「消息」按钮可回看本次运行的全部消息。
 - 最近打开、收藏、书签、阅读进度都已实现（见各节）。
-- 还没做：拖放移动（后端 `move_to` 已有）、笔记的创建与修改时间显示、附件和图片、思维导图与白板、写入后的增量索引。
+- 早期未做项（拖放移动、附件和图片、思维导图与白板、写入后的增量索引）均已在后续批次实现（见 6.5 节与第 13 节）。
 
-**添加笔记与最近打开（2026-11）**
+**新建笔记与最近打开（2026-11）**
 
-- 添加笔记对话框（`NoteDialog.svelte`）：「位置」是 `知识库/文件夹/…` 的路径，输入时从所有自建库的现有节点里提示；第一段若是自建库名就指定该库，否则用默认库（右键或最近选中的所在库，再不然第一个自建库）。路径里不存在的层级在点「创建」时一起建好（`NotesStore::ensure_path`）。外部库不出现在提示里，也不能添加。
+- 新建笔记入口：早期 `NoteDialog.svelte` 已移除，现由「＋」菜单与目录树右键直接创建笔记/脑图/白板（详见第 13 节「新建入口、日记、白板」）。
 - 最近打开（`core/src/history.rs`，`<数据目录>/history.db`）：打开文档时记一条（标题、次数、最后打开时间），滚动停止 1.5 秒后记阅读位置；解除绑定时删除该库的记录。界面：工具栏的时钟图标或 Ctrl/Cmd+E，可按标题筛选，Enter 或点击打开并回到记录的位置，可删单条或清空。和 `workspace.json` 里的进度（最多 500 卷、用于还原标签）是两回事：历史不设上限。
 
 **从目录树的节点搜索（2026-11）**
@@ -434,7 +436,7 @@ M2 的实现（`core/src/titles.rs`，命令行 `titles`，界面 `app/src/lib/Q
 - 字体默认按平台取系统自带的（2026-11）：`settings.svelte.js` 用 `navigator.userAgent` 判断 Windows / macOS / Linux，各给一套默认栈——Windows 是 `Segoe UI` + 微软雅黑，macOS 是系统 UI 字体 + 苹方，Linux 是 Cantarell / Noto Sans CJK。**界面和阅读器都默认这套无衬线**：宋体（SimSun）带点阵字形，小字号的界面文字和正文都不好看，新装用户不该为了看清楚去设置里换字体。想读排版书页的人可以在两张预设表（`UI_FONTS` / `READER_FONTS`）里选「宋体 / 明体」：Windows 用 Palatino Linotype / Georgia 等拉丁衬线接宋体、細明體，macOS 用 Iowan Old Style / Palatino 接 Songti TC / SC，Linux 用 Noto Serif CJK；`app.css` 里的 `--font-serif` 就是这个预设和脚本跑起来之前的兜底。旧设置的 `sans` 值自动归一为「系统默认」。阅读器、笔记、词典和设置里的示例文字用 `var(--reader-font, var(--font-serif))`。
 - 选字查词（2026-11）：只在只读阅读器（`Reader.svelte`，含弹出的阅读窗口）里生效，笔记、脑图、白板不参与，因为编辑时选字是常态。「按住 Ctrl / Cmd 选字」在按住修饰键选中文字并松开鼠标时查词，普通选字与复制不受影响；「选中即查」每次选中都查，按住 Ctrl / Cmd 时不查（这时通常是复制）；「关闭」不查。只在左键选择后、且选择内容与按下鼠标时不同才触发（单纯点击、Ctrl/Cmd+点击不查）。选中的文字去掉多余空白后超过 10 个字、或含 Unicode 标点 / 符号（`\p{P}`、`\p{S}`，如句读、括号、下划线，行号里带 `_` 也会被挡下）时不查。查词用 `openDictWindow(词, { reuse: true })`：第一次打开标题为 `dict-select` 的词典窗口，之后每次通过 `dict-query` 事件送进同一个窗口，不会每选一个词就多开一个窗口；Ctrl+K 的「查词典」仍是每次都开新窗口。
 - 字重是三个档位而不是滑杆：CSS 没有相对字重（`font-weight` 不能像 rem 那样按基数放大），中文字体也大多只有两三个真实字面，连续数值会被吸附到同一档。`settings.svelte.js` 的 `WEIGHTS` 表给出每档的正文和强调字重，以及正文 / 强调的描边宽度（`-webkit-text-stroke-width`，用 em，字体没有对应字面时靠它保证档位有效）。正文用 `--reader-weight`，强调用 `--reader-strong-weight`；`b`、`strong`、`.head`、`.juan`、CBETA 粗体读法都用强调档，覆盖浏览器的 `bolder`（它按固定阶梯走，600 以上饱和，基准提高后强调会和正文一样粗）。加粗档的强调另加 0.024em 描边，否则两字面字体到顶后强调无法区分。只作用于阅读器和词典详情，笔记编辑器不跟随。
-- 保存在 WebView 的 localStorage（便携模式下就在 `data/webview/` 里），`settings.svelte.js` 把它写成 CSS 变量（`--ui-font`、`--reader-font`、`--reader-size`、`--reader-line`、`--reader-spacing`、`--reader-para`、`--reader-max-width`、`--reader-weight`、`--reader-strong-weight`、`--reader-stroke`、`--reader-strong-stroke`）；弹出的阅读窗口同源，改动通过 `storage` 事件同步。
+- 持久化存储在 `<配置目录>/settings.json`（由 `app/src/lib/settings.svelte.js` 与后端读写，轻量 UI 状态经 `app/src/lib/kv.svelte.js` 存入 `settings.ui`，支持多窗口同步、便携目录迁移与 `.smartbak` 备份；`localStorage` 仅用于零闪烁启动缓存与旧数据一次性迁移）。`settings.svelte.js` 将外观项写入 CSS 变量（`--ui-font`、`--reader-font`、`--reader-size`、`--reader-line`、`--reader-spacing`、`--reader-para`、`--reader-max-width`、`--reader-weight`、`--reader-strong-weight`、`--reader-stroke`、`--reader-strong-stroke`）。
 
 **查词典与词典导入（2026-11）**
 
@@ -473,11 +475,27 @@ M2 的实现（`core/src/titles.rs`，命令行 `titles`，界面 `app/src/lib/Q
 **便携模式（2026-11 已定）**：数据放在程序旁边的 `data/` 文件夹里（`data/config/libraries.json`、`data/workspace.json`、`data/repos/…`、WebView2 的配置 `data/webview/`），整个文件夹可复制或带走。发布版总是用这个位置；开发版默认仍用系统的应用目录，在可执行文件旁手动建一个 `data` 文件夹即可改用便携位置。旧位置的数据不会自动迁移（索引可重建，笔记库 `notes.db` 需手动复制到新位置的 `repos/<id>/`）。
 
 ```
-app_data/
-  config.toml                 全局设置
-  registry.db                 仓库注册、目录树设置、阅读历史、书签、收藏
-  repos/<repo_id>/index/      该仓库的 Tantivy 索引（可删可重建）
-  repos/<repo_id>/notes.db    仅自维护仓库：用户数据
+<配置目录>（便携模式为 data/config/）:
+  libraries.json              知识库注册表（类型、源路径、树、读写开关等）
+  settings.json               结构化用户设置与轻量 UI 偏好（settings.ui）
+  dicts.json                  词典路径与启用配置
+  mcp.json                    本地 MCP/Agent 服务配置（端口、权限、token、禁止库）
+
+<数据目录>（便携模式为 data/）:
+  workspace.json              工作区标签布局、独立窗口、阅读进度与视图历史
+  window.json                 主窗口几何位置（本机文件，不入备份）
+  history.db                  最近打开与阅读位置历史
+  marks.db                    书签、收藏与收藏标签
+  props.db                    节点属性、文档标签与别名
+  snapshots.db                文档快照与内部库回收站删除快照
+  ai_chat.db                  AI 助手会话历史
+  dicts/                      导入生成的 .words 词典与 .words_extra 附件
+  repos/<repo_id>/index/      该仓库的 Tantivy 索引与 folder-snapshot.json（可删可重建）
+  repos/<repo_id>/titles.bin  中小库标题快搜二进制缓存（可删可重建）
+  repos/<repo_id>/titles.db   大型 ZIM 标题索引缓存（可删可重建）
+  repos/<repo_id>/zim.bin     ZIM 条目与簇偏移缓存（可删可重建）
+  repos/<repo_id>/notes.db    仅自维护内部库：用户笔记数据
+  repos/<repo_id>/attachments/ 仅自维护内部库：笔记图片附件
 ```
 
 原则：只读仓库只记录路径或引用，不复制、不修改源数据；所有衍生数据（索引）都可以随时删除重建；用户自己创作的数据（笔记）单独存放，便于备份与迁移。
@@ -488,34 +506,33 @@ app_data/
 - **M0b 卷解析**（已完成）：`core/src/volume.rs` 用 quick-xml 解析一卷 XML，得到「带标点文本、纯文本、纯文本偏移到行号的映射、段落锚点」。2025.Q1 全部 21820 个卷文件解析无失败，平均约 1.5 ms/卷；与 `tools/ref_extract.py` 逐卷对比全部一致（`tools/diff_extract.py`）。
 - **M0c 索引与搜索**（已完成）：`aio` 分词器（二字组、单字、繁简折叠），Tantivy 索引（按卷），命令行 `index`、`search`：宽松匹配与精确短语、范围限定、分面计数与下钻、分页，每条结果给出命中处的行号、行内位置和带高亮的片段。
 - **M1 界面骨架**（已完成骨架）：`app/`，Tauri 2 + Svelte 5 + Vite。左侧目录树（可切换树，`a/` 叶子灰显、暂不可读），右侧阅读区按原书行显示一卷（行号在页边，卷与目次可切换，目次跨卷跳转），顶部搜索（宽松或精确短语），结果页带分面（点击即限定范围，部类可下钻）、分页、片段；点片段打开该卷、跳到行并高亮全部命中。没有索引时可在界面里建立，后台线程执行并显示进度。
-  - 命令层 `app/src-tauri/src/commands.rs`：`status`、`open_bookcase`、`tree`、`open_volume`、`search`、`build_index`（事件 `index-progress`、`index-done`）。耗时命令都是 async，不阻塞窗口主线程。
+  - 命令层 `app/src-tauri/src/commands.rs` 及按域拆分的 `commands/{ai_cmds,backup_cmds,dict_cmds,export_cmds,git_cmds,index_cmds,node_cmds}.rs`：涵盖知识库管理、节点读写、全文与标题检索、索引与快照、词典、导出导入、备份还原、远程 Git 同步与 AI/MCP 桥接。耗时命令均通过 async / `spawn_blocking` 执行，不阻塞窗口主线程。
   - 设置：bookcase 路径存在 `%APPDATA%\org.smartlibrary.desktop\config.json`（也可用环境变量 `SMART_LIBRARY_BOOKCASE`）；索引在 `%APPDATA%\org.smartlibrary.desktop\repos\cbeta\index`。
   - 阅读区有三种版式：「段落」是附录 A.6 的结构化渲染（段落、偈颂、科判、表格、词条、图片、编注、异文、缺字；编注的显示方式见 A.6 末尾）；「折行」「折页」是**同一份结构化 HTML 用 CSS 折行**（旧程序的做法，见 `Reader.svelte` 的 `.doc.wrap-lines` / `.doc.wrap-pages`）：块级元素改成 `display: inline`，每个 `span.lb` 前的 `::before` 用 `content: "\A" attr(data-lb) " : "` 另起一行并带出行号，`.pb` 再在页首空几行写出页号（只有折页有），所以编注、异文、缺字、底本读法在折行、折页下照样可用；只有 HTML 里没有 `data-lb` 标记的卷（如 ZIM）才退回按 `lines` 逐行渲染的纯文本视图。「行号」复选框一直显示，折行、折页时置灰不可点（这两种版式总是显示行号），免得切换版式时工具栏重排。三种版式都支持命中高亮和跳行，并共用设置里的「版心宽度」（`--reader-max-width`，默认 46em，随阅读字号缩放；设为全宽时按可视区宽度排版）。版式选择存在前端本地。阅读器头部有「原文 | 简体」：简体只改显示，用同一张繁简表（`analyzer::simplified_pairs`，一字对一字，所以命中位置不变），前端对文字和 `title` 做替换（`simplify.svelte.js`），文件和索引不变。
 - **M2 标题快搜**（已完成，见 8.7）：双击 Shift 即时检索经、目次、卷和文章标题。
-- **M3 本地目录适配器**：文件系统、增量索引、文档文本提取。
-- **M4 自维护知识库**：Note 模型、编辑器、实时索引。
-- **M5 Obsidian 与 Wikipedia**：Obsidian 作为 M3 的扩展，Wikipedia 单独调研。
+- **M3 本地目录适配器**（已完成，见 6.2、6.5、6.6）：文件系统、增量索引与外部变更检测、PDF/Office 文本提取、读写模式与 `.meta.json` / 侧车 / 回收站 / 节点 ID、远程 Git 订阅与 ZIP 包导入。
+- **M4 自维护知识库**（已完成，见 6.4、9a、第 13 节）：SQLite 笔记库、Milkdown 所见即所得与源码编辑、附件与引用计数、脑图（Mind-Elixir）、白板（Excalidraw）、日记、快照与回收站、延迟批量增量索引。
+- **M5 Wikipedia ZIM 与扩展能力**（已完成，见 6.3、9a、第 13 节）：ZIM 读取/缓存/跨库维基链接、词典导入与查词、`.smartlib`/`.smartdir`/`.smartbak` 导入导出与备份还原、AI 助手与本地 MCP 服务。
 - **M6 可选增强**：语义检索（本地嵌入模型加混合检索）、范围保存、搜索结果集管理。
 
 每个阶段都应该是可独立使用的软件，避免走到后期才发现架构问题。
 
 ## 12. 待决问题与风险
 
-- **Wikipedia 离线包的真实格式与规模**：先确认手上的文件，再决定索引策略。
-- **Note 的内容格式**：纯 Markdown，还是编辑器的 JSON 结构？前者简单，后者支持更丰富的编辑。
-- **文档文本提取**：PDF、docx、epub 在 Rust 生态里的可用库需要逐个评估质量。
-- **媒体元数据提取**：用 Rust crate 还是调用外部工具，需要权衡体积与依赖。
-- **古籍分词与归一化**：异体字表与缺字映射的数据来源要早点确定。
+- ~~Wikipedia 离线包的真实格式与规模~~：已按 Kiwix ZIM（5.x/6.x）实现并支持 `zim.bin` / `titles.db` 缓存（见 6.3）。
+- ~~Note 的内容格式~~：已定为文档笔记纯 Markdown、脑图 Mind-Elixir JSON、白板 Excalidraw JSON（见第 13 节）。
+- ~~文档文本提取~~：已通过 `core/src/doctext.rs` 实现 PDF/docx/pptx/odt 提取。
+- **媒体元数据提取**：用 Rust crate 还是调用外部工具，需要权衡体积与依赖（当前先以文件名/大小/日期作为媒体信息）。
+- ~~古籍分词与归一化 / 异体字表~~：已内置 `data/t2s.txt`（2734 对）与 `data/variants.txt`（约 35 对），统一在索引/查询/定位三侧使用。
 - ~~宽松匹配的准确规则~~：已定为全部二字组都要出现（与旧截图一致）。
 - ~~单字查询的实现方式~~：单字另设无位置字段 `body1`。
 - ~~字级归一化放在哪一侧~~：已放索引侧（繁简），映射表变更时加 `INDEX_VERSION` 并重建索引。
-- **异体字表**：繁简之外的异体字归一化还没有数据来源。
-- **无 bookinfo 的经**（藏外、新增藏经等）的时域、人物分面：已按规范 A.5 解析作译者字符串（`dynasty::parse_author`，实测 24 部）。
+- ~~无 bookinfo 的经的时域、人物分面~~：已按规范 A.5 解析作译者字符串（`dynasty::parse_author`，实测 24 部）。
 - **`cb:docNumber`（如「No. 4 [No. 1(1), Nos. 2, 3]」）是否进入索引**：它是元数据，不是经文，建议排除；旧实现因默认继续处理而把它包含在内。
 - **往可写节点拖入内容时是复制还是链接**（记下，未定）：现在只有两种拖入：同一个本地文件夹库里把节点拖到文件夹上是「移动」（可拖入的目标实时判断，不能时鼠标变禁用标志）；阅读器里选中文字拖到可写节点上是「用文字新建笔记」（弹出名称框）。把别的库的节点、整篇文档或文件拖进可写节点，该复制一份、建立链接、还是移动，没有定；先记下。
 - **Linux 的 WebView**：WebKitGTK 的体验需要尽早实测。
 - **授权与再分发**：CBETA 及其他数据源的使用条款。
-- **备份与迁移**：自维护数据是否需要导出成可读格式（如一个目录加 Markdown 文件）。
+- ~~备份与迁移~~：已支持 `.smartlib`（通用 Markdown 包）、`.smartdir`（文件夹原样包）与 `.smartbak`（整库热备份与暂存还原）。
 
 ## 附录 A：CBETA bookcase 格式
 
@@ -645,6 +662,8 @@ app_data/
 - 旧实现对一部经的第一条 catalog 记录总是从第 1 卷开始映射，原因未知；新实现按实际存在的文件为准。
 - 文件夹标题清理时是否按括号切分，旧辅助函数未见到，目前是推测。
 
+## 13. 后续迭代与扩展子系统
+
 **独立窗口的面板（2026-11）**：「最近打开」「收藏与标签」对话框有「新窗口」按钮，开成标签 `panel-recent`、`panel-marks` 的独立窗口（URL `?panel=`，`PanelWindow.svelte` 显示同一个组件，不关闭、不挡主窗口）。窗口之间能通信（事件），所以点条目由主窗口打开并取得焦点（`panel-open`）；主窗口在打开文档、添加收藏书签标签后发 `data-changed`，面板窗口重新载入（取得焦点时也载入）；当前文档用 `current-doc` 传给收藏窗口（「只看当前文档」）。关闭主窗口则整个程序退出。
 
 **第四批（2026-11）**
@@ -659,7 +678,7 @@ app_data/
 **原始（Raw）数据窗口（2026-11）**：渲染异常时可以直接对照原文件。阅读器标签右键「查看原始（Raw）数据」用当前文档（`infos` 里的实际路径）开一个独立窗口（URL `?raw=`，`RawWindow.svelte`），主视图不动、不关原标签。`raw_source` 按知识库取原文：CBETA/HTML 是数据包里的卷 XML / 文章 HTML，ZIM 是条目，本地文件夹是磁盘文件（PDF、Office 等二进制返回「没有可显示的原始文本」），内部库是数据库里的 Markdown（脑图、白板按 JSON）；返回 `file`、`lang`、`text`。窗口顶部显示原文件路径（可复制）和「刷新」，正文是 CodeMirror 6 只读视图（行号、按 xml/html/markdown/json 高亮、Ctrl+F 查找），跟随应用的明暗主题。`codemirror` 与 `@codemirror/lang-*` 虽随 Milkdown 已在 `node_modules` 中，仍需在 `package.json` 显式声明。标签的 `path` 为空时（从「经」节点打开、阅读器尚未上报路径），CBETA 用 `book_id` 退回第一卷。
 
 **摘录加入笔记（2026-11）**
-- 阅读器选中文字的右键菜单：「加入笔记…」（对话框：追加到已有笔记 / 新建笔记，可写自己的批注）和「追加到最近的笔记：《…》」。最近的笔记 = 最后一次加入摘录或编辑过的笔记（本地存储 `sl.clipTarget`）。
+- 阅读器选中文字的右键菜单：「加入笔记…」（对话框：追加到已有笔记 / 新建笔记，可写自己的批注）和「追加到最近的笔记：《…》」。最近的笔记 = 最后一次加入摘录或编辑过的笔记（经 `kv.svelte.js` 存在 `settings.ui` 的 `sl.clipTarget`）。
 - 加入的内容是 Markdown：选中文字每段一行 `> …`，最后一行 `> —— [《标题》 作者 · 来源位置](smartlib://open?lib=…&book=…&path=…&lb=…&q=…)`。来源位置：CBETA 用引用（`T15, no. 614, p. 269c29`），其他库用行号 `¶n`。`q` 是选中文字的前 40 个字，点链接回到原文时作为短语高亮。
 - Markdown 渲染：`>` 开头的行是 `<blockquote>`（阅读器里是缩进的引文段）；只识别 `smartlib://` 的链接，渲染成 `<a class="src" data-src>`；阅读器里点它就打开那个文档并跳到位置（`parseSource`、`onjump`），文档所在知识库已经解除绑定时提示错误。
 - 追加：后端 `note_append`（`NotesStore::append`，空行隔开）；笔记正在标签里编辑时，摘录加进编辑框（`appendIfEditing`），否则写入后让已打开的标签重新读取（`refreshDocument`），避免之后保存编辑框覆盖追加的内容。新建的笔记在目录树里显示但不打开、不切换阅读。
@@ -672,12 +691,13 @@ app_data/
 - 各类库的内容：CBETA 按卷，多卷的经是一个有「卷」子节点的节点，大部头的分部（`start`）按卷范围分开；HTML 文章、外部文件夹的文件先渲染成 HTML 再转 Markdown（`html_to_md`），非文本文件用媒体信息文字；自建笔记原样导出。目录树的层级和标题保留。
 - 编注怎样保留（Markdown 没有对应物）：CBETA 编注、版本异读（`app`）、梵汉对照（`tt`）、HTML 文章的脚注都变成 Markdown 脚注 `[^n]` + `[^n]: 文字`；笔记阅读器认得脚注（`markdown.rs`），渲染成悬停的「（注）」。图片没有导出（写作 `[图]`），着色等显示信息丢失。
 - **旧版数据包（Java 版智悲研藏，2026-11）**：没有 `manifest.json` 的 `.smartlib` 当作旧包导入（`Package::open` 里 `legacy_manifest` 由目录层级合成 manifest，`legacy: true`、`scope: library`）。库名取文件名（去掉「数据包-」前缀和 `-YYYYMMDD_HHMMSS` 后缀；若 ZIP 顶层只有一个文件夹，用文件夹名并以它为根）。目录 = 有子节点的笔记，节点顺序是 ZIP 里的出现顺序。`.html` → Markdown 笔记（`convert(html, legacy=true)`）：`<img src="data:…;base64,…">` 解码存为附件并写作 `![](attach:名)`（同内容只存一份）；`<a data-note="…">`（或 `note="…"`）→ 脚注 `[^n]`，旧包里只有 `@1` 这样的编号而没有正文，写作「标注 @1」；`<a href="http…">` → 链接；元信息（html 的 `<meta>`、kmind 顶层的 `metadata`）→ 节点属性：`library`→藏经，`catalog`（有 `album` 时写成 `catalog/album`）→部类，`period`→时域，`author`→人物，其余（`id`、`searchable`、`priority` 等）丢弃；文件里的 `<h1>` 与文件名相同时并入标题。`.kmind`（KityMinder）→ 脑图笔记（`kmind_to_mindmap`）：`text`→`topic`，`resource`→`tags`，`hyperlink`→`hyperLink`，`priority/progress`→标签，`note`→第一个子节点「注：…」，base64 图片→附件，`template: right` → 一级分支全放右侧；读不了的文件变成带原因的空笔记。`.md` / `.txt` 原样成笔记；其他文件跳过。整个导入放在一个 SQLite 事务里（9000 多个脑图约 1 秒）。测试数据：`数据包-慧灯文集`（347 篇，40 张图）、`数据包-经目信息`（9203 个节点）。
-- 导入：一律建成一个新的自建知识库（重名加「（导入）」），每个节点一篇笔记，文件夹节点是内容为空的笔记，可编辑；之后手动建索引。没有保留外部路径、没有还原成原来的类型（CBETA 的经号、引用等功能不再适用）。
+- 导入 `.smartlib` 后，每个节点成为一篇可编辑的内部笔记。从「＋」菜单导入会新建知识库，库名重复时自动加「（导入）」等后缀。已有内部库和笔记的右键菜单将「导入到这里」与导出放在同一组。从这里导入整库包，会在目标下先创建以库名命名的父笔记；导入节点包则直接放入所选位置。
+- 向已有内部库导入时，预检按目标父节点下的笔记标题识别冲突。用户可选择「保留两份」（新笔记采用新 ID，标题如 `会议记录 (2)`）、「保留源数据」（跳过同名项）、「保留新数据（覆盖）」（沿用原笔记 ID，替换内容），或取消此次导入。
+- `.smartlib` 与 `.smartdir` 共用完整性校验。导出时将各内容文件的 SHA-256 按包内路径写入 `manifest.json` 的 `hashes` 字段。导入写入目标前逐项核对，摘要不符即停止。没有摘要的旧包仍可按原格式导入。
 - 进度事件 `export-progress` {lib, done, total}；导出在后台任务里同步进行，整个 CBETA 很大（几万卷），建议只导出需要的部分。
 
 **修订（2026-11，导出导入）**
 - 数据包的后缀是 `.smartlib`（内容仍是 ZIP，可以改名为 .zip 用解压软件打开）；导入时也接受 `.zip`，是否是本程序的包看 `manifest.json` 的 `format`。默认文件名：`名称-yyyyMMddHH`，名称是导出的单个节点、多个节点的共同上级节点（上级不同则用知识库名），或整个知识库的名称，日期时间作为版本。
-- 右键菜单里导入、导出放在同一组（上下有分隔线）。自建知识库和它的笔记节点上有「导入到这里」：包里的内容成为该位置的子节点（整库的包先包一层以库名命名的笔记，导出的几个节点则原样放入）；「＋」菜单的导入仍是新建一个知识库。
 - 窗口标题和「只看当前文档」跟随激活的标签：dockview 的 `onDidActivePanelChange` 给的是 `{ panel, origin }`，之前把它当成了面板。
 
 **文件夹数据包（`.smartdir`，2026-11）**
@@ -685,8 +705,9 @@ app_data/
 - 导出（`exchange::export_folder_dir`）：ZIP，`manifest.json` 是 `format: smart-library-dir`、`version: 1`、`app_version`、`created`、`library {title, kind: folder, exts, max_mb}`、`scope: library|nodes`；内容在 `data/<库内相对路径>`，目录结构、原始文件（Markdown、脑图、白板和其他文件都原样）和 `.meta.json` 一起保留。跳过整个 `.smart-library/`（回收站和没用到的附件都在里面）、`.git`、`__MACOSX`、`.DS_Store`、`Thumbs.db`、`desktop.ini`。只打包笔记引用到的图片（`attach::refs`），放在 `data/.smart-library/attachments/<前 2 位>/<3-4 位>/<名>`。
 - 部分导出：只选一个文件夹时以它为根，多个节点取共同上级为根（`common_parent_dir`、`drop_nested_rels`）。`.meta.json` 只保留 `"*"` 和仍被包含的 `"list"` 条目（`filter_dir_meta`）；被选中部分所在的上级文件夹也生成裁剪后的 `.meta.json`。图片链接层数变化时，Markdown 里的相对链接按新位置重写（`folder::attach_to_links`，为此把 `attach_to_links` 和 `DIR_META_FILE` 开放为 `pub`）。
 - 打包：图片、PDF、Office 文档、压缩包、音视频、字体等已经压缩的扩展名用 `Stored`，其余用 `Deflate`（`PackageWriter::options_for`）。
-- 导入：App 的「导入知识库…」先用 `inspect_package` 看包类型（`.smartlib` 照旧直接导入），`.smartdir` 打开 `ImportDirDialog`，两种方式：
-  - **解压并绑定为本地文件夹知识库**（`import_dir_as_folder` → `extract_dir_package` + `add_folder`）：目标目录必须存在且为空，不能与已绑定的库重叠或包含；解压拒绝带 `..`、盘符或反斜杠的路径。可勾选「允许编辑」，绑定后同时启用侧车（`.smart-library/meta.json`）。这样还原的库与导出前一致，除图片附件外的文件都在。
+- 「导入知识库…」识别出 `.smartdir` 后，可在绑定对话框中选择以下两种方式。
+  - **解压并绑定为本地文件夹知识库**。目标目录可新建，也可选已有目录，须与已绑定的文件夹库互不重叠。目标非空时，预检列出同路径冲突。用户可保留两份（重命名导入文件）、保留源数据（跳过同名文件）、保留新数据（覆盖），或取消。解压中途写入失败时，撤销本次已写入的改动，恢复已覆盖的原件。勾选「允许编辑」后启用侧车（`.smart-library/meta.json`）。
+    - 选择「保留两份」时，按文件的最终名称合并所在目录 `.meta.json` 的 `list` 条目。例如，已有 `a.md` 时，导入文件成为 `a (2).md`。原件保留自己的别名和属性，副本携带导入文档的别名和属性，重新打开文件夹库后也应能分别读回。
   - **转为内部知识库**（`import_dir_into_notes`）：先解压到临时目录，再用 `FolderLibrary` 读——目录变文件夹笔记（空内容），Markdown / 脑图 / 白板按 `EditKind` 建对应类型的笔记，其他文件渲染成 Markdown，图片复制进内部库的附件目录，`.meta.json` 的顺序和属性（含继承）按新笔记写回 `props.db`。整个导入在一个事务里。
   - 两种方式都能另起库名，重名时加「（导入）」「（导入 n）」（`unique_library_title`）；`import_package` 对 `.smartlib` 也接受 `title` 覆盖包里的名字。
 - 导出对话框（`ExportDialog.svelte`）：文件夹库默认选 `.smartdir`，可改选通用数据包 `.smartlib`（只有它显示「同时打包原文件」）。默认文件名为 `名称-yyyyMMddHH.smartdir`。`export-progress` 事件多了可选字段 `stage`（「正在打包附件…」「正在写入压缩包，请稍候…」），弹窗按有无 `stage` 切换确定进度条和文字。两种导出都改在 `spawn_blocking` 里跑，不再占用界面线程。
@@ -697,7 +718,7 @@ app_data/
 - 导出：笔记引用到的图片放进包的 `attachments/`（去重）；导入：包里 `attachments/` 下合法名字的图片复制到目标知识库的附件目录。只读库的图片仍写成 `[图]`。图片按引用计数管理（`notes.db` 的 `attach_refs`：名字、计数、降到 0 的时间）：笔记新建、保存、删除时按内容里的 `attach:` 增减；粘贴时先登记计数 0；计数小于 1 的图片至少留 24 小时（编辑中的撤销可以恢复），程序运行时每 6 小时清一次，设置里的「清理缓存」按 1 分钟清。
 
 **笔记编辑器（2026-11）**
-- 笔记标签的编辑区有两种方式（工具栏「排版 | 源码」，选择记在本地存储 `note.editor`）：排版 = Milkdown Crepe 所见即所得（`NoteEditor.svelte`，第一次编辑时才载入，约 1.1 MB）；源码 = 原来的文本框。内容始终是 Markdown，两种方式共用同一份草稿，切换时重新载入。
+- 笔记标签的编辑区有两种方式（工具栏「排版 | 源码」，选择经 `kv.svelte.js` 存在 `settings.ui` 的 `note.editor`）：排版 = Milkdown Crepe 所见即所得（`NoteEditor.svelte`，第一次编辑时才载入，约 1.1 MB）；源码 = 原来的文本框。内容始终是 Markdown，两种方式共用同一份草稿，切换时重新载入。
 - 排版方式只开启阅读器能显示的功能：标题、列表、引文、粗体斜体、链接、图片、脚注；关闭表格、公式、代码编辑器、顶栏。正文跟随阅读器设置：字体、字号、行距、字距、字重和最强字重、版心宽度都用 `--reader-*` 变量（`--reader-font`、`--reader-size`、`--reader-line`、`--reader-spacing`、`--reader-weight`、`--reader-strong-weight`、`--reader-max-width`、`--reader-stroke`、`--reader-strong-stroke`），段落、列表、标题、引用的间距和行高按同一行高对齐；源码方式不受影响。图片：粘贴、拖入或「/」菜单上传都交给 `note_attach`，在文档里是 `attach:<名>`，显示时由 `proxyDomURL` 换成附件地址。
 - 排版方式不用 Escape 取消编辑（Escape 要用来关它的菜单），只能点「取消」。
 - 试验结果（往返 Markdown）：`-` 列表改写成 `*`，硬换行改写成行尾 `\`，`&` 等写成 `\&`，图片的说明文字被换成缩放比例，脚注定义之间多一个空行；脚注和 `smartlib://` 链接保留。`markdown.rs` 因此认得反斜杠转义和行尾反斜杠（`unbackslash`）。
@@ -765,7 +786,20 @@ app_data/
     - `GET /health`、`GET /api/tools`、`POST /api/tools/<name>`：轻量本地 REST 接口，方便脚本与非 MCP Agent 调用。
     - `smart-library mcp-bridge [--url http://127.0.0.1:27123/mcp] [--token <token>]`（`cli/src/mcp_bridge.rs`）：零外部依赖的 stdio-to-HTTP 桥接子命令，兼容仅支持 stdio 传输的旧 MCP 客户端（也读取 `SMART_LIBRARY_MCP_URL` / `SMART_LIBRARY_MCP_TOKEN`）。
   - 能力与权限控制（与内置 AI 助手共用 `app/src-tauri/src/ai_tools.rs`）：
-    - 工具集包含 10 个只读工具（`list_libraries`、`get_library_tree`、`search_library`、`quick_search`、`read_document` 支持 `offset` 分段、`list_recent_history`、`list_marks_and_tags`、`get_node_tags`、`dict_lookup`、`dict_search`）与 8 个写入工具（`create_note`、`edit_note`、`create_folder`、`rename_node`、`move_node`、`delete_node`、`set_node_tags`、`add_bookmark`）。
-    - 配置保存在 `<config_dir>/mcp.json`（默认关闭、开启时默认允许写入并以警告色标示），支持热启停、端口配置、只读/读写模式切换、可选 Bearer Token 鉴权以及「禁止访问的知识库」列表（`denied_libs`，默认允许全部，被屏蔽库在跨库查询与直连调用中均不可见/不可访问）。
-    - 写入防线：所有文档/目录写操作执行前均先检查目标知识库是否可写（`notes` 库或 `writable=true` 的 `folder` 库；只读库直接拒绝）；编辑前自动创建快照，删除进入回收站；写入成功后后端广播 `library-mutated` 事件，前端自动刷新目录树与已打开文档。
+    - 工具集包含 **12 个只读工具**（`list_libraries`、`get_library_tree`、`search_library`、`quick_search`、`read_document` 支持 `offset` 分段、`get_document_structure` 科判与偈颂结构、`get_document_book_refs` 书目引用、`list_recent_history`、`list_marks_and_tags`、`get_node_tags`、`dict_lookup`、`dict_search`）与 **9 个写入工具**（`create_note`、`edit_note`、`create_folder`、`rename_node`、`move_node`、`delete_node`、`set_node_tags`、`add_bookmark`、`update_remote_library`）。
+    - 配置保存在 `<config_dir>/mcp.json`（默认关闭、开启时默认允许写入并以警告色标示），支持热启停、端口配置、只读/读写模式切换、可选 Bearer Token 鉴权以及「禁止访问的知识库」列表（`denied_libs`，默认允许全部，被屏蔽库在跨库查询与直连调用中均不可见/不可访问）。服务端校验本机 `Host` 与 `Origin`，拒绝跨站网页直接调用。
+    - 写入防线：所有文档/目录写操作执行前均先检查目标知识库是否可写（`notes` 库或 `writable=true` 的 `folder` 库；只读库直接拒绝）；编辑前自动创建快照，删除进入回收站；应用内 AI 调用写工具前默认弹出确认对话框；写入成功后后端广播 `library-mutated` 事件，前端自动刷新目录树与已打开文档。
   - 设置页（`SettingsDialog.svelte` →「本地 Agent」标签页）提供一键开关、权限与禁止库勾选，以及 Streamable HTTP / stdio 桥接两套客户端配置 JSON 的一键复制。
+
+**全量应用备份与暂存还原（`.smartbak`，`core/src/backup.rs`、`commands/backup_cmds.rs`）**
+- 采用标准 ZIP 格式（`format: smart-library-backup`，`version: 1`），热备份使用 SQLite `VACUUM INTO` 对运行中的数据库（`history.db`、`marks.db`、`props.db`、`ai_chat.db`、`snapshots.db` 及内部库 `repos/<id>/notes.db`）做一致快照，无需关闭连接。
+- 自动排除可重建缓存（`repos/*/index`、`titles.bin`、`titles.db`、`zim.bin`）、本机文件（`window.json`、`git.json`）和 WebView 运行数据；默认不打包敏感密钥（可显式选择包含）。
+- 备份清单在 `files[].sha256` 中记录各文件的 SHA-256。还原前先做只读预检，列出将覆盖的配置、数据库和将移出的内部笔记库，供用户确认。
+- **暂存**。确认后校验路径与归档上限（清单 16 MiB、单条目 4 GiB、总计 64 GiB），解压到 `<data_dir>/.pending_restore/`，同时核对清单中已有的摘要。全部通过后才写入 `ready.json`。没有摘要的旧版备份仍可还原。
+- **应用与回滚**。下次启动在打开数据库前执行替换，将原数据留在 `<data_dir>/.restore_bak/`。中途失败时按相反顺序回滚已执行的替换。还原注册表时移除 `cloned_by_app`，还原 MCP 配置时禁用服务并清空 token。
+
+**进程级独占锁（`core/src/instance_lock.rs`）**
+- 使用基于规范化真实路径 128 位哈希的 OS 文件锁（存于系统临时目录 `smart-library-<kind>-<hash>.lock`，不污染用户数据目录与备份归档），防止多个进程同时操作同一个 `<data_dir>` 或以读写模式挂载同一个外部文件夹；进程退出或崩溃时由操作系统自动释放。
+
+**科判跨文档关联与书目引用（`app/src/lib/kepanLinks.js`、`app/src/lib/bookRefs.js`、`ai_tools.rs`）**
+- 支持提取文档内的科判层级、偈颂结构及书目引用，并关联同系列/同目录兄弟文档的跨文档科判父子关系，供阅读器导航与 AI 工具（`get_document_structure`、`get_document_book_refs`）复用。
