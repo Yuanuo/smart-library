@@ -8,30 +8,30 @@ pub const DIRTY_MAX_WAIT_SECS: u64 = 10 * 60;
 pub const DIRTY_POLL_SECS: u64 = 60;
 const PROPS_DIRTY_FILE: &str = "props-dirty.json";
 
-pub(super) fn check_index_dirs_not_overlapping_sources(state: &AppState, dir: &Path) -> Result<(), String> {
-    let protected_sources: Vec<String> = state
+pub(super) fn path_overlaps_any_bound_source(state: &AppState, candidate: &Path) -> bool {
+    let key = smart_library_core::instance_lock::canonical_path_key(candidate);
+    state
         .libraries
         .read()
         .unwrap()
         .iter()
         .filter(|l| !l.source.trim().is_empty())
-        .map(|l| smart_library_core::instance_lock::canonical_path_key(Path::new(&l.source)))
-        .collect();
-    if protected_sources.is_empty() {
-        return Ok(());
-    }
+        .any(|l| {
+            let src_key = smart_library_core::instance_lock::canonical_path_key(Path::new(&l.source));
+            src_key == key
+                || src_key.starts_with(&format!("{}/", key))
+                || key.starts_with(&format!("{}/", src_key))
+        })
+}
+
+pub(super) fn check_index_dirs_not_overlapping_sources(state: &AppState, dir: &Path) -> Result<(), String> {
     let candidates = [
         dir.to_path_buf(),
         dir.with_file_name("index.old"),
         dir.with_file_name("index.building"),
     ];
     for cand in &candidates {
-        let key = smart_library_core::instance_lock::canonical_path_key(cand);
-        if protected_sources.iter().any(|src_key| {
-            src_key == &key
-                || src_key.starts_with(&format!("{}/", key))
-                || key.starts_with(&format!("{}/", src_key))
-        }) {
+        if path_overlaps_any_bound_source(state, cand) {
             return Err(format!(
                 "索引目录 {} 与已绑定的资料源路径重叠，为防止覆盖原文档已中止建索引",
                 cand.display()
@@ -1741,13 +1741,17 @@ fn execute_index_build(app: &AppHandle, lib_id: &str, incremental: bool) {
             let stats = match build_res {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&build_dir);
+                    if !path_overlaps_any_bound_source(app.state::<AppState>().inner(), &build_dir) {
+                        let _ = std::fs::remove_dir_all(&build_dir);
+                    }
                     return Err(e);
                 }
             };
             // Re-check source overlap right before swapping directories (another library may have been bound).
             if let Err(e) = check_index_dirs_not_overlapping_sources(app.state::<AppState>().inner(), &dir) {
-                let _ = std::fs::remove_dir_all(&build_dir);
+                if !path_overlaps_any_bound_source(app.state::<AppState>().inner(), &build_dir) {
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                }
                 return Err(e);
             }
             // Drop any cached handle that might have been reopened during the build
