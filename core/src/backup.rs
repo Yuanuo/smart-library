@@ -247,6 +247,124 @@ fn strip_mcp_secrets(bytes: &[u8]) -> Result<Vec<u8>, String> {
     serde_json::to_vec_pretty(&val).map_err(|e| format!("序列化脱敏后的 mcp.json 失败：{}", e))
 }
 
+struct ValidatedRegistry {
+    note_ids: HashSet<String>,
+    bound_sources: Vec<String>,
+}
+
+/// Strictly validate `libraries.json` using the same required-field contract as
+/// app startup (`id`, `kind`, `title` non-empty strings; optional `source` string).
+fn validate_registry_bytes(bytes: &[u8]) -> Result<ValidatedRegistry, String> {
+    let val = serde_json::from_slice::<serde_json::Value>(bytes)
+        .map_err(|e| format!("libraries.json 不是有效的 JSON：{}", e))?;
+    let arr = val
+        .get("libraries")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+        .ok_or_else(|| "libraries.json 缺少有效的 libraries 数组".to_string())?;
+    let mut note_ids = HashSet::new();
+    let mut bound_sources = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("libraries.json 第 {} 项不是对象", idx + 1))?;
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("libraries.json 第 {} 项缺少有效的 id 字段", idx + 1))?;
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("libraries.json 中知识库「{}」缺少有效的 kind 字段", id))?;
+        let _title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("libraries.json 中知识库「{}」缺少有效的 title 字段", id))?;
+        if let Some(src_val) = obj.get("source") {
+            let src = src_val
+                .as_str()
+                .ok_or_else(|| format!("libraries.json 中知识库「{}」的 source 字段不是字符串", id))?
+                .trim();
+            if !src.is_empty() {
+                let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
+                bound_sources.push(normalize_path_key(&p.to_string_lossy()));
+            }
+        }
+        if kind == "notes" {
+            note_ids.insert(id.to_string());
+        }
+    }
+    Ok(ValidatedRegistry {
+        note_ids,
+        bound_sources,
+    })
+}
+
+/// Enforce bidirectional consistency between `libraries.json` and `repos/<id>/notes.db`:
+/// every `notes.db` on disk must be registered as `kind == "notes"`, and every registered
+/// internal notes library must have a corresponding `notes.db`.
+fn verify_notes_registry_consistency(
+    reg: Option<&ValidatedRegistry>,
+    repos_root: &Path,
+    action: &str,
+) -> Result<(), String> {
+    let mut disk_note_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if repos_root.is_dir() {
+        for entry in fs::read_dir(repos_root)
+            .map_err(|e| format!("读取知识库目录失败：{}", e))?
+            .flatten()
+        {
+            let p = entry.path();
+            if p.is_dir() && p.join("notes.db").is_file() {
+                if let Some(name) = entry.file_name().to_str() {
+                    disk_note_ids.insert(name.to_string());
+                }
+            }
+        }
+    }
+    match reg {
+        None => {
+            if !disk_note_ids.is_empty() {
+                return Err(format!(
+                    "存在内部笔记库（{}）但缺少有效的 libraries.json，已中止{}",
+                    disk_note_ids.into_iter().collect::<Vec<_>>().join("、"),
+                    action
+                ));
+            }
+        }
+        Some(r) => {
+            for nid in &disk_note_ids {
+                if !r.note_ids.contains(nid) {
+                    return Err(format!(
+                        "内部笔记库「{}」未在 libraries.json 中注册为内部笔记库，已中止{}",
+                        nid, action
+                    ));
+                }
+            }
+            let mut missing: Vec<&String> = r
+                .note_ids
+                .iter()
+                .filter(|id| !disk_note_ids.contains(id.as_str()))
+                .collect();
+            missing.sort();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "libraries.json 中声明的内部笔记库缺少 notes.db（{}），已中止{}",
+                    missing.into_iter().cloned().collect::<Vec<_>>().join("、"),
+                    action
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove machine-local directory ownership flags (`cloned_by_app`) from a
 /// `libraries.json` and serialise it again. Returns `None` when the file is not
 /// a JSON library list: restoring such a file would make the registry fall back
@@ -492,6 +610,18 @@ pub fn create_backup(
     options: &BackupOptions,
 ) -> Result<BackupResult, String> {
     let _backup_lock = lock_backup_exclusive(data_dir)?;
+    // Pre-flight consistency check BEFORE creating any archive so we never emit
+    // a `.smartbak` that `apply_pending_restore` would later reject.
+    let libs_path = config_dir.join("libraries.json");
+    let validated_reg = if libs_path.is_file() {
+        let raw = fs::read(&libs_path)
+            .map_err(|e| format!("读取配置文件失败（{}）：{}", libs_path.display(), e))?;
+        Some(validate_registry_bytes(&raw)?)
+    } else {
+        None
+    };
+    verify_notes_registry_consistency(validated_reg.as_ref(), &data_dir.join("repos"), "创建备份")?;
+
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录：{}", e))?;
     }
@@ -1214,6 +1344,90 @@ pub fn apply_pending_restore(
         serde_json::from_str(&s).map_err(|e| format!("解析待还原清单失败：{}", e))?
     };
 
+    let pending_cfg = pending.join("config");
+    let pending_data = pending.join("data");
+    let pending_repos = pending_data.join("repos");
+    let pending_libs_path = pending_cfg.join("libraries.json");
+
+    // 0. Read-only pre-flight validation BEFORE touching `.restore_bak` or any
+    //    live config/database. A rejected restore must leave the previous
+    //    `.restore_bak` recovery copy and all live files completely untouched.
+    let collect_bound_sources_lenient = |path: &Path| -> Vec<String> {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("libraries")
+                    .and_then(|a| a.as_array())
+                    .or_else(|| v.as_array())
+                    .cloned()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let src = item.get("source")?.as_str()?.trim();
+                if src.is_empty() {
+                    return None;
+                }
+                let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
+                Some(normalize_path_key(&p.to_string_lossy()))
+            })
+            .collect()
+    };
+    let staged_reg = if pending_libs_path.is_file() {
+        let raw = fs::read(&pending_libs_path)
+            .map_err(|e| format!("读取备份中的 libraries.json 失败：{}", e))?;
+        if sanitize_libraries_for_restore(&raw).is_none() {
+            return Err("备份中的 libraries.json 格式无效，已中止还原以避免注册表与数据库错配".into());
+        }
+        Some(validate_registry_bytes(&raw)?)
+    } else {
+        None
+    };
+    verify_notes_registry_consistency(staged_reg.as_ref(), &pending_repos, "还原")?;
+
+    let mut bound_sources = collect_bound_sources_lenient(&config_dir.join("libraries.json"));
+    if let Some(ref reg) = staged_reg {
+        bound_sources.extend(reg.bound_sources.iter().cloned());
+    }
+    let path_overlaps_bound_source = |candidate: &Path| -> bool {
+        let canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        let key = normalize_path_key(&canon.to_string_lossy());
+        bound_sources.iter().any(|src_key| {
+            src_key == &key
+                || src_key.starts_with(&format!("{}/", key))
+                || key.starts_with(&format!("{}/", src_key))
+        })
+    };
+    // Reject the restore up front if any staged repo target (`notes.db`, `attachments/`,
+    // `virtual-tree.json`) would overwrite a directory or file bound as an external user source.
+    if pending_repos.is_dir() {
+        for entry in fs::read_dir(&pending_repos).map_err(|e| e.to_string())?.flatten() {
+            let src_repo = entry.path();
+            if !src_repo.is_dir() {
+                continue;
+            }
+            let dst_repo = data_dir.join("repos").join(entry.file_name());
+            for (rel_item, is_dir) in [
+                ("notes.db", false),
+                ("attachments", true),
+                (crate::node_id::VIRTUAL_TREE_FILE, false),
+            ] {
+                let src_item = src_repo.join(rel_item);
+                let present = if is_dir { src_item.is_dir() } else { src_item.is_file() };
+                if present {
+                    let dst_item = dst_repo.join(rel_item);
+                    if path_overlaps_bound_source(&dst_item) {
+                        return Err(format!(
+                            "还原目标 {} 与已绑定的外部资料源路径重叠，为防止覆盖用户文档已中止还原",
+                            dst_item.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     let bak_root = data_dir.join(BACKUP_OLD_DIR);
     let in_progress = pending.join("in_progress");
     if !in_progress.exists() && bak_root.exists() {
@@ -1226,98 +1440,6 @@ pub fn apply_pending_restore(
 
     let mut journal: Vec<RollbackEntry> = Vec::new();
     let apply_res = (|| -> Result<(), String> {
-        let pending_cfg = pending.join("config");
-        let pending_data = pending.join("data");
-        let pending_repos = pending_data.join("repos");
-
-        // 0. Pre-flight validation BEFORE touching any live config or database:
-        //    - Validate `libraries.json` in the backup if present, and ensure every
-        //      staged internal `repos/<id>/notes.db` is registered in it.
-        //    - Collect all bound library source paths from BOTH the pre-restore and
-        //      post-restore registries so cache cleanup never deletes external user docs.
-        let collect_bound_sources = |path: &Path| -> Vec<String> {
-            fs::read_to_string(path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| {
-                    v.get("libraries")
-                        .and_then(|a| a.as_array())
-                        .or_else(|| v.as_array())
-                        .cloned()
-                })
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|item| {
-                    let src = item.get("source")?.as_str()?.trim();
-                    if src.is_empty() {
-                        return None;
-                    }
-                    let p = fs::canonicalize(src).unwrap_or_else(|_| PathBuf::from(src));
-                    Some(normalize_path_key(&p.to_string_lossy()))
-                })
-                .collect()
-        };
-        let collect_registered_ids = |bytes: &[u8]| -> Option<HashSet<String>> {
-            let val = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
-            let arr = val
-                .get("libraries")
-                .and_then(|v| v.as_array())
-                .or_else(|| val.as_array())?;
-            let mut ids = HashSet::new();
-            for item in arr {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    ids.insert(id.to_string());
-                }
-            }
-            Some(ids)
-        };
-        let pending_libs_path = pending_cfg.join("libraries.json");
-        let staged_registered_ids = if pending_libs_path.is_file() {
-            let raw = fs::read(&pending_libs_path)
-                .map_err(|e| format!("读取备份中的 libraries.json 失败：{}", e))?;
-            if sanitize_libraries_for_restore(&raw).is_none() {
-                return Err("备份中的 libraries.json 格式无效，已中止还原以避免注册表与数据库错配".into());
-            }
-            collect_registered_ids(&raw)
-        } else {
-            None
-        };
-        if pending_repos.is_dir() {
-            let mut staged_note_ids = Vec::new();
-            for entry in fs::read_dir(&pending_repos).map_err(|e| e.to_string())?.flatten() {
-                let p = entry.path();
-                if p.is_dir() && p.join("notes.db").is_file() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        staged_note_ids.push(name.to_string());
-                    }
-                }
-            }
-            if !staged_note_ids.is_empty() {
-                let Some(ref reg_ids) = staged_registered_ids else {
-                    return Err("备份包含内部笔记库但缺少有效的 libraries.json，已中止还原".into());
-                };
-                for nid in &staged_note_ids {
-                    if !reg_ids.contains(nid) {
-                        return Err(format!(
-                            "备份中的内部笔记库「{}」未在 libraries.json 中注册，已中止还原",
-                            nid
-                        ));
-                    }
-                }
-            }
-        }
-        let mut bound_sources = collect_bound_sources(&config_dir.join("libraries.json"));
-        bound_sources.extend(collect_bound_sources(&pending_libs_path));
-        let path_overlaps_bound_source = |candidate: &Path| -> bool {
-            let canon = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-            let key = normalize_path_key(&canon.to_string_lossy());
-            bound_sources.iter().any(|src_key| {
-                src_key == &key
-                    || src_key.starts_with(&format!("{}/", key))
-                    || key.starts_with(&format!("{}/", src_key))
-            })
-        };
-
         // 1. Restore config files (strictly whitelisted to `CONFIG_FILES`)
         if pending_cfg.is_dir() {
             let mut cfg_files = Vec::new();
@@ -1765,6 +1887,8 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        fs::create_dir_all(src_data.join("repos/notes-1")).unwrap();
+        let _notes_1 = crate::notes::NotesStore::open(&src_data.join("repos/notes-1/notes.db")).unwrap();
 
         // 1. Corrupt settings.json must fail export when include_secrets is false.
         fs::write(src_cfg.join("settings.json"), r#"{"apiKey":"LEAK-ME""#).unwrap();
@@ -1844,6 +1968,11 @@ mod tests {
         let data = root.0.join("data");
         fs::create_dir_all(&cfg).unwrap();
         fs::create_dir_all(data.join("repos/lib-1")).unwrap();
+        fs::write(
+            cfg.join("libraries.json"),
+            b"{\"libraries\":[{\"id\":\"lib-1\",\"kind\":\"notes\",\"title\":\"Lib 1\",\"source\":\"\"}]}",
+        )
+        .unwrap();
         // Create valid SQLite databases for notes.db and snapshots.db
         let _notes = crate::notes::NotesStore::open(&data.join("repos/lib-1/notes.db")).unwrap();
         let _snaps = crate::snapshots::SnapshotStore::open(&data.join("snapshots.db")).unwrap();
@@ -2064,5 +2193,81 @@ mod tests {
             bound_index.join("manuscript.md").is_file(),
             "restore must never delete external user docs located at repos/<id>/index"
         );
+    }
+
+    #[test]
+    fn backup_and_restore_enforce_bidirectional_consistency_attachments_overlap_and_preserve_bak() {
+        let dir = make_temp_dir("sl-backup-invariants").unwrap();
+        let src_cfg = dir.0.join("src-cfg");
+        let src_data = dir.0.join("src-data");
+        fs::create_dir_all(&src_cfg).unwrap();
+        fs::create_dir_all(src_data.join("repos/demo")).unwrap();
+        let out_bak = dir.0.join("out.smartbak");
+
+        // 1. Orphan notes.db with empty registry must be rejected by create_backup.
+        fs::write(src_cfg.join("libraries.json"), b"{\"libraries\":[]}").unwrap();
+        let n = crate::notes::NotesStore::open(&src_data.join("repos/demo/notes.db")).unwrap();
+        n.create(None, "笔记", "正文").unwrap();
+        drop(n);
+        assert!(create_backup(&src_cfg, &src_data, &out_bak, "26.12.6", &BackupOptions::default()).is_err());
+
+        // 2. Registry entry with only `id` (missing kind/title) must be rejected by create_backup.
+        fs::write(src_cfg.join("libraries.json"), b"{\"libraries\":[{\"id\":\"demo\"}]}").unwrap();
+        assert!(create_backup(&src_cfg, &src_data, &out_bak, "26.12.6", &BackupOptions::default()).is_err());
+
+        // 3. Registry declaring a notes library whose notes.db is missing must be rejected by create_backup.
+        fs::write(
+            src_cfg.join("libraries.json"),
+            r#"{"libraries":[
+                {"id":"demo","kind":"notes","title":"Demo","source":""},
+                {"id":"missing-db","kind":"notes","title":"Missing","source":""}
+            ]}"#,
+        )
+        .unwrap();
+        let missing_err = create_backup(&src_cfg, &src_data, &out_bak, "26.12.6", &BackupOptions::default())
+            .expect_err("missing notes.db must fail backup");
+        assert!(missing_err.contains("missing-db"), "got: {missing_err}");
+
+        // 4. Valid backup with `demo` + an attachment file.
+        fs::write(
+            src_cfg.join("libraries.json"),
+            r#"{"libraries":[{"id":"demo","kind":"notes","title":"Demo","source":""}]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(src_data.join("repos/demo/attachments")).unwrap();
+        fs::write(src_data.join("repos/demo/attachments/pic.png"), b"png").unwrap();
+        create_backup(&src_cfg, &src_data, &out_bak, "26.12.6", &BackupOptions::default()).unwrap();
+
+        // 5. Target has `repos/demo/attachments` bound as an external folder library AND a previous `.restore_bak`.
+        let dst_cfg = dir.0.join("dst-cfg");
+        let dst_data = dir.0.join("dst-data");
+        let bound_att = dst_data.join("repos/demo/attachments");
+        let prev_bak_sentinel = dst_data.join(BACKUP_OLD_DIR).join("keep-me.txt");
+        fs::create_dir_all(&dst_cfg).unwrap();
+        fs::create_dir_all(&bound_att).unwrap();
+        fs::create_dir_all(prev_bak_sentinel.parent().unwrap()).unwrap();
+        fs::write(&prev_bak_sentinel, b"previous recovery copy").unwrap();
+        fs::write(bound_att.join("manuscript.md"), "# 外部手稿\n").unwrap();
+        fs::write(
+            dst_cfg.join("libraries.json"),
+            serde_json::json!({
+                "libraries": [{
+                    "id": "ext-att",
+                    "kind": "folder",
+                    "title": "外部手稿",
+                    "source": bound_att.to_string_lossy(),
+                    "tree": ""
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        stage_restore(&out_bak, &dst_data).unwrap();
+        let err = apply_pending_restore(&dst_cfg, &dst_data)
+            .expect_err("restore overlapping bound attachments dir must be rejected");
+        assert!(err.contains("外部资料源"), "got: {err}");
+        assert!(bound_att.join("manuscript.md").is_file(), "external manuscript.md must stay intact");
+        assert!(prev_bak_sentinel.is_file(), "rejected preflight must preserve previous .restore_bak");
     }
 }
