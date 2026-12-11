@@ -471,6 +471,9 @@ fn unique_sibling_path(path: &Path, tag: &str) -> std::path::PathBuf {
 
 impl PackageWriter {
     pub fn create(path: &Path) -> Result<PackageWriter, String> {
+        if path.is_dir() {
+            return Err(format!("目标路径是已有文件夹，无法覆盖为导出包：{}", path.display()));
+        }
         let mut last_err = None;
         for _ in 0..32 {
             let tmp = unique_sibling_path(path, "export");
@@ -603,11 +606,19 @@ impl PackageWriter {
         zip.write_all(text.as_bytes()).map_err(zerr)?;
         let file = zip.finish().map_err(zerr)?;
         drop(file);
+        if self.dest.is_dir() {
+            let _ = std::fs::remove_file(&self.tmp);
+            return Err(format!(
+                "目标路径是已有文件夹，无法覆盖为导出包：{}",
+                self.dest.display()
+            ));
+        }
         if std::fs::rename(&self.tmp, &self.dest).is_err() {
-            // Never delete `self.dest` before a replacement succeeds: move any existing
-            // target aside to an exclusive backup path so a failed rename restores it.
+            // Never move/delete a directory at `self.dest`, and never delete a regular file
+            // before replacement succeeds: move an existing file aside to an exclusive backup
+            // path so a failed rename restores it.
             let mut backup: Option<std::path::PathBuf> = None;
-            if self.dest.exists() {
+            if self.dest.is_file() {
                 let bak = unique_sibling_path(&self.dest, "export-bak");
                 if std::fs::rename(&self.dest, &bak).is_ok() {
                     backup = Some(bak);
@@ -1652,38 +1663,57 @@ pub fn simulate_package_import(
         fn walk_nodes(
             nodes: &[Value],
             names: &std::collections::HashSet<String>,
-            zip: &mut zip::ZipArchive<std::fs::File>,
+            pkg: &mut Package,
             sim: &mut PackageImportSimulation,
             total_bytes: &mut u64,
         ) {
             for node in nodes {
                 sim.docs += 1;
+                let has_structured = node["mindmap"].is_string() || node["whiteboard"].is_string();
+                let is_legacy = matches!(node["legacy"].as_str(), Some("html") | Some("kmind"));
                 for field in ["mindmap", "whiteboard", "file"] {
+                    if field == "file" && has_structured {
+                        continue;
+                    }
                     if let Some(path) = node.get(field).and_then(|v| v.as_str()) {
                         if !names.contains(path) {
                             let title = node["title"].as_str().unwrap_or("（无标题）");
                             sim.blocking_errors
                                 .push(format!("节点「{}」引用的文件不存在：{}", title, path));
-                        } else if let Ok(entry) = zip.by_name(path) {
-                            let sz = entry.size();
-                            if sz > MAX_ENTRY_BYTES {
-                                sim.blocking_errors.push(format!(
-                                    "条目 {} 超过单文件大小上限（{} MB）",
-                                    path,
-                                    MAX_ENTRY_BYTES / (1024 * 1024)
-                                ));
+                        } else if field == "file" && is_legacy {
+                            if let Ok(entry) = pkg.archive.by_name(path) {
+                                let sz = entry.size();
+                                if sz > MAX_ENTRY_BYTES {
+                                    sim.blocking_errors.push(format!(
+                                        "条目 {} 超过单文件大小上限（{} MB）",
+                                        path,
+                                        MAX_ENTRY_BYTES / (1024 * 1024)
+                                    ));
+                                }
+                                *total_bytes = total_bytes.saturating_add(sz);
                             }
-                            *total_bytes = total_bytes.saturating_add(sz);
+                        } else {
+                            // Verify UTF-8 readability & decompression size just like real import.
+                            match pkg.read_text(path) {
+                                Ok(text) => {
+                                    *total_bytes = total_bytes.saturating_add(text.len() as u64);
+                                }
+                                Err(e) => {
+                                    let title = node["title"].as_str().unwrap_or("（无标题）");
+                                    sim.blocking_errors
+                                        .push(format!("节点「{}」的正文无法读取（{}）：{}", title, path, e));
+                                }
+                            }
                         }
                     }
                 }
                 if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
-                    walk_nodes(children, names, zip, sim, total_bytes);
+                    walk_nodes(children, names, pkg, sim, total_bytes);
                 }
             }
         }
         let nodes = pkg.manifest["nodes"].as_array().cloned().unwrap_or_default();
-        walk_nodes(&nodes, &names, &mut pkg.archive, &mut sim, &mut total_bytes);
+        walk_nodes(&nodes, &names, pkg, &mut sim, &mut total_bytes);
         if total_bytes > MAX_PACKAGE_BYTES {
             sim.blocking_errors.push(format!(
                 "数据包解压后超过大小上限（{} GB）",
@@ -2448,6 +2478,31 @@ mod real {
         let sim_ok = simulate_package_import(&mut pkg_sim, Some(&empty_dest)).unwrap();
         assert!(sim_ok.can_import);
         assert!(!empty_dest.exists(), "dry-run must not create destination directory");
+
+        // 5. PackageWriter must refuse to overwrite an existing directory (preserving its files).
+        let dir_target = base.join("export.smartlib");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        std::fs::write(dir_target.join("my.md"), "# Keep\n").unwrap();
+        assert!(PackageWriter::create(&dir_target).is_err());
+        assert!(dir_target.join("my.md").is_file());
+
+        // 6. simulate_package_import must reject a .smartlib with non-UTF-8 Markdown body.
+        let bad_utf8_pkg = base.join("bad-utf8.smartlib");
+        {
+            let mut w = PackageWriter::create(&bad_utf8_pkg).unwrap();
+            w.add_file("docs/000001.md", &[0xff, 0xfe, 0x00]).unwrap();
+            w.finish(&manifest(
+                "BadUTF8",
+                "notes",
+                "",
+                "library",
+                vec![json!({ "title": "坏正文", "file": "docs/000001.md" })],
+            ))
+            .unwrap();
+        }
+        let mut p_bad = Package::open(&bad_utf8_pkg).unwrap();
+        let sim_bad = simulate_package_import(&mut p_bad, None).unwrap();
+        assert!(!sim_bad.can_import, "non-UTF-8 smartlib body must fail dry-run preflight");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -866,8 +866,9 @@ pub async fn import_package(
         .find(|l| l.title == title)
         .cloned()
         .ok_or("知识库没有建好")?;
+    let created_id = lib.id.clone();
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let res = tauri::async_runtime::spawn_blocking(move || {
         let state = app2.state::<AppState>();
         let store = state.notes(&lib)?;
         let dir = state.attachments_dir(&lib.id);
@@ -903,10 +904,20 @@ pub async fn import_package(
             state.props.set_aliases(&lib_id, None, &id.to_string(), &list)?;
         }
         state.titles.write().unwrap().remove(&lib.id);
+        state.titles_version.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(ImportDone { status: status_of(&state), title, notes })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    match res {
+        Ok(done) => Ok(done),
+        Err(e) => {
+            // Roll back the newly created empty notes library so a failed import
+            // never leaves an orphaned empty library registered on disk or in memory.
+            let _ = super::unbind_library_inner(&state, &created_id, false);
+            Err(e)
+        }
+    }
 }
 
 /// Extract a `.smartdir` package into an empty local directory and bind it as a local folder library.
