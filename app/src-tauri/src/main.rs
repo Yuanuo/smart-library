@@ -253,6 +253,7 @@ fn main() {
             commands::note_attach,
             commands::export_library,
             commands::inspect_package,
+            commands::simulate_import_package,
             commands::import_package,
             commands::import_dir_as_folder,
             commands::git_check,

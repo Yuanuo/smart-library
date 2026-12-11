@@ -1528,6 +1528,182 @@ pub fn export_folder_dir(
     Ok(DirExportReport { docs, files, missing_attachments })
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PackageImportSimulation {
+    pub can_import: bool,
+    pub docs: usize,
+    pub attachments: usize,
+    pub total_bytes: u64,
+    pub package_id: Option<String>,
+    pub blocking_errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub conflict_files: Vec<String>,
+}
+
+/// Perform a read-only dry-run simulation of importing `pkg` (either `.smartdir`
+/// or `.smartlib`) without creating directories or writing any files on disk.
+pub fn simulate_package_import(
+    pkg: &mut Package,
+    dest_dir: Option<&Path>,
+) -> Result<PackageImportSimulation, String> {
+    let mut sim = PackageImportSimulation {
+        can_import: true,
+        ..Default::default()
+    };
+
+    if pkg.is_dir_package() {
+        let names = pkg.names();
+        let mut total_bytes: u64 = 0;
+        for name in &names {
+            let Some(rel) = name.strip_prefix("data/") else {
+                continue;
+            };
+            let clean_rel = rel.trim_end_matches('/');
+            if clean_rel.is_empty() {
+                continue;
+            }
+            if clean_rel.starts_with('/')
+                || clean_rel.contains('\\')
+                || clean_rel
+                    .split('/')
+                    .any(|s| s == ".." || s.contains(':') || is_forbidden_dir_segment(s))
+            {
+                sim.blocking_errors
+                    .push(format!("数据包里有不安全的路径：{}", rel));
+                continue;
+            }
+            if rel.ends_with('/') {
+                continue;
+            }
+            if let Ok(entry) = pkg.archive.by_name(name) {
+                let sz = entry.size();
+                if sz > MAX_ENTRY_BYTES {
+                    sim.blocking_errors.push(format!(
+                        "条目 {} 超过单文件大小上限（{} MB）",
+                        rel,
+                        MAX_ENTRY_BYTES / (1024 * 1024)
+                    ));
+                }
+                total_bytes = total_bytes.saturating_add(sz);
+            }
+            if clean_rel.starts_with(&format!("{}/attachments/", crate::folder::SIDECAR_DIR)) {
+                sim.attachments += 1;
+            } else if clean_rel != crate::folder::DIR_META_FILE {
+                sim.docs += 1;
+            }
+            if let Some(dest) = dest_dir {
+                let target = clean_rel
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .fold(dest.to_path_buf(), |p, s| p.join(s));
+                if target.exists() && sim.conflict_files.len() < 20 {
+                    sim.conflict_files.push(clean_rel.to_string());
+                }
+            }
+        }
+        if total_bytes > MAX_PACKAGE_BYTES {
+            sim.blocking_errors.push(format!(
+                "数据包解压后超过大小上限（{} GB）",
+                MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
+            ));
+        }
+        sim.total_bytes = total_bytes;
+        if let Ok(raw) = pkg.read_text(&format!("data/{}", crate::folder::DIR_META_FILE)) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(id) = val
+                    .get(".")
+                    .and_then(|v| v.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    sim.package_id = Some(id.to_string());
+                }
+            }
+        }
+        if let Some(dest) = dest_dir {
+            if dest.exists() {
+                if !dest.is_dir() {
+                    sim.blocking_errors
+                        .push(format!("目标路径不是文件夹：{}", dest.display()));
+                } else if let Ok(mut rd) = std::fs::read_dir(dest) {
+                    if rd.next().is_some() {
+                        sim.blocking_errors.push(format!(
+                            "目标文件夹不是空的（{}），请更换空文件夹以避免覆盖已有文件",
+                            dest.display()
+                        ));
+                    }
+                }
+            }
+        }
+    } else {
+        let names: std::collections::HashSet<String> = pkg.names().into_iter().collect();
+        let mut total_bytes: u64 = 0;
+        for name in &names {
+            if let Some(file) = name.strip_prefix("attachments/") {
+                if crate::attach::is_name(file) {
+                    sim.attachments += 1;
+                    if let Ok(entry) = pkg.archive.by_name(name) {
+                        total_bytes = total_bytes.saturating_add(entry.size());
+                    }
+                }
+            }
+        }
+        fn walk_nodes(
+            nodes: &[Value],
+            names: &std::collections::HashSet<String>,
+            zip: &mut zip::ZipArchive<std::fs::File>,
+            sim: &mut PackageImportSimulation,
+            total_bytes: &mut u64,
+        ) {
+            for node in nodes {
+                sim.docs += 1;
+                for field in ["mindmap", "whiteboard", "file"] {
+                    if let Some(path) = node.get(field).and_then(|v| v.as_str()) {
+                        if !names.contains(path) {
+                            let title = node["title"].as_str().unwrap_or("（无标题）");
+                            sim.blocking_errors
+                                .push(format!("节点「{}」引用的文件不存在：{}", title, path));
+                        } else if let Ok(entry) = zip.by_name(path) {
+                            let sz = entry.size();
+                            if sz > MAX_ENTRY_BYTES {
+                                sim.blocking_errors.push(format!(
+                                    "条目 {} 超过单文件大小上限（{} MB）",
+                                    path,
+                                    MAX_ENTRY_BYTES / (1024 * 1024)
+                                ));
+                            }
+                            *total_bytes = total_bytes.saturating_add(sz);
+                        }
+                    }
+                }
+                if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+                    walk_nodes(children, names, zip, sim, total_bytes);
+                }
+            }
+        }
+        let nodes = pkg.manifest["nodes"].as_array().cloned().unwrap_or_default();
+        walk_nodes(&nodes, &names, &mut pkg.archive, &mut sim, &mut total_bytes);
+        if total_bytes > MAX_PACKAGE_BYTES {
+            sim.blocking_errors.push(format!(
+                "数据包解压后超过大小上限（{} GB）",
+                MAX_PACKAGE_BYTES / (1024 * 1024 * 1024)
+            ));
+        }
+        sim.total_bytes = total_bytes;
+        if let Some(id) = pkg.manifest["library"]["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sim.package_id = Some(id.to_string());
+        }
+    }
+
+    sim.can_import = sim.blocking_errors.is_empty();
+    Ok(sim)
+}
+
 /// Extract a `.smartdir` package into `dest`. `dest` must exist and be completely empty.
 pub fn extract_dir_package(pkg: &mut Package, dest: &Path) -> Result<usize, String> {
     if !pkg.is_dir_package() {
@@ -2256,6 +2432,22 @@ mod real {
             "user file daily.smartdir.tmp must be preserved in archive: {:?}",
             pkg.names()
         );
+
+        // 3. Dry-run simulate_package_import detects non-empty destination & conflicting file without writing.
+        let non_empty_dest = base.join("dest-non-empty");
+        std::fs::create_dir_all(&non_empty_dest).unwrap();
+        std::fs::write(non_empty_dest.join("daily.smartdir.tmp"), b"existing").unwrap();
+        let mut pkg_sim = Package::open(&out_inside).unwrap();
+        let sim = simulate_package_import(&mut pkg_sim, Some(&non_empty_dest)).unwrap();
+        assert!(!sim.can_import);
+        assert!(sim.conflict_files.iter().any(|f| f == "daily.smartdir.tmp"));
+        assert!(sim.blocking_errors.iter().any(|e| e.contains("不是空的")));
+
+        // 4. Dry-run on an empty destination passes and does not create files.
+        let empty_dest = base.join("dest-empty");
+        let sim_ok = simulate_package_import(&mut pkg_sim, Some(&empty_dest)).unwrap();
+        assert!(sim_ok.can_import);
+        assert!(!empty_dest.exists(), "dry-run must not create destination directory");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

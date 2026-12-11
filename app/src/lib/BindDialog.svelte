@@ -91,10 +91,48 @@
   // import package (.smartlib / .smartdir)
   let pkgPath = $state("");
   let pkgInfo = $state(null); // { kind, title, scope, files, exts, max_mb }
+  let importSim = $state(null);
+  let importSimSeq = 0;
+  let importSimTimer = null;
   let importMode = $state("folder"); // "folder" | "notes" (for .smartdir)
   let importTitle = $state("");
   let importDest = $state("");
   let importWritable = $state(false);
+
+  async function runImportSim() {
+    if (kind !== "import" || !pkgPath || !pkgInfo) {
+      importSim = null;
+      return;
+    }
+    const my = ++importSimSeq;
+    const mode = pkgInfo.kind === "smartdir" ? importMode : "notes";
+    try {
+      const res = await api.simulateImportPackage(
+        pkgPath,
+        mode,
+        mode === "folder" ? importDest : null,
+        importTitle,
+        libraryId,
+      );
+      if (my === importSimSeq) importSim = res;
+    } catch (e) {
+      if (my === importSimSeq) {
+        importSim = { can_import: false, blocking_errors: [String(e)], warnings: [], conflict_files: [], docs: 0, attachments: 0, total_bytes: 0 };
+      }
+    }
+  }
+
+  $effect(() => {
+    if (kind !== "import" || !pkgPath || !pkgInfo) {
+      importSim = null;
+      return;
+    }
+    const _deps = [pkgPath, importMode, importDest, importTitle, libraryId];
+    void _deps;
+    clearTimeout(importSimTimer);
+    importSimTimer = setTimeout(() => { runImportSim(); }, 180);
+    return () => clearTimeout(importSimTimer);
+  });
   // external folder
   let folder = $state(null); // { path, name, conflict }
   let folderTitle = $state("");
@@ -1128,6 +1166,27 @@
             </div>
           </section>
         {/if}
+        {#if pkgInfo && importSim}
+          <div class="gh-card" style="margin-top: 8px; padding: 10px 12px;">
+            {#if importSim.blocking_errors?.length}
+              <div class="field-msg error" role="alert" style="margin: 0;">
+                <strong>导入前模拟预检发现冲突，无法导入：</strong>
+                <ul style="margin: 4px 0 0; padding-left: 18px;">
+                  {#each importSim.blocking_errors as err, i (i)}<li>{err}</li>{/each}
+                </ul>
+              </div>
+            {:else}
+              <p class="field-msg ok" style="margin: 0;">
+                模拟预检通过：预计导入 {importSim.docs} {pkgInfo.kind === "smartdir" && importMode === "folder" ? "个文件" : "篇文档"}{importSim.attachments ? `、${importSim.attachments} 个附件` : ""}（{sizeText(importSim.total_bytes)}）。
+              </p>
+              {#if importSim.warnings?.length}
+                <ul class="muted" style="margin: 6px 0 0; padding-left: 18px; font-size: 12.5px;">
+                  {#each importSim.warnings as w, i (i)}<li>{w}</li>{/each}
+                </ul>
+              {/if}
+            {/if}
+          </div>
+        {/if}
       </div>
     {:else if kind === "zim"}
       <div class="gh-form">
@@ -1333,7 +1392,7 @@
                 : "克隆并添加"}
         </button>
       {:else if kind === "import"}
-        <button class="primary" disabled={!pkgInfo || (pkgInfo.kind === "smartdir" && importMode === "folder" && !importDest.trim()) || busy} onclick={bind}>{busy ? "导入中…" : "导入"}</button>
+        <button class="primary" disabled={!pkgInfo || (pkgInfo.kind === "smartdir" && importMode === "folder" && !importDest.trim()) || (importSim && !importSim.can_import) || busy} onclick={bind}>{busy ? "导入中…" : "导入"}</button>
       {:else if kind === "folder"}
         <button class="primary" disabled={!folder || !!folder.conflict || busy || !exts.trim()} onclick={bind}>{busy ? "绑定中…" : "绑定"}</button>
       {:else if kind === "zim"}

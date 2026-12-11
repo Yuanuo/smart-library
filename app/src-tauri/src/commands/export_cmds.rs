@@ -644,6 +644,108 @@ fn default_import_dir(data_dir: &Path, title: &str) -> String {
     cand.to_string_lossy().into_owned()
 }
 
+#[derive(Serialize)]
+pub struct ImportSimulationDto {
+    can_import: bool,
+    docs: usize,
+    attachments: usize,
+    total_bytes: u64,
+    package_id: Option<String>,
+    blocking_errors: Vec<String>,
+    warnings: Vec<String>,
+    conflict_files: Vec<String>,
+}
+
+/// Read-only dry-run simulation of importing a `.smartlib` or `.smartdir` package
+/// before touching the filesystem or registry.
+#[tauri::command]
+pub async fn simulate_import_package(
+    path: String,
+    mode: String,
+    dest: Option<String>,
+    title: Option<String>,
+    library_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ImportSimulationDto, String> {
+    let libs_snapshot = state.libraries.read().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut pkg = smart_library_core::exchange::Package::open(Path::new(&path))?;
+        let as_folder = pkg.is_dir_package() && mode == "folder";
+        let dest_trimmed = dest
+            .as_deref()
+            .map(|s| s.trim().trim_matches('"'))
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let mut sim = smart_library_core::exchange::simulate_package_import(
+            &mut pkg,
+            if as_folder { dest_trimmed.as_deref() } else { None },
+        )?;
+
+        if as_folder {
+            if let Some(ref d) = dest_trimmed {
+                let d_str = d.to_string_lossy().to_string();
+                let canon = folder::canonical(&d_str).unwrap_or(d_str);
+                let existing: Vec<&str> = libs_snapshot
+                    .iter()
+                    .filter(|l| l.kind == "folder")
+                    .map(|l| l.source.as_str())
+                    .collect();
+                if let Some(c) = folder::conflict(&existing, &canon) {
+                    sim.blocking_errors.push(c);
+                }
+            }
+        }
+
+        // Check requested library ID or embedded package ID against existing libraries.
+        let req_id = library_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = req_id {
+            if let Err(e) = super::library_id(Some(id), if as_folder { "folder" } else { "notes" }, &libs_snapshot) {
+                sim.blocking_errors.push(e);
+            }
+        } else if let Some(ref pkg_id) = sim.package_id {
+            let taken = libs_snapshot
+                .iter()
+                .any(|l| l.id.eq_ignore_ascii_case(pkg_id) || l.id_fallbacks.iter().any(|fb| fb.eq_ignore_ascii_case(pkg_id)));
+            if taken {
+                sim.warnings.push(format!(
+                    "数据包自带库 ID「{}」与现有知识库重复，导入时将自动分配新 ID（也可在下方自定义新 ID）。",
+                    pkg_id
+                ));
+            }
+        }
+
+        let want_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| pkg.title());
+        if libs_snapshot.iter().any(|l| l.title == want_title) {
+            sim.warnings.push(format!(
+                "已存在名为「{}」的知识库，导入时将自动重命名（也可直接修改上方名称）。",
+                want_title
+            ));
+        }
+
+        sim.can_import = sim.blocking_errors.is_empty();
+        Ok(ImportSimulationDto {
+            can_import: sim.can_import,
+            docs: sim.docs,
+            attachments: sim.attachments,
+            total_bytes: sim.total_bytes,
+            package_id: sim.package_id,
+            blocking_errors: sim.blocking_errors,
+            warnings: sim.warnings,
+            conflict_files: sim.conflict_files,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn inspect_package(path: String, state: State<'_, AppState>) -> Result<PackageInfo, String> {
     let data_dir = state.data_dir.clone();
