@@ -320,35 +320,35 @@ impl ZimTitleStore {
         if db_total > 0 && limit > 0 {
             let upper = next_prefix(first);
 
-            // 1. Fast B-tree prefix scan on `folded` for the first keyword, with ALL
-            // remaining keywords filtered inside SQL before LIMIT.
-            if let Some(ref upper) = upper {
-                let mut cond = String::from("folded >= ?1 AND folded < ?2");
-                for (i, w) in rest.iter().enumerate() {
-                    let k = i + 3;
-                    if use_pinyin && is_py_word(w) {
-                        cond.push_str(&format!(
-                            " AND (instr(folded, ?{k}) > 0 OR instr(py_full, ?{k}) > 0 OR instr(py_init, ?{k}) > 0)"
-                        ));
-                    } else {
-                        cond.push_str(&format!(" AND instr(folded, ?{k}) > 0"));
-                    }
-                }
-                let limit_idx = rest.len() + 3;
-                let order_sql = if rest.is_empty() {
-                    "CASE WHEN folded = ?1 THEN 0 ELSE 1 END, length(folded), id"
+            if any_py_word {
+                // Single globally-ranked SQL query matching Rust's `Rank { pinyin, tier, inexact, len } + id`
+                // so pagination (`limit = 1`, `limit = 2`, ...) is strictly monotonic and never reorders
+                // earlier hits when loading more.
+                let lim_i64 = limit as i64;
+                let (tier_expr, limit_idx) = if upper.is_some() {
+                    (
+                        format!("CASE WHEN (folded >= ?1 AND folded < ?{}) THEN 0 ELSE 1 END", words.len() + 1),
+                        words.len() + 2,
+                    )
                 } else {
-                    "length(folded), id"
+                    ("1".to_string(), words.len() + 1)
+                };
+                let exact_expr = if rest.is_empty() {
+                    "CASE WHEN folded = ?1 THEN 0 ELSE 1 END"
+                } else {
+                    "1"
                 };
                 let sql = format!(
-                    "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY {order_sql} LIMIT ?{limit_idx}"
+                    "SELECT id, path, title, folded FROM titles WHERE {all_cond} \
+                     ORDER BY CASE WHEN ({text_cond}) THEN 0 ELSE 1 END, {tier_expr}, {exact_expr}, length(folded), id \
+                     LIMIT ?{limit_idx}"
                 );
-                let lim_i64 = limit as i64;
-                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(rest.len() + 3);
-                params_vec.push(first);
-                params_vec.push(upper);
-                for w in rest {
+                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(words.len() + 2);
+                for w in words {
                     params_vec.push(w);
+                }
+                if let Some(ref u) = upper {
+                    params_vec.push(u);
                 }
                 params_vec.push(&lim_i64);
                 if let Ok(mut stmt) = conn.prepare(&sql) {
@@ -362,64 +362,7 @@ impl ZimTitleStore {
                     }) {
                         for (id, path, title, folded) in rows.flatten() {
                             seen_ids.insert(id);
-                            let used_py = any_py_word && !words.iter().all(|w| folded.contains(w.as_str()));
-                            let inexact = u8::from(!(rest.is_empty() && folded == *first));
-                            let rank = Rank {
-                                pinyin: u8::from(used_py),
-                                tier: 0,
-                                kind: 0,
-                                inexact,
-                                len: folded.chars().count() as u32,
-                            };
-                            hits.push((rank, id, path, title));
-                        }
-                    }
-                }
-            }
-
-            // 2. If prefix matches are fewer than `limit`, fetch remaining non-prefix matches
-            // with ALL keywords applied inside SQL before LIMIT. Text matches sort ahead of pinyin-only matches.
-            if hits.len() < limit {
-                let need = (limit - hits.len()) as i64;
-                let (cond, limit_idx) = if upper.is_some() {
-                    (
-                        format!("{all_cond} AND NOT (folded >= ?1 AND folded < ?{})", words.len() + 1),
-                        words.len() + 2,
-                    )
-                } else {
-                    (all_cond.clone(), words.len() + 1)
-                };
-                let order_sql = if any_py_word {
-                    format!("CASE WHEN ({text_cond}) THEN 0 ELSE 1 END, length(folded), id")
-                } else {
-                    "length(folded), id".to_string()
-                };
-                let sql = format!(
-                    "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY {order_sql} LIMIT ?{limit_idx}"
-                );
-                let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(words.len() + 2);
-                for w in words {
-                    params_vec.push(w);
-                }
-                if let Some(ref u) = upper {
-                    params_vec.push(u);
-                }
-                params_vec.push(&need);
-                if let Ok(mut stmt) = conn.prepare(&sql) {
-                    if let Ok(rows) = stmt.query_map(params_vec.as_slice(), |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    }) {
-                        for (id, path, title, folded) in rows.flatten() {
-                            if seen_ids.contains(&id) {
-                                continue;
-                            }
-                            seen_ids.insert(id);
-                            let used_py = any_py_word && !words.iter().all(|w| folded.contains(w.as_str()));
+                            let used_py = !words.iter().all(|w| folded.contains(w.as_str()));
                             let tier = u8::from(!folded.starts_with(first.as_str()));
                             let inexact = u8::from(!(rest.is_empty() && folded == *first));
                             let rank = Rank {
@@ -430,6 +373,107 @@ impl ZimTitleStore {
                                 len: folded.chars().count() as u32,
                             };
                             hits.push((rank, id, path, title));
+                        }
+                    }
+                }
+            } else {
+                // 1. Fast B-tree prefix scan on `folded` for the first keyword, with ALL
+                // remaining keywords filtered inside SQL before LIMIT.
+                if let Some(ref upper) = upper {
+                    let mut cond = String::from("folded >= ?1 AND folded < ?2");
+                    for i in 0..rest.len() {
+                        cond.push_str(&format!(" AND instr(folded, ?{}) > 0", i + 3));
+                    }
+                    let limit_idx = rest.len() + 3;
+                    let order_sql = if rest.is_empty() {
+                        "CASE WHEN folded = ?1 THEN 0 ELSE 1 END, length(folded), id"
+                    } else {
+                        "length(folded), id"
+                    };
+                    let sql = format!(
+                        "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY {order_sql} LIMIT ?{limit_idx}"
+                    );
+                    let lim_i64 = limit as i64;
+                    let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(rest.len() + 3);
+                    params_vec.push(first);
+                    params_vec.push(upper);
+                    for w in rest {
+                        params_vec.push(w);
+                    }
+                    params_vec.push(&lim_i64);
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        if let Ok(rows) = stmt.query_map(params_vec.as_slice(), |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        }) {
+                            for (id, path, title, folded) in rows.flatten() {
+                                seen_ids.insert(id);
+                                let inexact = u8::from(!(rest.is_empty() && folded == *first));
+                                let rank = Rank {
+                                    pinyin: 0,
+                                    tier: 0,
+                                    kind: 0,
+                                    inexact,
+                                    len: folded.chars().count() as u32,
+                                };
+                                hits.push((rank, id, path, title));
+                            }
+                        }
+                    }
+                }
+
+                // 2. If prefix matches are fewer than `limit`, fetch remaining non-prefix matches
+                // with ALL keywords applied inside SQL before LIMIT.
+                if hits.len() < limit {
+                    let need = (limit - hits.len()) as i64;
+                    let (cond, limit_idx) = if upper.is_some() {
+                        (
+                            format!("{all_cond} AND NOT (folded >= ?1 AND folded < ?{})", words.len() + 1),
+                            words.len() + 2,
+                        )
+                    } else {
+                        (all_cond.clone(), words.len() + 1)
+                    };
+                    let sql = format!(
+                        "SELECT id, path, title, folded FROM titles WHERE {cond} ORDER BY length(folded), id LIMIT ?{limit_idx}"
+                    );
+                    let mut params_vec: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(words.len() + 2);
+                    for w in words {
+                        params_vec.push(w);
+                    }
+                    if let Some(ref u) = upper {
+                        params_vec.push(u);
+                    }
+                    params_vec.push(&need);
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        if let Ok(rows) = stmt.query_map(params_vec.as_slice(), |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        }) {
+                            for (id, path, title, folded) in rows.flatten() {
+                                if seen_ids.contains(&id) {
+                                    continue;
+                                }
+                                seen_ids.insert(id);
+                                let tier = u8::from(!folded.starts_with(first.as_str()));
+                                let inexact = u8::from(!(rest.is_empty() && folded == *first));
+                                let rank = Rank {
+                                    pinyin: 0,
+                                    tier,
+                                    kind: 0,
+                                    inexact,
+                                    len: folded.chars().count() as u32,
+                                };
+                                hits.push((rank, id, path, title));
+                            }
                         }
                     }
                 }
@@ -649,9 +693,17 @@ mod tests {
                 let (pf, pi) = crate::pinyin::pinyin_key(target);
                 stmt.execute(params!["A/march", target, fold(target), "nmarch", pf, pi])
                     .unwrap();
+                for (path, title, nid) in [
+                    ("A/py_prefix", "abc测试", "npy"),
+                    ("A/text_nonprefix", "前abc ce", "ntext"),
+                ] {
+                    let (pf, pi) = crate::pinyin::pinyin_key(title);
+                    stmt.execute(params![path, title, fold(title), nid, pf, pi])
+                        .unwrap();
+                }
             }
             tx.execute(
-                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1), ('stamp', 's1'), ('count', '3001')",
+                "INSERT INTO meta (key, value) VALUES ('schema_version', ?1), ('stamp', 's1'), ('count', '3003')",
                 params![SCHEMA_VERSION],
             )
             .unwrap();
@@ -691,6 +743,16 @@ mod tests {
         assert_eq!(hp2[0].1, "A/march");
         let (tp_off, _) = store.search_with_pinyin(&["qbxj".into()], &aliases, 50, false);
         assert_eq!(tp_off, 0);
+
+        // Monotonic ranking with pinyin enabled: direct text match `前abc ce` must rank #1
+        // for BOTH limit=1 and limit=2 (ahead of prefix pinyin match `abc测试`).
+        let (tm1, hm1) = store.search_with_pinyin(&["abc".into(), "ce".into()], &aliases, 1, true);
+        let (tm2, hm2) = store.search_with_pinyin(&["abc".into(), "ce".into()], &aliases, 2, true);
+        assert_eq!(tm1, 2);
+        assert_eq!(tm2, 2);
+        assert_eq!(hm1[0].1, "A/text_nonprefix");
+        assert_eq!(hm2[0].1, "A/text_nonprefix");
+        assert_eq!(hm2[1].1, "A/py_prefix");
 
         drop(store);
         let _ = std::fs::remove_dir_all(&tmp);
