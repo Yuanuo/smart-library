@@ -283,7 +283,7 @@
     {#each relevantBuildErrors as [id, msg] (id)}
       <p class="note error">《{libTitle[id] || id}》标题索引建立失败：{msg}</p>
     {/each}
-    <ul class="list" bind:this={list} role="listbox" aria-label="结果" onscroll={onListScroll}>
+    <ul class="list dialog-list" bind:this={list} role="listbox" aria-label="结果" onscroll={onListScroll}>
       {#each result?.items ?? [] as item, i (i)}
         <li data-i={i} role="option" aria-selected={i === selected} class:sel={i === selected}
           onmousemove={() => (selected = i)} onclick={() => choose(item)}>

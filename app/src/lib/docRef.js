@@ -64,3 +64,13 @@ export function getByDoc(map, src, fallbackKey = null) {
   if (fallbackKey && fallbackKey in map) return map[fallbackKey];
   return undefined;
 }
+
+/** Icon name for a document or folder node in lists and tabs. */
+export function docIcon({ isFolder = false, path = "", bookId = null, libKind = "" } = {}) {
+  if (isFolder) return "folder";
+  const lower = String(path || "").toLowerCase();
+  if (lower.endsWith(".mindmap")) return "mindmap";
+  if (lower.endsWith(".whiteboard")) return "whiteboard";
+  if (bookId || libKind === "cbeta" || libKind === "html" || libKind === "zim") return "book";
+  return "file";
+}

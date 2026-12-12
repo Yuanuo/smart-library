@@ -4,6 +4,7 @@
   // row to go to that view, filter it, or clear the whole history. The view
   // being read now has a tinted background and a bar on the left of its row.
   import { onMount } from "svelte";
+  import Icon from "./Icon.svelte";
   import * as workspace from "./workspace.svelte.js";
 
   let { onclose } = $props();
@@ -17,7 +18,7 @@
   const items = $derived.by(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return snap.items;
-    return snap.items.filter((it) => `${it.title} ${it.libTitle} ${it.path ?? ""} ${it.bookId ?? ""}`.toLowerCase().includes(q));
+    return snap.items.filter((it) => `${it.title} ${it.reversePath ?? ""} ${it.libTitle} ${it.path ?? ""} ${it.bookId ?? ""}`.toLowerCase().includes(q));
   });
 
   $effect(() => {
@@ -29,6 +30,9 @@
     const i = items.findIndex((it) => it.index === snap.index);
     if (i >= 0) sel = i;
     requestAnimationFrame(() => list?.querySelector(".current")?.scrollIntoView({ block: "nearest" }));
+    workspace.hydrateViewHistoryPaths().then((changed) => {
+      if (changed) snap = workspace.viewHistorySnapshot();
+    });
   });
 
   async function pick(it) {
@@ -73,12 +77,15 @@
       <button class="link" onclick={clearAll} disabled={!snap.items.length}>清除记录</button>
     </div>
     {#if error}<p class="error">{error}</p>{/if}
-    <ul bind:this={list}>
+    <ul class="dialog-list" bind:this={list}>
       {#each items as it, i (it.index)}
         <li class:on={i === sel} class:current={it.index === snap.index} class:row-current={it.index === snap.index}>
-          <button class="row" onclick={() => pick(it)} onmousemove={() => (sel = i)} title={it.path || it.title}>
-            <span class="title">{it.title}</span>
-            <span class="meta">{it.libTitle}</span>
+          <button class="row" onclick={() => pick(it)} onmousemove={() => (sel = i)} title={it.reversePath ? `${it.title} — ${it.reversePath}` : (it.path || it.title)}>
+            <span class="icon"><Icon name={it.icon} size={15} /></span>
+            <span class="title">
+              <span class="title-main">{it.title}</span>
+              {#if it.reversePath}<span class="title-sub">{it.reversePath}</span>{/if}
+            </span>
           </button>
         </li>
       {:else}
@@ -106,11 +113,13 @@
   /* the row of the view being read now is .row-current (app.css), so it keeps
      its fill and bar after the cursor (li.on) has moved to another row */
   .row {
-    flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: baseline;
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
     text-align: left; border: none; background: none; padding: 7px 10px;
   }
-  .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .meta { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .icon { flex: none; display: inline-flex; align-items: center; color: var(--muted); }
+  .title { flex: 1; display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; }
+  .title-main { flex: 0 1 auto; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .title-sub { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
   .empty { padding: 18px; text-align: center; }
   .error { color: var(--hl); font-size: 13px; margin: 0; padding: 6px 16px; }
 </style>

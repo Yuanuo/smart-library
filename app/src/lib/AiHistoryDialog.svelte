@@ -153,7 +153,7 @@
       <button class="link" onclick={() => onclose?.()}>关闭</button>
     </div>
     {#if error}<p class="error">{error}</p>{/if}
-    <ul bind:this={list}>
+    <ul class="dialog-list" bind:this={list}>
       {#each shown as it, i (it.id)}
         <li class:on={i === sel} class:current={it.id === activeSessionId} class:row-current={it.id === activeSessionId}>
           {#if editingId === it.id}

@@ -203,6 +203,25 @@ pub(crate) fn find_nav_parent_title(nodes: &[NodeDto], target: &str, parent_titl
     None
 }
 
+pub(crate) fn find_nav_ancestors(nodes: &[NodeDto], target: &str, trail: &mut Vec<String>) -> bool {
+    for n in nodes {
+        let matches = n.book_id.as_deref() == Some(target)
+            || n.path.as_deref() == Some(target)
+            || n.node_id.as_deref() == Some(target);
+        if matches {
+            return true;
+        }
+        if !n.children.is_empty() {
+            trail.push(n.title.clone());
+            if find_nav_ancestors(&n.children, target, trail) {
+                return true;
+            }
+            trail.pop();
+        }
+    }
+    false
+}
+
 pub(crate) fn nav_targets(state: &AppState, l: &Library, path: &str) -> Result<HashSet<String>, String> {
     let resolved_at_nav = if path.starts_with("nav_") {
         state

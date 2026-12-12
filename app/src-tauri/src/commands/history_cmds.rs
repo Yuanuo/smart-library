@@ -6,12 +6,14 @@ use super::*;
 pub struct RecentDto {
     lib: String,
     lib_title: String,
+    lib_kind: String,
     node_id: String,
     path: String,
     book_id: Option<String>,
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     parent_title: Option<String>,
+    reverse_path: String,
     lb: Option<String>,
     mode: Option<String>,
     /// unix seconds
@@ -122,14 +124,19 @@ pub async fn recent_list(filter: Option<String>, limit: Option<usize>, state: St
                 e.path.clone()
             };
             let dt = state.resolve_display_title(l, e.book_id.as_deref(), &live_path, &e.title);
+            let reverse_path = state
+                .ancestor_titles(l, e.book_id.as_deref(), &live_path)
+                .join(" ‹ ");
             Some(RecentDto {
                 lib_title: l.title.clone(),
+                lib_kind: l.kind.clone(),
                 lib: l.id.clone(),
                 node_id: nid,
                 path: live_path,
                 book_id: e.book_id,
                 title: dt.title,
                 parent_title: dt.parent,
+                reverse_path,
                 lb: e.lb,
                 mode: e.mode,
                 opened: e.opened,

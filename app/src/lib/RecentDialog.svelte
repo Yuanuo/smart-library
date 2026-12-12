@@ -4,6 +4,8 @@
   import { onMount, untrack } from "svelte";
   import { emit } from "@tauri-apps/api/event";
   import * as api from "./api.js";
+  import Icon from "./Icon.svelte";
+  import { docIcon } from "./docRef.js";
 
   // `embedded`: shown in a window of its own (no backdrop, stays open);
   // `refresh` changes when the data may have changed
@@ -88,16 +90,16 @@
       {#if onpopout && !embedded}<button class="link" onclick={onpopout} title="在独立窗口中持续显示，可以和主窗口同时操作">新窗口</button>{/if}
     </div>
     {#if error}<p class="error">{error}</p>{/if}
-    <ul bind:this={list}>
+    <ul class="dialog-list" bind:this={list}>
       {#each items as it, i (it.lib + "|" + it.path)}
         <li class:on={i === sel}>
-          <button class="row" onclick={() => go(it)} onmousemove={() => (sel = i)}>
+          <button class="row" onclick={() => go(it)} onmousemove={() => (sel = i)} title={it.reverse_path ? `${it.title} — ${it.reverse_path}` : it.title}>
+            <span class="icon"><Icon name={docIcon({ path: it.path, bookId: it.book_id, libKind: it.lib_kind })} size={15} /></span>
             <span class="title">
               <span class="title-main">{it.title}</span>
-              {#if it.parent_title}<span class="title-sub">{it.parent_title}</span>{/if}
+              {#if it.reverse_path || it.lib_title}<span class="title-sub">{it.reverse_path || it.lib_title}</span>{/if}
             </span>
-            <span class="meta">{it.lib_title}{it.lb ? ` · ${it.lb}` : ""}</span>
-            <span class="when">{ago(it.opened)}{it.visits > 1 ? ` · ${it.visits} 次` : ""}</span>
+            <span class="when">{it.lb ? `${it.lb} · ` : ""}{ago(it.opened)}{it.visits > 1 ? ` · ${it.visits} 次` : ""}</span>
           </button>
           <button class="x" title="从历史中删除" aria-label="从历史中删除" onclick={() => remove(it)}>×</button>
         </li>
@@ -125,13 +127,14 @@
   li { display: flex; align-items: center; border-radius: 6px; }
   li.on { background: var(--accent-soft); }
   .row {
-    flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; align-items: baseline;
+    flex: 1; min-width: 0; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center;
     text-align: left; border: none; background: none; padding: 7px 10px;
   }
-  .title { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; overflow: hidden; }
-  .title-main { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .title-sub { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
-  .meta, .when { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .icon { flex: none; display: inline-flex; align-items: center; color: var(--muted); }
+  .title { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; overflow: hidden; }
+  .title-main { flex: 0 1 auto; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .title-sub { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+  .when { font-size: 12px; color: var(--muted); white-space: nowrap; }
   .x { border: none; background: none; color: var(--muted); padding: 2px 10px; font-size: 16px; }
   .x:hover { color: var(--hl); }
   .empty { padding: 18px; text-align: center; }

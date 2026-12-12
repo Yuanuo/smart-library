@@ -230,6 +230,64 @@ impl AppState {
             .filter(|p| p.trim() != title.trim());
         DisplayTitle { title, parent }
     }
+
+    /// Resolve a document's ancestor display titles from its immediate parent up
+    /// to the library root (reverse tree order, suitable for `parent ‹ ... ‹ lib`).
+    pub(crate) fn ancestor_titles(&self, l: &Library, book_id: Option<&str>, path: &str) -> Vec<String> {
+        let mut out: Vec<String> = match l.kind.as_str() {
+            "folder" => {
+                let mut parents = Vec::new();
+                if let Ok(f) = self.folder(l) {
+                    let mut cur = path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    while !cur.is_empty() {
+                        let t = f.display_title(cur);
+                        if !t.is_empty() {
+                            parents.push(t);
+                        }
+                        cur = cur.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    }
+                }
+                parents
+            }
+            "notes" => path
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| self.notes(l).ok().and_then(|s| s.folders_of(id).ok()))
+                .map(|folders| folders.into_iter().rev().filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default(),
+            "html" => self
+                .html_tree(l)
+                .ok()
+                .and_then(|ht| {
+                    ht.leaf(path).map(|leaf| {
+                        leaf.folders
+                            .iter()
+                            .rev()
+                            .filter(|s| !s.is_empty())
+                            .cloned()
+                            .collect()
+                    })
+                })
+                .unwrap_or_default(),
+            "cbeta" => {
+                let target = book_id.unwrap_or(path);
+                let mut trail = Vec::new();
+                if let Ok(nodes) = navigation_nodes(self, l) {
+                    if find_nav_ancestors(&nodes, target, &mut trail) {
+                        trail.reverse();
+                    } else {
+                        trail.clear();
+                    }
+                }
+                trail
+            }
+            _ => Vec::new(),
+        };
+        if !l.title.is_empty() {
+            out.push(l.title.clone());
+        }
+        out
+    }
 }
 
 #[derive(Serialize)]

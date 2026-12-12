@@ -25,7 +25,7 @@ import WorkspaceTab from "./WorkspaceTab.svelte";
 import { addScopesToSearch, mergeSearchScopes } from "./searchScope.js";
 import { formatShortcut, formatCombo } from "./shortcuts.js";
 import { effectiveAncestors, computeDisambiguators } from "./tabSubtitles.js";
-import { docRef, docKey, sameDoc, matchesDoc, getByDoc } from "./docRef.js";
+import { docRef, docKey, docIcon, sameDoc, matchesDoc, getByDoc } from "./docRef.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // 3: tabs are `<library>|<nodeId>` (version 2 had `<library>|<path>`, version 1 had CBETA paths only)
@@ -307,6 +307,20 @@ function readerRenderer() {
               tabChapterParents[id] = meta.parentTitle || "";
               tabChapterFlags[id] = !!meta.parentTitle;
               recomputeTabSubtitles();
+              let historyChanged = false;
+              for (const h of viewHistory) {
+                if (h.kind !== "folder" && sameDoc(h, state)) {
+                  if (h.parentTitle !== (meta.parentTitle || "")) {
+                    h.parentTitle = meta.parentTitle || "";
+                    historyChanged = true;
+                  }
+                  if (t && h.title !== t) {
+                    h.title = t;
+                    historyChanged = true;
+                  }
+                }
+              }
+              if (historyChanged) scheduleSave();
             }
             baseTooltips[id] = tooltip;
             tooltips[id] = tooltip;
@@ -1388,6 +1402,8 @@ export async function init(element, h) {
             bookId: x.bookId ?? upgraded?.bookId ?? null,
             path,
             title: x.title || "",
+            ...(typeof x.parentTitle === "string" ? { parentTitle: x.parentTitle } : {}),
+            ...(typeof x.reversePath === "string" ? { reversePath: x.reversePath } : {}),
           };
         });
       // Collapse consecutive duplicates (e.g. left over from earlier versions)
@@ -1656,18 +1672,33 @@ function recordViewHistory(panel) {
   const ref = docRef(panel?.params);
   if (!ref || ref.path == null) return;
   const tab = docKey(ref);
+  const knownParent = infos[panel.id]?.parentTitle ?? infos[tab]?.parentTitle ?? tabChapterParents[panel.id];
+  const tp = tabTreePaths[panel.id] || tabTreePaths[tab];
+  const knownReverse = tp?.length >= 2 ? tp.slice(0, -1).reverse().join(" ‹ ") : undefined;
   const entry = {
     tab,
     ...ref,
     title: panel.title || infos[panel.id]?.title || infos[tab]?.title || "",
+    ...(typeof knownParent === "string" ? { parentTitle: knownParent } : {}),
+    ...(typeof knownReverse === "string" ? { reversePath: knownReverse } : {}),
   };
   const cur = viewIndex >= 0 ? viewHistory[viewIndex] : null;
   if (sameViewHistoryEntry(cur, entry)) {
+    let updated = false;
     if (ref.nodeId && !cur.nodeId) {
       cur.nodeId = ref.nodeId;
       cur.tab = tab;
-      scheduleSave();
+      updated = true;
     }
+    if (typeof knownParent === "string" && cur.parentTitle !== knownParent) {
+      cur.parentTitle = knownParent;
+      updated = true;
+    }
+    if (typeof knownReverse === "string" && cur.reversePath !== knownReverse) {
+      cur.reversePath = knownReverse;
+      updated = true;
+    }
+    if (updated) scheduleSave();
     return;
   }
   viewHistory = viewHistory.slice(0, viewIndex + 1);
@@ -1757,10 +1788,25 @@ export async function navigateHistory(delta) {
  */
 export function viewHistorySnapshot() {
   const items = viewHistory.map((e, index) => {
-    const libTitle = (hooks.libraries || []).find((l) => l.id === e.lib)?.title || e.lib;
+    const libObj = (hooks.libraries || []).find((l) => l.id === e.lib);
+    const libTitle = libObj?.title || e.lib;
+    let reversePath = "";
+    if (e.kind === "folder") {
+      const segs = (e.rel || "").split("/").filter(Boolean);
+      reversePath = segs.length > 0 ? [...segs.slice(0, -1).reverse(), libTitle].join(" ‹ ") : "";
+    } else if (typeof e.reversePath === "string" && e.reversePath) {
+      reversePath = e.reversePath;
+    } else if (tabTreePaths[e.tab]?.length >= 2) {
+      reversePath = tabTreePaths[e.tab].slice(0, -1).reverse().join(" ‹ ");
+    } else {
+      const parent = e.parentTitle || infos[e.tab]?.parentTitle || tabChapterParents[e.tab] || "";
+      reversePath = parent && parent !== libTitle ? `${parent} ‹ ${libTitle}` : libTitle;
+    }
     return {
       index,
       title: e.title || infos[e.tab]?.title || e.path || e.rel || e.bookId || libTitle || e.tab,
+      reversePath,
+      icon: docIcon({ isFolder: e.kind === "folder", path: e.path, bookId: e.bookId, libKind: libObj?.kind || "" }),
       lib: e.lib,
       libTitle,
       path: e.kind === "folder" ? (e.rel || e.key || "") : e.path,
@@ -1769,6 +1815,53 @@ export function viewHistorySnapshot() {
     };
   });
   return { index: viewIndex, items: items.reverse() };
+}
+
+/**
+ * Resolve and cache reverse ancestor paths (`parent ‹ ... ‹ library`) for
+ * view-history entries that do not have them recorded yet.
+ */
+export async function hydrateViewHistoryPaths() {
+  if (!hooks.ontreepath) return false;
+  const pending = new Map();
+  let anyChanged = false;
+  let anySaved = false;
+  for (const e of viewHistory) {
+    if (e.kind === "folder" || typeof e.reversePath === "string" || !e.lib || e.path == null) continue;
+    const tp = tabTreePaths[e.tab];
+    if (tp?.length >= 2) {
+      e.reversePath = tp.slice(0, -1).reverse().join(" ‹ ");
+      anyChanged = true;
+      anySaved = true;
+      continue;
+    }
+    const k = docKey(e);
+    if (k && !pending.has(k)) pending.set(k, e);
+  }
+  if (pending.size) {
+    await Promise.all(
+      [...pending.entries()].map(async ([k, sample]) => {
+        try {
+          const tp = await hooks.ontreepath({ lib: sample.lib, bookId: sample.bookId ?? null, path: sample.path });
+          if (!tp) return;
+          const parts = String(tp).split(" › ").map((s) => s.trim()).filter(Boolean);
+          const libTitle = (hooks.libraries || []).find((l) => l.id === sample.lib)?.title || sample.lib;
+          const reverse = parts.length >= 2 ? parts.slice(0, -1).reverse().join(" ‹ ") : libTitle;
+          const parent = parts.length >= 3 ? parts[parts.length - 2] : "";
+          for (const e of viewHistory) {
+            if (e.kind !== "folder" && docKey(e) === k && e.reversePath === undefined) {
+              e.reversePath = reverse;
+              if (e.parentTitle === undefined) e.parentTitle = parent;
+              anySaved = true;
+              anyChanged = true;
+            }
+          }
+        } catch {}
+      }),
+    );
+  }
+  if (anySaved) scheduleSave();
+  return anyChanged;
 }
 
 /**
