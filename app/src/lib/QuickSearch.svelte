@@ -229,12 +229,21 @@
       }
     }
   }
+
+  function onTabsWheel(e) {
+    const el = e.currentTarget;
+    if (el.scrollWidth <= el.clientWidth) return;
+    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    if (!delta) return;
+    e.preventDefault();
+    el.scrollLeft += delta;
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
 <div class="backdrop" onmousedown={(e) => e.target === e.currentTarget && onclose()}>
   <div class="dialog" role="dialog" aria-label="标题快搜" aria-modal="true">
-    <div class="tabs" role="tablist" aria-label="知识库">
+    <div class="tabs" role="tablist" aria-label="知识库" onwheel={onTabsWheel}>
       {#if scope}<span class="scopechip" title="从目录树的这个节点搜索">范围：<b>{scope.label}</b></span>{/if}
       {#each tabs as t (t.id)}
         <button role="tab" class:active={t.id === lib} aria-selected={t.id === lib} tabindex="-1"
@@ -243,7 +252,6 @@
           {#if result}<span class="count">{t.id === null ? allCount : buildingIds.includes(t.id) ? "…" : (counts[t.id] ?? 0)}</span>{/if}
         </button>
       {/each}
-      <span class="help" title={"输入标题、编号、作者或译者；空格分隔多个关键词，简繁通用。\n输入 # 转到 CBETA 的经、卷或行（如 #T0001_001、#T01n0001_p0001a01），也可以直接粘贴 CBETA 的引用文字。\n↑↓ 选择，Enter 打开，Tab 切换知识库，Esc 关闭。"}>?</span>
     </div>
     <div class="field">
       <input bind:this={input} bind:value={query} oninput={() => run()} onpaste={paste} onkeydown={keydown}
@@ -253,6 +261,7 @@
         {:else if result}{result.total > result.items.length ? `显示 ${result.items.length} / ${result.total} 项${hitCap ? "（已达浏览上限）" : ""}` : `${result.total} 项`}，{result.millis.toFixed(0)} ms
         {/if}
       </span>
+      <span class="help" title={"输入标题、编号、作者或译者；空格分隔多个关键词，简繁通用。\n输入 # 转到 CBETA 的经、卷或行（如 #T0001_001、#T01n0001_p0001a01），也可以直接粘贴 CBETA 的引用文字。\n↑↓ 选择，Enter 打开，Tab 切换知识库，Esc 关闭。"}>?</span>
     </div>
     {#if error}
       <p class="note error">{error}</p>
@@ -331,7 +340,7 @@
   .tabs button.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
   .count { font-size: 11px; color: var(--muted); margin-left: 3px; font-weight: 400; }
   .help {
-    margin-left: auto; width: 20px; height: 20px; flex: none; border-radius: 50%; border: 1px solid var(--muted);
+    width: 20px; height: 20px; flex: none; border-radius: 50%; border: 1px solid var(--muted);
     color: var(--muted); font-size: 12px; display: grid; place-items: center; cursor: help;
   }
   .field { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
