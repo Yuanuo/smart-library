@@ -91,10 +91,10 @@
 <style>
   .backdrop {
     position: fixed; inset: 0; z-index: 950; background: rgba(0, 0, 0, 0.3);
-    display: flex; align-items: flex-start; justify-content: center; padding-top: 10vh;
+    display: flex; align-items: flex-start; justify-content: center; padding-top: var(--dialog-list-top);
   }
   .box {
-    width: min(760px, calc(100vw - 32px)); max-height: 72vh; display: flex; flex-direction: column;
+    width: var(--dialog-list-w); max-height: var(--dialog-list-h); display: flex; flex-direction: column;
     background: var(--paper); border-radius: 10px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3); outline: none;
   }
   .head { display: flex; gap: 12px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--line); }

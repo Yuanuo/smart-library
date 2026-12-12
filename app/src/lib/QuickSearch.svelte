@@ -302,14 +302,14 @@
 <style>
   .backdrop {
     position: fixed; inset: 0; z-index: 1000; background: rgba(0, 0, 0, 0.18);
-    display: flex; justify-content: center; align-items: flex-start; padding-top: 8vh;
+    display: flex; justify-content: center; align-items: flex-start; padding-top: var(--dialog-list-top);
   }
   @keyframes qs-in {
     from { opacity: 0; transform: translateY(-8px) scale(0.99); }
     to { opacity: 1; transform: none; }
   }
   .dialog {
-    width: min(920px, calc(100vw - 32px)); max-height: 78vh; display: flex; flex-direction: column;
+    width: var(--dialog-list-w); max-height: var(--dialog-list-h); display: flex; flex-direction: column;
     background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25); overflow: hidden;
     animation: qs-in var(--dur-mid, 170ms) var(--ease-out, ease-out);

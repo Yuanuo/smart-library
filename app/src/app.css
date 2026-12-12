@@ -14,6 +14,10 @@
   --dur-fast: 120ms;
   --dur-mid: 170ms;
   --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  /* Unified size for content-browsing / listing dialogs (QuickSearch, Recent, ViewHistory, AiHistory, Marks, Trash, Snapshot). */
+  --dialog-list-w: min(960px, calc(100vw - 32px));
+  --dialog-list-h: min(82vh, calc(100vh - 64px));
+  --dialog-list-top: 7vh;
   /* Interface: the platform's own UI face for Latin and its CJK sans next to
      it (Segoe UI + Microsoft YaHei, SF + PingFang, Cantarell + Noto Sans CJK).
      Small text in a hinted serif (SimSun) looks poor, so the chrome stays sans. */

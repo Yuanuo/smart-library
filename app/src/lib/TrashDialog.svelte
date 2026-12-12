@@ -185,7 +185,7 @@
 
 <style>
   .backdrop { position: fixed; inset: 0; z-index: 950; background: rgba(0, 0, 0, 0.3); display: flex; align-items: center; justify-content: center; }
-  .dialog { width: min(760px, calc(100vw - 48px)); height: min(640px, calc(100vh - 64px)); }
+  .dialog { width: var(--dialog-list-w); height: var(--dialog-list-h); }
   .dialog :global(.dialog-content) { flex: 1; }
   .hint { margin: 0 0 10px; font-size: 13px; line-height: 1.6; }
   .bar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; flex-wrap: wrap; }

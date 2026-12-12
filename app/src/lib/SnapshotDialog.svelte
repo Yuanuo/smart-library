@@ -210,7 +210,8 @@
     z-index: 1200;
   }
   .dialog {
-    width: min(640px, calc(100vw - 32px));
+    width: var(--dialog-list-w);
+    max-height: var(--dialog-list-h);
   }
   .dialog-content {
     display: flex;

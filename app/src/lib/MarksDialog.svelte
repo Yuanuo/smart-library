@@ -176,10 +176,10 @@
 <style>
   .backdrop {
     position: fixed; inset: 0; z-index: 900; background: rgba(0, 0, 0, 0.25);
-    display: flex; align-items: flex-start; justify-content: center; padding-top: 7vh;
+    display: flex; align-items: flex-start; justify-content: center; padding-top: var(--dialog-list-top);
   }
   .box {
-    width: min(960px, calc(100vw - 32px)); height: min(76vh, 760px); display: flex; flex-direction: column;
+    width: var(--dialog-list-w); height: var(--dialog-list-h); display: flex; flex-direction: column;
     background: var(--paper); border-radius: 10px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.3); outline: none;
   }
   .backdrop.embedded { position: static; background: none; padding: 0; display: block; height: 100%; }
