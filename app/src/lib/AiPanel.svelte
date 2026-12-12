@@ -284,10 +284,10 @@
   let loadedDocKey = "";
   let loadedInitId = null;
   $effect(() => {
-    const key = scopeKind === "doc" && doc?.lib && doc?.path ? `${doc.lib}|${doc.path}` : "";
+    const key = scopeKind === "doc" ? docKey(doc) : "";
     if (key && key !== loadedDocKey) {
       loadedDocKey = key;
-      untrack(() => loadLatestDocSession(doc.lib, doc.path));
+      untrack(() => loadLatestDocSession(doc.lib, doc.path, doc.nodeId ?? null));
     } else if (scopeKind === "chat" && initialSessionId && initialSessionId !== loadedInitId) {
       loadedInitId = initialSessionId;
       untrack(() => {
@@ -303,10 +303,10 @@
   }
   let savedSession = saveState();
 
-  async function loadLatestDocSession(lib, path) {
+  async function loadLatestDocSession(lib, path, nodeId = null) {
     const reqEpoch = sessionEpoch;
     try {
-      const s = await api.aiSessionLatest(lib, path);
+      const s = await api.aiSessionLatest(lib, path, nodeId);
       if (reqEpoch !== sessionEpoch || busy || sending || dirtySession) return;
       if (s) applyLoadedSession(s);
       else {
@@ -1125,7 +1125,7 @@
 
   {#if refs.length}
     <div class="refs-bar" title="已引用的知识库文档（可从左侧目录树继续拖入）">
-      {#each refs as r, i (`${r.lib}|${r.bookId || ""}|${r.path}`)}
+      {#each refs as r, i (docKey(r))}
         <span class="ref-chip">
           <button
             type="button"

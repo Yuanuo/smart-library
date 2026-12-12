@@ -943,7 +943,7 @@ async function createPopout({ tab, lib, nodeId = null, bookId, path, title }) {
     await existing.setFocus();
     return;
   }
-  const saved = progress[tab] || {};
+  const saved = getByDoc(progress, { lib, nodeId, path }, tab) || {};
   new WebviewWindow(label, {
     url: popoutUrl({ tab, lib, nodeId, bookId, path, lb: saved.lb || null, mode: saved.mode || defaultMode, title }),
     title: `${title} — Smart Library`,
@@ -1177,7 +1177,7 @@ export async function init(element, h) {
     const isReaderPanel = panel && !isSearchTab(panel.id) && !isAiChatTab(panel.id) && !isFolderTab(panel.id) && panel.id !== "search";
     // a restored tab that was never shown has no document info yet: its parameters have it
     const i = isReaderPanel
-      ? infos[panel.id] || (panel.params?.lib ? { title: panel.title, lib: panel.params.lib, path: panel.params.path, bookId: panel.params.bookId ?? null, author: "" } : null)
+      ? infos[panel.id] || (panel.params?.lib ? { title: panel.title, lib: panel.params.lib, nodeId: panel.params.nodeId ?? null, path: panel.params.path, bookId: panel.params.bookId ?? null, author: "" } : null)
       : null;
     if (i) ws.current = { ...i, title: panel.title || i.title };
     else if (!panel || !dv.panels.some((x) => infos[x.id])) ws.current = null;
@@ -1237,7 +1237,9 @@ export async function init(element, h) {
 
     refreshEmpty();
     recomputeTabSubtitles();
-    if (ws.current && panel.id === `${ws.current.lib}|${ws.current.path}`) ws.current = null;
+    if (ws.current && (panel.id === docKey(ws.current) || sameDoc(panel.params, ws.current))) {
+      ws.current = null;
+    }
     if (dv.panels.length === 0) {
       pendingCloseTarget = null;
       ws.activeTab = null;
@@ -1362,7 +1364,7 @@ export async function init(element, h) {
     }
     defaultMode = saved.defaultMode || "para";
     if (Array.isArray(saved.viewHistory)) {
-      viewHistory = saved.viewHistory
+      const normalized = saved.viewHistory
         .map((x) => (x && typeof x.lib === "string" ? { ...x, lib: resolveLib(x.lib) } : x))
         .filter((x) => x && typeof x.lib === "string" && known.has(x.lib) && (x.kind === "folder" || x.path != null))
         .map((x) => {
@@ -1387,10 +1389,29 @@ export async function init(element, h) {
             path,
             title: x.title || "",
           };
-        })
-        .slice(-MAX_VIEW_HISTORY);
-      const idx = Number.isInteger(saved.viewIndex) ? saved.viewIndex : viewHistory.length - 1;
-      viewIndex = viewHistory.length ? Math.max(0, Math.min(idx, viewHistory.length - 1)) : -1;
+        });
+      // Collapse consecutive duplicates (e.g. left over from earlier versions)
+      // while keeping `viewIndex` pointing at the corresponding surviving entry.
+      const rawIdx = Number.isInteger(saved.viewIndex) ? saved.viewIndex : normalized.length - 1;
+      const clampedRawIdx = normalized.length ? Math.max(0, Math.min(rawIdx, normalized.length - 1)) : -1;
+      const deduped = [];
+      let mappedIdx = -1;
+      for (let i = 0; i < normalized.length; i++) {
+        const item = normalized[i];
+        if (!deduped.length || !sameViewHistoryEntry(deduped[deduped.length - 1], item)) {
+          deduped.push(item);
+        }
+        if (i === clampedRawIdx) mappedIdx = deduped.length - 1;
+      }
+      if (deduped.length > MAX_VIEW_HISTORY) {
+        const drop = deduped.length - MAX_VIEW_HISTORY;
+        viewHistory = deduped.slice(drop);
+        viewIndex = Math.max(0, mappedIdx - drop);
+      } else {
+        viewHistory = deduped;
+        viewIndex = deduped.length ? Math.max(0, mappedIdx) : -1;
+      }
+      if (deduped.length !== normalized.length) scheduleSave();
     }
     restoring = true;
     try {
@@ -1604,6 +1625,13 @@ export function cycleTab(delta) {
   list[(i + delta + list.length) % list.length].api.setActive();
 }
 
+function sameViewHistoryEntry(a, b) {
+  if (!a || !b) return false;
+  if (a.tab && a.tab === b.tab) return true;
+  if (a.kind === "folder" || b.kind === "folder") return false;
+  return sameDoc(a, b);
+}
+
 function recordFolderHistory({ lib, rel = "", key = "", title = "" }) {
   if (restoring || navigatingHistory || !lib) return;
   const tab = folderHistoryKey(lib, rel, key);
@@ -1625,13 +1653,25 @@ function recordViewHistory(panel) {
     if (st.lib) recordFolderHistory({ lib: st.lib, rel: st.rel || "", key: st.key || "", title: panel.title || st.title || "" });
     return;
   }
-  const lib = panel?.params?.lib;
-  const path = panel?.params?.path;
-  if (!lib || path == null) return;
-  const tab = `${lib}|${path}`;
-  if (viewIndex >= 0 && viewHistory[viewIndex]?.tab === tab) return;
+  const ref = docRef(panel?.params);
+  if (!ref || ref.path == null) return;
+  const tab = docKey(ref);
+  const entry = {
+    tab,
+    ...ref,
+    title: panel.title || infos[panel.id]?.title || infos[tab]?.title || "",
+  };
+  const cur = viewIndex >= 0 ? viewHistory[viewIndex] : null;
+  if (sameViewHistoryEntry(cur, entry)) {
+    if (ref.nodeId && !cur.nodeId) {
+      cur.nodeId = ref.nodeId;
+      cur.tab = tab;
+      scheduleSave();
+    }
+    return;
+  }
   viewHistory = viewHistory.slice(0, viewIndex + 1);
-  viewHistory.push({ tab, lib, bookId: panel.params.bookId ?? null, path, title: panel.title || infos[tab]?.title || "" });
+  viewHistory.push(entry);
   if (viewHistory.length > MAX_VIEW_HISTORY) {
     viewHistory.shift();
   }
@@ -1656,23 +1696,27 @@ async function activateHistoryEntry(entry) {
     );
     return true;
   }
-  if (popouts[entry.tab]) {
-    const w = await WebviewWindow.getByLabel(popouts[entry.tab].label);
+  const popoutPair =
+    (popouts[entry.tab] ? [entry.tab, popouts[entry.tab]] : null) ||
+    Object.entries(popouts).find(([, w]) => sameDoc(w, entry));
+  if (popoutPair) {
+    const [popKey, popInfo] = popoutPair;
+    const w = await WebviewWindow.getByLabel(popInfo.label);
     if (w) {
       await w.unminimize().catch(() => {});
       await w.setFocus();
       return true;
     }
-    delete popouts[entry.tab];
+    delete popouts[popKey];
   }
-  const panel = dv?.getPanel(entry.tab);
+  const panel = dv?.getPanel(entry.tab) || dv?.panels.find((p) => !isFolderTab(p.id) && sameDoc(p.params, entry));
   if (panel) {
     panel.api.setActive();
     return true;
   }
   try {
-    await api.openNode(entry.lib, entry.bookId, entry.path);
-    await openVolume({ lib: entry.lib, bookId: entry.bookId, path: entry.path });
+    await api.openNode(entry.lib, entry.bookId, entry.path, null, false, entry.nodeId ?? null);
+    await openVolume({ lib: entry.lib, nodeId: entry.nodeId ?? null, bookId: entry.bookId, path: entry.path });
     return true;
   } catch {
     return false;
@@ -1761,12 +1805,15 @@ export function clearViewHistory() {
 
 /** The line the active tab was last read at (null: none known). */
 export function currentLine() {
-  const c = ws.current;
-  return (c && progress[`${c.lib}|${c.path}`]?.lb) || null;
+  return getByDoc(progress, ws.current)?.lb ?? null;
+}
+
+function findState(lib, id) {
+  return states[`${lib}|${id}`] || Object.values(states).find((st) => matchesDoc(st, lib, id)) || null;
 }
 
 export function appendIfEditing(lib, id, text) {
-  const st = states[`${lib}|${id}`];
+  const st = findState(lib, id);
   if (!st?.editing) return false;
   st.append = { text, n: ++appendSeq };
   return true;
@@ -1774,10 +1821,10 @@ export function appendIfEditing(lib, id, text) {
 
 /** Read an open document again (a note changed outside its tab). */
 export function refreshDocument(lib, id) {
-  const st = states[`${lib}|${id}`];
+  const st = findState(lib, id);
   if (st) st.reload += 1;
   for (const info of Object.values(popouts)) {
-    if (info?.lib === lib && String(info.path) === String(id)) {
+    if (matchesDoc(info, lib, id)) {
       emitTo(info.label, "popout-reload", null).catch(() => {});
     }
   }
