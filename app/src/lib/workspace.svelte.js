@@ -25,6 +25,7 @@ import WorkspaceTab from "./WorkspaceTab.svelte";
 import { addScopesToSearch, mergeSearchScopes } from "./searchScope.js";
 import { formatShortcut, formatCombo } from "./shortcuts.js";
 import { effectiveAncestors, computeDisambiguators } from "./tabSubtitles.js";
+import { docRef, docKey, sameDoc, matchesDoc, getByDoc } from "./docRef.js";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // 3: tabs are `<library>|<nodeId>` (version 2 had `<library>|<path>`, version 1 had CBETA paths only)
@@ -152,7 +153,7 @@ function recordProgress(tab, lb, mode) {
   const lib = tab.slice(0, i);
   const key = tab.slice(i + 1);
   const st = states[tab] || infos[tab] || popouts[tab];
-  const progressKey = st?.nodeId ? `${lib}|${st.nodeId}` : tab;
+  const progressKey = docKey(st) || tab;
   progress[progressKey] = { lb, mode, t: Date.now() };
   if (progressKey !== tab && tab in progress) delete progress[tab];
   if (mode) defaultMode = mode;
@@ -228,8 +229,8 @@ function readerRenderer() {
         });
       });
       const prm = params.params || {};
-      const tab = panelApi.id || `${prm.lib}|${prm.nodeId || prm.path}`;
-      const saved = progress[tab] || progress[`${prm.lib}|${prm.path}`];
+      const tab = panelApi.id || docKey(prm);
+      const saved = getByDoc(progress, prm, tab);
       // after a restart (or reopening a closed document) go back to where
       // the reader was, quietly; an explicit target (search hit) wins
       const state = $state({
@@ -1377,12 +1378,13 @@ export async function init(element, h) {
           }
           const upgraded = !x.nodeId ? v2TabMap.get(`${x.lib}|${x.path}`) : null;
           const nodeId = x.nodeId || upgraded?.nodeId || null;
+          const path = upgraded?.path || x.path;
           return {
-            tab: `${x.lib}|${nodeId || x.path}`,
+            tab: docKey({ lib: x.lib, nodeId, path }),
             lib: x.lib,
             nodeId,
             bookId: x.bookId ?? upgraded?.bookId ?? null,
-            path: upgraded?.path || x.path,
+            path,
             title: x.title || "",
           };
         })
@@ -1482,9 +1484,7 @@ export async function openVolume({ lib, nodeId = null, bookId = null, path = nul
       ws.opened++;
       emit("data-changed").catch(() => {});
     }).catch(() => {});
-  const popoutEntry =
-    popouts[id.tab] ||
-    (id.node_id ? Object.entries(popouts).find(([, w]) => w?.lib === id.lib && w?.nodeId === id.node_id)?.[1] : null);
+  const popoutEntry = popouts[id.tab] || Object.values(popouts).find((w) => sameDoc(w, id)) || null;
   if (popoutEntry) {
     const w = await WebviewWindow.getByLabel(popoutEntry.label);
     if (w) {
@@ -1497,11 +1497,7 @@ export async function openVolume({ lib, nodeId = null, bookId = null, path = nul
       if (v === popoutEntry) delete popouts[k];
     }
   }
-  const panel =
-    dv.getPanel(id.tab) ||
-    (id.node_id
-      ? dv.panels.find((p) => p.params?.lib === id.lib && p.params?.nodeId === id.node_id)
-      : null);
+  const panel = dv.getPanel(id.tab) || dv.panels.find((p) => !isFolderTab(p.id) && sameDoc(p.params, id)) || null;
   if (panel) {
     panel.api.setActive();
     panel.api.updateParameters({ target: lb, query, phrase });
@@ -1991,9 +1987,7 @@ export async function reopenLibrary(lib, change) {
 export function retitle(lib, pathOrNodeId, title, nextPath = null) {
   let panel = dv?.getPanel(`${lib}|${pathOrNodeId}`);
   if (!panel) {
-    panel = (dv?.panels || []).find(
-      (p) => !isFolderTab(p.id) && p.params?.lib === lib && (p.params?.path === pathOrNodeId || p.params?.nodeId === pathOrNodeId),
-    );
+    panel = (dv?.panels || []).find((p) => !isFolderTab(p.id) && matchesDoc(p.params, lib, pathOrNodeId));
   }
   if (!panel) return;
   const id = panel.id;

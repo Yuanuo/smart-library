@@ -25,6 +25,7 @@
   import { settings, update as updateSettings, activeAiPreset, toBackendAiConfig, AI_PROVIDER_TEMPLATES, isAiConfigured, isLocalAiUrl } from "./settings.svelte.js";
   import { formatShortcut, formatCombo } from "./shortcuts.js";
   import { parseSource } from "./clip.js";
+  import { docKey, sameDoc } from "./docRef.js";
 
   let {
     // "doc" | "search" | "chat"
@@ -524,16 +525,15 @@
     const node_id = it.node_id || it.nodeId || null;
     const bookId = it.book_id || it.bookId || null;
     const path = it.path || "";
-    const key = node_id ? `${lib}|id:${node_id}` : `${lib}|${bookId || ""}|${path}`;
-    if (!refs.some((r) => ((r.node_id || r.nodeId) ? `${r.lib}|id:${r.node_id || r.nodeId}` : `${r.lib}|${r.bookId || ""}|${r.path}`) === key)) {
-      const entry = {
-        lib,
-        node_id,
-        bookId,
-        path,
-        title: it.title || it.label || path || bookId,
-        libTitle: it.lib_title || it.libTitle || "",
-      };
+    const entry = {
+      lib,
+      node_id,
+      bookId,
+      path,
+      title: it.title || it.label || path || bookId,
+      libTitle: it.lib_title || it.libTitle || "",
+    };
+    if (!refs.some((r) => sameDoc(r, entry))) {
       refs = [...refs, entry];
       dirtySession = true;
       if (!node_id && lib && (path || bookId)) {
