@@ -1568,9 +1568,10 @@ export function openFolder({ lib, rel = "", key = "", title = "" }, { newTab = f
   }
   const params = { kind: "folder", lib, rel: rel || "", key: key || "", title: label };
   if (target) {
-    target.api.setActive();
+    // Activation records the folder immediately, so install the destination first.
     target.api.updateParameters(params);
     target.api.setTitle(label);
+    target.api.setActive();
     if (recordHistory) recordFolderHistory({ lib, rel: rel || "", key: key || "", title: label });
     return target.id;
   }
