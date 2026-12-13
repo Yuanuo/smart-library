@@ -1380,8 +1380,9 @@ export async function init(element, h) {
     if (Array.isArray(saved.viewHistory)) {
       const normalized = saved.viewHistory
         .map((x) => (x && typeof x.lib === "string" ? { ...x, lib: resolveLib(x.lib) } : x))
-        .filter((x) => x && typeof x.lib === "string" && known.has(x.lib) && (x.kind === "folder" || x.path != null))
         .map((x) => {
+          // Preserve saved positions until the cursor has been remapped.
+          if (!x || typeof x.lib !== "string" || !known.has(x.lib) || (x.kind !== "folder" && x.path == null)) return null;
           if (x.kind === "folder") {
             return {
               kind: "folder",
@@ -1414,7 +1415,7 @@ export async function init(element, h) {
       let mappedIdx = -1;
       for (let i = 0; i < normalized.length; i++) {
         const item = normalized[i];
-        if (!deduped.length || !sameViewHistoryEntry(deduped[deduped.length - 1], item)) {
+        if (item && !sameViewHistoryEntry(deduped.at(-1), item)) {
           deduped.push(item);
         }
         if (i === clampedRawIdx) mappedIdx = deduped.length - 1;
