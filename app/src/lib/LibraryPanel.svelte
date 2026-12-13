@@ -1247,8 +1247,18 @@
   }
 
   /** Folder libraries list one level at a time. */
+  const childLoads = new WeakMap();
   async function loadChildren(lib, n) {
     if (!n?.lazy) return;
+    // History paths can share a lazy ancestor. Only share work for this tree instance.
+    const pending = childLoads.get(n);
+    if (pending) return pending;
+    const request = doLoadChildren(lib, n).finally(() => childLoads.delete(n));
+    childLoads.set(n, request);
+    return request;
+  }
+
+  async function doLoadChildren(lib, n) {
     try {
       n.children = await api.folderChildren(lib, n.rel);
       n.lazy = false;
