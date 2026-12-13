@@ -20,6 +20,7 @@
   import Icon from "./Icon.svelte";
   import SnapshotDialog from "./SnapshotDialog.svelte";
   import { matchesShortcut, formatShortcut, tagTooltip } from "./shortcuts.js";
+  import { docKey } from "./docRef.js";
 
   const loadMindMap = () => import("./MindMapView.svelte");
   const loadWhiteboard = () => import("./WhiteboardView.svelte");
@@ -439,7 +440,7 @@
 
   // Reset preview mode when switching to a different document.
   $effect(() => {
-    const _key = `${p.lib}|${p.path}`;
+    const _key = docKey(p);
     untrack(() => {
       previewing = false;
       previewData = null;

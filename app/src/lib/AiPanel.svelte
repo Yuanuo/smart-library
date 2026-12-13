@@ -616,8 +616,7 @@
     return extras.length ? `${base}\n\n${extras.join("\n")}` : base;
   }
 
-  const isDocInRefs = (d) =>
-    !!d && refs.some((r) => r.lib === d.lib && (r.path || "") === (d.path || "") && (r.bookId || "") === (d.bookId || ""));
+  const isDocInRefs = (d) => !!d && refs.some((r) => sameDoc(r, d));
 
   async function gatherContextBlocks() {
     const blocks = [];
@@ -629,7 +628,7 @@
       } catch {}
       if (!text && doc.lib && (doc.path || doc.bookId)) {
         try {
-          const d = await api.aiDocText(doc.lib, doc.bookId || null, doc.path || null);
+          const d = await api.aiDocText(doc.lib, doc.bookId || null, doc.path || null, doc.nodeId ?? doc.node_id ?? null);
           text = d.text || "";
         } catch {}
       }

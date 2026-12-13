@@ -27,7 +27,12 @@
   async function load() {
     try {
       const byDoc = onlyDoc && doc?.lib && doc?.path;
-      items = await api.aiSessionList(byDoc ? doc.lib : null, byDoc ? doc.path : null, 300);
+      items = await api.aiSessionList(
+        byDoc ? doc.lib : null,
+        byDoc ? doc.path : null,
+        300,
+        byDoc ? (doc.nodeId ?? doc.node_id ?? null) : null,
+      );
       sel = 0;
     } catch (e) {
       error = String(e);

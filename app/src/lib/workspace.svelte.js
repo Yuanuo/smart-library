@@ -169,9 +169,9 @@ function recordProgress(tab, lb, mode) {
 
 /** Remember where a document was left (from the history), so that opening it
  * goes back there quietly. */
-export function seedProgress(lib, path, lb, mode) {
-  const tab = `${lib}|${path}`;
-  if (lb) progress[tab] = { lb, mode: mode || defaultMode, t: Date.now() };
+export function seedProgress(doc, lb, mode) {
+  const tab = docKey(doc);
+  if (tab && lb) progress[tab] = { lb, mode: mode || defaultMode, t: Date.now() };
 }
 
 // ------------------------------------------------------------ panels

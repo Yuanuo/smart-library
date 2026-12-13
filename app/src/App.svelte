@@ -548,7 +548,7 @@
     try {
       if (a.type === "bookmark") {
         await api.markAdd({
-          kind: "bookmark", lib: v.lib, path: v.path, bookId: v.book_id ?? null, lb: a.lb ?? null,
+          kind: "bookmark", lib: v.lib, nodeId: v.node_id ?? null, path: v.path, bookId: v.book_id ?? null, lb: a.lb ?? null,
           quote: a.excerpt ?? "", note: "", docTitle: docTitle(v), author: v.author ?? "", tags: "",
         });
         notice = `已添加书签：${docTitle(v)}${a.lb ? " · " + a.lb : ""}`;
@@ -558,7 +558,7 @@
           heading: "添加收藏", subtitle: `${docTitle(v)}${a.lb ? " · " + a.lb : ""}`, quote: a.text, withNote: true, okLabel: "添加",
           onok: async (tags, note) => {
             await api.markAdd({
-              kind: "clip", lib: v.lib, path: v.path, bookId: v.book_id ?? null, lb: a.lb ?? null,
+              kind: "clip", lib: v.lib, nodeId: v.node_id ?? null, path: v.path, bookId: v.book_id ?? null, lb: a.lb ?? null,
               quote: a.text, note, docTitle: docTitle(v), author: v.author ?? "", tags,
             });
             notice = "已添加收藏。";
@@ -729,7 +729,7 @@
   }
   async function openRecentItem(it) {
     try {
-      workspace.seedProgress(it.lib, it.node_id || it.path, it.lb, it.mode);
+      workspace.seedProgress(it, it.lb, it.mode);
       await workspace.openVolume({ lib: it.lib, nodeId: it.node_id || null, bookId: it.book_id, path: it.path });
     } catch (e) {
       error = String(e);

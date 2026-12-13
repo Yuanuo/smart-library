@@ -413,7 +413,7 @@
       mind.bus.addListener("changeDirection", (dir) => {
         const nextDir = typeof dir === "number" ? dir : mind?.direction;
         if (typeof nextDir === "number") {
-          api.recentPatchExtra(lib, path, { mindmapDirection: nextDir }, title).catch(() => {});
+          api.recentPatchExtra(lib, path, { mindmapDirection: nextDir }, title, vol?.node_id || null).catch(() => {});
         }
         if (!readonly) changed();
       });

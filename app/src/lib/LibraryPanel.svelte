@@ -23,6 +23,7 @@
   import { isAiReady, toBackendAiConfig } from "./settings.svelte.js";
   import { matchesShortcut, formatShortcut, formatCombo } from "./shortcuts.js";
   import { IS_MAC, IS_WIN } from "./platform.js";
+  import { docKey } from "./docRef.js";
 
   let { libraries, progress, titles = {}, gitStatus = {}, gitUpdating = {}, onopen, onbind, onrebind, onrelink, onunbind, onindex, onindexdialog, onupdate = null, onlocalgit = null, ongitstatus = null, onsearchfrom, ondoctags, onprops, oncopy, onexport, onimport, onlibs = null, onnotice = null, onerror = null } = $props();
 
@@ -394,7 +395,7 @@
       validate: checkNoSlash,
       aiSuggest: !dir && isAiReady()
         ? async () => {
-            const doc = await api.aiDocText(lib, null, node.path ?? node.rel);
+            const doc = await api.aiDocText(lib, null, node.path ?? node.rel, node.node_id ?? null);
             const body = (doc?.text || "").trim();
             if (!body) throw new Error("笔记内容为空，请先输入内容后再使用 AI 自动命名");
             let suggested = await api.aiSummarizeNoteTitle(toBackendAiConfig(), body);
@@ -810,7 +811,7 @@
   let lastTab = "";
   $effect(() => {
     const c = workspace.ws.current;
-    const id = c ? `${c.lib}|${c.bookId ?? ""}|${c.path ?? ""}` : "";
+    const id = c ? docKey(c) : "";
     untrack(() => {
       if (id !== lastTab) {
         lastTab = id;

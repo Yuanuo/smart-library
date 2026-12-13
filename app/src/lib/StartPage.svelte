@@ -9,6 +9,7 @@
   import { settings } from "./settings.svelte.js";
   import { kv } from "./kv.svelte.js";
   import { formatShortcut, formatCombo } from "./shortcuts.js";
+  import { docKey } from "./docRef.js";
 
   let { state: st, actions = {} } = $props();
 
@@ -121,7 +122,7 @@
           <button type="button" class="link" onclick={() => actions.onrecent?.()}>查看更多…</button>
         </div>
         <ul class="recent-list">
-          {#each recentItems as it (it.lib + "|" + it.path + "|" + (it.node_id || ""))}
+          {#each recentItems as it (docKey(it))}
             <li>
               <button type="button" class="recent-row" onclick={() => actions.onopenrecent?.(it)}>
                 <span class="r-title">

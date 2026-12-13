@@ -34,7 +34,7 @@
   async function load() {
     try {
       const f = { tag, text: filter, kinds: kind ? [kind] : [], limit: 500 };
-      if (thisDoc && doc) Object.assign(f, { lib: doc.lib, path: doc.path, bookId: doc.bookId });
+      if (thisDoc && doc) Object.assign(f, { lib: doc.lib, nodeId: doc.nodeId ?? doc.node_id ?? null, path: doc.path, bookId: doc.bookId });
       [items, tags] = await Promise.all([api.markList(f), api.markTags()]);
       sel = 0;
       error = "";

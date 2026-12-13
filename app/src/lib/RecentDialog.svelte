@@ -5,7 +5,7 @@
   import { emit } from "@tauri-apps/api/event";
   import * as api from "./api.js";
   import Icon from "./Icon.svelte";
-  import { docIcon } from "./docRef.js";
+  import { docIcon, docKey } from "./docRef.js";
 
   // `embedded`: shown in a window of its own (no backdrop, stays open);
   // `refresh` changes when the data may have changed
@@ -91,7 +91,7 @@
     </div>
     {#if error}<p class="error">{error}</p>{/if}
     <ul class="dialog-list" bind:this={list}>
-      {#each items as it, i (it.lib + "|" + it.path)}
+      {#each items as it, i (docKey(it))}
         <li class:on={i === sel}>
           <button class="row" onclick={() => go(it)} onmousemove={() => (sel = i)} title={it.reverse_path ? `${it.title} — ${it.reverse_path}` : it.title}>
             <span class="icon"><Icon name={docIcon({ path: it.path, bookId: it.book_id, libKind: it.lib_kind })} size={15} /></span>
