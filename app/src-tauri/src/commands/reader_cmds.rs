@@ -233,7 +233,15 @@ impl AppState {
 
     /// Resolve a document's ancestor display titles from its immediate parent up
     /// to the library root (reverse tree order, suitable for `parent ‹ ... ‹ lib`).
-    pub(crate) fn ancestor_titles(&self, l: &Library, book_id: Option<&str>, path: &str) -> Vec<String> {
+    /// Pass `cbeta_nav` when calling in a batch (e.g. `recent_list`) to avoid
+    /// re-parsing the CBETA navigation tree on every entry.
+    pub(crate) fn ancestor_titles(
+        &self,
+        l: &Library,
+        book_id: Option<&str>,
+        path: &str,
+        cbeta_nav: Option<&[NodeDto]>,
+    ) -> Vec<String> {
         let mut out: Vec<String> = match l.kind.as_str() {
             "folder" => {
                 let mut parents = Vec::new();
@@ -272,8 +280,16 @@ impl AppState {
             "cbeta" => {
                 let target = book_id.unwrap_or(path);
                 let mut trail = Vec::new();
-                if let Ok(nodes) = navigation_nodes(self, l) {
-                    if find_nav_ancestors(&nodes, target, &mut trail) {
+                let owned;
+                let nodes = match cbeta_nav {
+                    Some(cached) => Some(cached),
+                    None => {
+                        owned = navigation_nodes(self, l).ok();
+                        owned.as_deref()
+                    }
+                };
+                if let Some(nodes) = nodes {
+                    if find_nav_ancestors(nodes, target, &mut trail) {
                         trail.reverse();
                     } else {
                         trail.clear();

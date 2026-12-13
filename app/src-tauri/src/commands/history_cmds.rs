@@ -108,6 +108,7 @@ pub async fn recent_patch_extra(
 pub async fn recent_list(filter: Option<String>, limit: Option<usize>, state: State<'_, AppState>) -> Result<Vec<RecentDto>, String> {
     let libs = state.libraries.read().unwrap().clone();
     let rows = state.history.list(filter.as_deref().unwrap_or(""), limit.unwrap_or(300).clamp(1, 2000))?;
+    let mut cbeta_nav_cache: HashMap<String, Option<Vec<NodeDto>>> = HashMap::new();
     // documents of libraries that are no longer bound are not listed
     Ok(rows
         .into_iter()
@@ -124,8 +125,16 @@ pub async fn recent_list(filter: Option<String>, limit: Option<usize>, state: St
                 e.path.clone()
             };
             let dt = state.resolve_display_title(l, e.book_id.as_deref(), &live_path, &e.title);
+            let cached_nav = if l.kind == "cbeta" {
+                cbeta_nav_cache
+                    .entry(l.id.clone())
+                    .or_insert_with(|| navigation_nodes(&state, l).ok())
+                    .as_deref()
+            } else {
+                None
+            };
             let reverse_path = state
-                .ancestor_titles(l, e.book_id.as_deref(), &live_path)
+                .ancestor_titles(l, e.book_id.as_deref(), &live_path, cached_nav)
                 .join(" ‹ ");
             Some(RecentDto {
                 lib_title: l.title.clone(),
